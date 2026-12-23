@@ -1,0 +1,119 @@
+// Package diff and commit metadata types.
+namespace bloody_core
+
+@derive(Eq, Show)
+pub struct CommitInfo {
+    pub id: str
+    pub message: str
+    pub author_name: str = ""
+    pub author_email: str = ""
+    pub timestamp_secs: i64 = 0
+    pub committer_name: str = ""
+    pub committer_email: str = ""
+    pub remote_username: Option<str> = .None
+    pub remote_pr_number: Option<u64> = .None
+}
+
+pub struct PackageDiff {
+    pub commits: Vec<CommitInfo>
+    pub included_commits: Vec<CommitInfo>
+    pub files_changed: bool
+    pub deps_changed: bool
+    pub latest_tag: Option<str>
+    pub is_version_tagged: bool
+    pub last_released_version: Option<str>
+}
+
+pub fn CommitInfo.new(id: str, message: str) -> CommitInfo {
+    CommitInfo {
+        id: id.clone()
+        message: message.clone()
+    }
+}
+
+pub fn CommitInfo.is_conventional(c: CommitInfo) -> bool {
+    parse_span(c.message).is_some()
+}
+
+pub fn CommitInfo.has_remote_info(c: CommitInfo) -> bool {
+    c.remote_username.is_some() || c.remote_pr_number.is_some()
+}
+
+@derive(Copy, Eq, Show)
+pub enum DiffVersionState {
+    Untagged
+    Tagged
+}
+
+pub fn PackageDiff.new(files_changed: bool, latest_tag: Option<str>, version_state: DiffVersionState) -> PackageDiff {
+    PackageDiff {
+        commits: []
+        included_commits: []
+        files_changed: files_changed
+        deps_changed: false
+        latest_tag: latest_tag.clone()
+        is_version_tagged: version_state == .Tagged
+        last_released_version: .None
+    }
+}
+
+pub fn PackageDiff.has_commits(d: PackageDiff) -> bool {
+    !d.commits.is_empty() || !d.included_commits.is_empty()
+}
+
+pub fn PackageDiff.should_update_version(d: PackageDiff) -> bool {
+    d.latest_tag.is_some() && d.has_commits() && d.is_version_tagged
+}
+
+pub fn PackageDiff.include_commits(mut d: PackageDiff, extra: [CommitInfo]) {
+    for i in 0..extra.len() {
+        let candidate: view CommitInfo = extra[i]
+        let in_commits: bool = for j in 0..d.commits.len() {
+            if d.commits[j].id == candidate.id && d.commits[j].message == candidate.message {
+                break true
+            }
+        } else {
+            false
+        }
+        let found: bool = if in_commits {
+            true
+        } else {
+            for j in 0..d.included_commits.len() {
+                if d.included_commits[j].id == candidate.id
+                    && d.included_commits[j].message == candidate.message
+                {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if !found {
+            d.included_commits.push(CommitInfo {
+                id: candidate.id.clone()
+                message: candidate.message.clone()
+                author_name: candidate.author_name.clone()
+                author_email: candidate.author_email.clone()
+                timestamp_secs: candidate.timestamp_secs
+                committer_name: candidate.committer_name.clone()
+                committer_email: candidate.committer_email.clone()
+                remote_username: candidate.remote_username.clone()
+                remote_pr_number: candidate.remote_pr_number
+            })
+        }
+    }
+}
+
+pub fn PackageDiff.any_commit_matches(d: PackageDiff, matcher: regex.Matcher) -> bool {
+    for i in 0..d.commits.len() {
+        if regex.is_match(matcher, d.commits[i].message) {
+            return true
+        }
+    }
+    for i in 0..d.included_commits.len() {
+        if regex.is_match(matcher, d.included_commits[i].message) {
+            return true
+        }
+    }
+    false
+}

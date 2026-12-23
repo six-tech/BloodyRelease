@@ -1,0 +1,837 @@
+// Strict TOML configuration parser, discovery, validation, and closed ReleaseMode.
+namespace bloody_core
+
+pub const DEFAULT_MAX_ANALYZE_COMMITS: u32 = 1000
+pub const DEFAULT_PUBLISH_TIMEOUT_SECS: u64 = 1800
+
+pub fn default_config_paths() -> Vec<str> {
+    [
+        "bloody-release.toml"
+        ".bloody-release.toml"
+        ".config/bloody-release.toml"
+        "release-plz.toml"
+        ".release-plz.toml"
+        ".config/release-plz.toml"
+    ]
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+/// Closed release mode eliminating upstream coupled `publish` + `git_only` booleans.
+@derive(Copy, Eq, Show)
+pub enum ReleaseMode {
+    Enabled { git_tag: bool, git_release: bool }
+    Disabled
+}
+
+@derive(Copy, Eq, Show)
+pub enum ReleaseType {
+    Prod
+    Pre
+    Auto
+}
+
+@derive(Copy, Eq, Show)
+pub enum CommitSorting {
+    Oldest
+    Newest
+}
+
+@derive(Eq, Show)
+pub struct TextProcessorConfig {
+    pub pattern: str
+    pub replace: Option<str> = .None
+    pub replace_command: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct LinkParserConfig {
+    pub pattern: str
+    pub href: str
+    pub text: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct CommitParserConfig {
+    pub message: Option<str> = .None
+    pub body: Option<str> = .None
+    pub footer: Option<str> = .None
+    pub group: Option<str> = .None
+    pub default_scope: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub skip: Option<bool> = .None
+    pub continue_matching: Option<bool> = .None
+    pub field: Option<str> = .None
+    pub pattern: Option<str> = .None
+    pub sha: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct ChangelogSectionConfig {
+    pub header: Option<str> = .None
+    pub body: Option<str> = .None
+    pub trim: Option<bool> = .None
+    pub commit_preprocessors: Option<Vec<TextProcessorConfig>> = .None
+    pub postprocessors: Option<Vec<TextProcessorConfig>> = .None
+    pub sort_commits: Option<CommitSorting> = .None
+    pub link_parsers: Option<Vec<LinkParserConfig>> = .None
+    pub commit_parsers: Option<Vec<CommitParserConfig>> = .None
+    pub protect_breaking_commits: Option<bool> = .None
+    pub tag_pattern: Option<str> = .None
+}
+
+pub fn ChangelogSectionConfig.default() -> ChangelogSectionConfig {
+    ChangelogSectionConfig {}
+}
+
+pub fn ChangelogSectionConfig.is_default(c: ChangelogSectionConfig) -> bool {
+    c.header.is_none()
+        && c.body.is_none()
+        && c.trim.is_none()
+        && c.commit_preprocessors.is_none()
+        && c.postprocessors.is_none()
+        && c.sort_commits.is_none()
+        && c.link_parsers.is_none()
+        && c.commit_parsers.is_none()
+        && c.protect_breaking_commits.is_none()
+        && c.tag_pattern.is_none()
+}
+
+@derive(Eq, Show)
+pub struct PackageConfig {
+    pub changelog_path: Option<str> = .None
+    pub changelog_update: Option<bool> = .None
+    pub features_always_increment_minor: Option<bool> = .None
+    pub breaking_always_increment_major: Option<bool> = .None
+    pub git_release_enable: Option<bool> = .None
+    pub git_release_body: Option<str> = .None
+    pub git_release_type: Option<ReleaseType> = .None
+    pub git_release_draft: Option<bool> = .None
+    pub git_release_latest: Option<bool> = .None
+    pub git_release_name: Option<str> = .None
+    pub git_release_generate_notes: Option<bool> = .None
+    pub git_tag_enable: Option<bool> = .None
+    pub git_tag_name: Option<str> = .None
+    pub release: Option<bool> = .None
+    pub custom_minor_increment_regex: Option<str> = .None
+    pub custom_major_increment_regex: Option<str> = .None
+    pub no_increment_regex: Option<str> = .None
+    pub verify_check: Option<bool> = .None
+    pub verify_lint: Option<bool> = .None
+    pub verify_test: Option<bool> = .None
+}
+
+pub fn PackageConfig.default() -> PackageConfig {
+    PackageConfig {}
+}
+
+@derive(Eq, Show)
+pub struct PackageOverride {
+    pub name: str
+    pub common: PackageConfig
+    pub changelog_include: Option<Vec<str>> = .None
+    pub version_group: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct WorkspaceConfig {
+    pub defaults: PackageConfig
+    pub allow_dirty: Option<bool> = .None
+    pub changelog_config: Option<str> = .None
+    pub dependencies_update: Option<bool> = .None
+    pub pr_name: Option<str> = .None
+    pub pr_body: Option<str> = .None
+    pub pr_draft: bool = false
+    pub pr_labels: Vec<str> = []
+    pub pr_branch_prefix: Option<str> = .None
+    pub publish_timeout: Option<str> = .None
+    pub repo_url: Option<str> = .None
+    pub release_commits: Option<str> = .None
+    pub release_always: Option<bool> = .None
+    pub max_analyze_commits: u32 = DEFAULT_MAX_ANALYZE_COMMITS
+}
+
+pub fn WorkspaceConfig.default() -> WorkspaceConfig {
+    WorkspaceConfig {
+        defaults: PackageConfig.default()
+    }
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub workspace: WorkspaceConfig
+    pub changelog: ChangelogSectionConfig
+    pub packages: Vec<PackageOverride>
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        workspace: WorkspaceConfig.default()
+        changelog: ChangelogSectionConfig.default()
+        packages: []
+    }
+}
+
+@derive(Eq, Show)
+pub struct EffectivePackageConfig {
+    pub name: str
+    pub mode: ReleaseMode
+    pub changelog_path: Option<str>
+    pub changelog_update: bool
+    pub changelog_include: Vec<str>
+    pub version_group: Option<str>
+    pub features_always_increment_minor: bool
+    pub breaking_always_increment_major: bool
+    pub git_release_type: ReleaseType
+    pub git_release_draft: bool
+    pub git_release_latest: Option<bool>
+    pub git_release_name: Option<str>
+    pub git_release_body: Option<str>
+    pub git_release_generate_notes: bool
+    pub git_tag_name: Option<str>
+    pub custom_minor_increment_regex: Option<str>
+    pub custom_major_increment_regex: Option<str>
+    pub no_increment_regex: Option<str>
+    pub verify_check: bool
+    pub verify_lint: bool
+    pub verify_test: bool
+}
+
+pub fn parse_duration_secs(input: str) -> u64 fails { ConfigError } {
+    let bytes: [u8] = input
+    if bytes.len() == 0 {
+        fail ConfigError { message: "input cannot be empty" }
+    }
+    let last: u8 = bytes[bytes.len() - 1]
+    let (num_len, mult): (u64, u64) = if last == 's' {
+        (bytes.len() - 1, 1)
+    } else if last == 'm' {
+        (bytes.len() - 1, 60)
+    } else if last == 'h' {
+        (bytes.len() - 1, 3600)
+    } else if (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z') {
+        fail ConfigError { message: "invalid time unit; valid units are 's', 'm', and 'h'" }
+    } else {
+        (bytes.len(), 1)
+    }
+    if num_len == 0 {
+        fail ConfigError { message: "invalid duration number" }
+    }
+    let num_v: view str = input[0..num_len]
+    let num: u64 = try {
+        std.num.parse_u64(num_v.to_owned())?
+    } catch {
+        _ => fail ConfigError { message: "invalid duration number" }
+    }
+    num * mult
+}
+
+priv fn validate_regex(pattern: str, field_name: str) -> () fails { ConfigError } {
+    let _ = try {
+        regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    } catch {
+        err => fail ConfigError { message: "invalid regex for '${field_name}': $err" }
+    }
+}
+
+priv fn validate_opt_regex(opt: view Option<str>, field_name: str) -> () fails { ConfigError } {
+    match opt {
+        .Some(p) => validate_regex(p, field_name)?
+        .None => ()
+    }
+}
+
+priv fn expect_str(val: view toml.Value, field: str) -> str fails { ConfigError } {
+    match val {
+        .Str { v } => v.clone()
+        _ => fail ConfigError { message: "expected string for '${field}'" }
+    }
+}
+
+priv fn expect_bool(val: view toml.Value, field: str) -> bool fails { ConfigError } {
+    match val {
+        .Bool { v } => v
+        _ => fail ConfigError { message: "expected boolean for '${field}'" }
+    }
+}
+
+priv fn expect_u32(val: view toml.Value, field: str) -> u32 fails { ConfigError } {
+    match val {
+        .Int { v } => {
+            if v < 0 || v > 4294967295 {
+                fail ConfigError { message: "value out of u32 range for '${field}'" }
+            }
+            v.to_u32()
+        }
+        _ => fail ConfigError { message: "expected integer for '${field}'" }
+    }
+}
+
+priv fn expect_str_vec(val: view toml.Value, field: str) -> Vec<str> fails { ConfigError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<str> = Vec.with_capacity<str>(items.len())
+            for i in 0..items.len() {
+                out.push(expect_str(items[i], field)?)
+            }
+            out
+        }
+        _ => fail ConfigError { message: "expected array of strings for '${field}'" }
+    }
+}
+
+priv fn parse_release_type(s: str) -> ReleaseType fails { ConfigError } {
+    if s == "prod" {
+        .Prod
+    } else if s == "pre" {
+        .Pre
+    } else if s == "auto" {
+        .Auto
+    } else {
+        fail ConfigError { message: "invalid git_release_type '${s}'; expected 'prod', 'pre', or 'auto'" }
+    }
+}
+
+priv fn parse_sorting(s: str) -> CommitSorting fails { ConfigError } {
+    if s == "oldest" {
+        .Oldest
+    } else if s == "newest" {
+        .Newest
+    } else {
+        fail ConfigError { message: "invalid sort_commits '${s}'; expected 'oldest' or 'newest'" }
+    }
+}
+
+priv fn parse_text_processors(val: view toml.Value, field: str) -> Vec<TextProcessorConfig> fails { ConfigError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<TextProcessorConfig> = Vec.with_capacity<TextProcessorConfig>(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .Table { entries } => {
+                        let pattern: Option<str> = .None
+                        let replace: Option<str> = .None
+                        let replace_command: Option<str> = .None
+                        for j in 0..entries.len() {
+                            let k: view str = entries[j].key
+                            if k == "pattern" {
+                                pattern = .Some(expect_str(entries[j].value, "pattern")?)
+                            } else if k == "replace" {
+                                replace = .Some(expect_str(entries[j].value, "replace")?)
+                            } else if k == "replace_command" {
+                                replace_command = .Some(expect_str(entries[j].value, "replace_command")?)
+                            } else {
+                                fail ConfigError { message: "unknown field '${k}' in ${field}" }
+                            }
+                        }
+                        let .Some(pat) = pattern else {
+                            fail ConfigError { message: "missing required field 'pattern' in ${field}" }
+                        }
+                        validate_regex(pat, "${field}.pattern")?
+                        out.push(TextProcessorConfig {
+                            pattern: pat
+                            replace: replace
+                            replace_command: replace_command
+                        })
+                    }
+                    _ => fail ConfigError { message: "expected table entries in '${field}'" }
+                }
+            }
+            out
+        }
+        _ => fail ConfigError { message: "expected array for '${field}'" }
+    }
+}
+
+priv fn parse_link_parsers(val: view toml.Value) -> Vec<LinkParserConfig> fails { ConfigError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<LinkParserConfig> = Vec.with_capacity<LinkParserConfig>(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .Table { entries } => {
+                        let pattern: Option<str> = .None
+                        let href: Option<str> = .None
+                        let text: Option<str> = .None
+                        for j in 0..entries.len() {
+                            let k: view str = entries[j].key
+                            if k == "pattern" {
+                                pattern = .Some(expect_str(entries[j].value, "pattern")?)
+                            } else if k == "href" {
+                                href = .Some(expect_str(entries[j].value, "href")?)
+                            } else if k == "text" {
+                                text = .Some(expect_str(entries[j].value, "text")?)
+                            } else {
+                                fail ConfigError { message: "unknown field '${k}' in link_parsers" }
+                            }
+                        }
+                        let .Some(pat) = pattern else {
+                            fail ConfigError { message: "missing required field 'pattern' in link_parsers" }
+                        }
+                        let .Some(h) = href else {
+                            fail ConfigError { message: "missing required field 'href' in link_parsers" }
+                        }
+                        validate_regex(pat, "link_parsers.pattern")?
+                        out.push(LinkParserConfig { pattern: pat, href: h, text: text })
+                    }
+                    _ => fail ConfigError { message: "expected table entries in 'link_parsers'" }
+                }
+            }
+            out
+        }
+        _ => fail ConfigError { message: "expected array for 'link_parsers'" }
+    }
+}
+
+priv fn parse_commit_parsers(val: view toml.Value) -> Vec<CommitParserConfig> fails { ConfigError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<CommitParserConfig> = Vec.with_capacity<CommitParserConfig>(items.len())
+            for i in 0..items.len() {
+                match items[i] {
+                    .Table { entries } => {
+                        let cp: CommitParserConfig = CommitParserConfig {}
+                        for j in 0..entries.len() {
+                            let k: view str = entries[j].key
+                            if k == "message" {
+                                let v: str = expect_str(entries[j].value, "message")?
+                                validate_regex(v, "commit_parsers.message")?
+                                cp.message = .Some(v)
+                            } else if k == "body" {
+                                let v: str = expect_str(entries[j].value, "body")?
+                                validate_regex(v, "commit_parsers.body")?
+                                cp.body = .Some(v)
+                            } else if k == "footer" {
+                                let v: str = expect_str(entries[j].value, "footer")?
+                                validate_regex(v, "commit_parsers.footer")?
+                                cp.footer = .Some(v)
+                            } else if k == "group" {
+                                cp.group = .Some(expect_str(entries[j].value, "group")?)
+                            } else if k == "default_scope" {
+                                cp.default_scope = .Some(expect_str(entries[j].value, "default_scope")?)
+                            } else if k == "scope" {
+                                cp.scope = .Some(expect_str(entries[j].value, "scope")?)
+                            } else if k == "skip" {
+                                cp.skip = .Some(expect_bool(entries[j].value, "skip")?)
+                            } else if k == "continue" {
+                                cp.continue_matching = .Some(expect_bool(entries[j].value, "continue")?)
+                            } else if k == "field" {
+                                cp.field = .Some(expect_str(entries[j].value, "field")?)
+                            } else if k == "pattern" {
+                                let v: str = expect_str(entries[j].value, "pattern")?
+                                validate_regex(v, "commit_parsers.pattern")?
+                                cp.pattern = .Some(v)
+                            } else if k == "sha" {
+                                cp.sha = .Some(expect_str(entries[j].value, "sha")?)
+                            } else {
+                                fail ConfigError { message: "unknown field '${k}' in commit_parsers" }
+                            }
+                        }
+                        out.push(cp)
+                    }
+                    _ => fail ConfigError { message: "expected table entries in 'commit_parsers'" }
+                }
+            }
+            out
+        }
+        _ => fail ConfigError { message: "expected array for 'commit_parsers'" }
+    }
+}
+
+priv fn parse_changelog_section(entries: [toml.Entry]) -> ChangelogSectionConfig fails { ConfigError } {
+    let cfg: ChangelogSectionConfig = ChangelogSectionConfig.default()
+    for i in 0..entries.len() {
+        let k: view str = entries[i].key
+        if k == "header" {
+            cfg.header = .Some(expect_str(entries[i].value, "header")?)
+        } else if k == "body" {
+            cfg.body = .Some(expect_str(entries[i].value, "body")?)
+        } else if k == "trim" {
+            cfg.trim = .Some(expect_bool(entries[i].value, "trim")?)
+        } else if k == "commit_preprocessors" {
+            cfg.commit_preprocessors = .Some(parse_text_processors(entries[i].value, "commit_preprocessors")?)
+        } else if k == "postprocessors" {
+            cfg.postprocessors = .Some(parse_text_processors(entries[i].value, "postprocessors")?)
+        } else if k == "sort_commits" {
+            cfg.sort_commits = .Some(parse_sorting(expect_str(entries[i].value, "sort_commits")?)?)
+        } else if k == "link_parsers" {
+            cfg.link_parsers = .Some(parse_link_parsers(entries[i].value)?)
+        } else if k == "commit_parsers" {
+            cfg.commit_parsers = .Some(parse_commit_parsers(entries[i].value)?)
+        } else if k == "protect_breaking_commits" {
+            cfg.protect_breaking_commits = .Some(expect_bool(entries[i].value, "protect_breaking_commits")?)
+        } else if k == "tag_pattern" {
+            let v: str = expect_str(entries[i].value, "tag_pattern")?
+            validate_regex(v, "changelog.tag_pattern")?
+            cfg.tag_pattern = .Some(v)
+        } else {
+            fail ConfigError { message: "unknown field '${k}' in [changelog]" }
+        }
+    }
+    cfg
+}
+
+priv fn apply_package_common_field(mut pc: PackageConfig, key: view str, val: view toml.Value) -> bool fails { ConfigError } {
+    if key == "changelog_path" {
+        pc.changelog_path = .Some(expect_str(val, "changelog_path")?)
+    } else if key == "changelog_update" {
+        pc.changelog_update = .Some(expect_bool(val, "changelog_update")?)
+    } else if key == "features_always_increment_minor" {
+        pc.features_always_increment_minor = .Some(expect_bool(val, "features_always_increment_minor")?)
+    } else if key == "breaking_always_increment_major" {
+        pc.breaking_always_increment_major = .Some(expect_bool(val, "breaking_always_increment_major")?)
+    } else if key == "git_release_enable" {
+        pc.git_release_enable = .Some(expect_bool(val, "git_release_enable")?)
+    } else if key == "git_release_body" {
+        pc.git_release_body = .Some(expect_str(val, "git_release_body")?)
+    } else if key == "git_release_type" {
+        pc.git_release_type = .Some(parse_release_type(expect_str(val, "git_release_type")?)?)
+    } else if key == "git_release_draft" {
+        pc.git_release_draft = .Some(expect_bool(val, "git_release_draft")?)
+    } else if key == "git_release_latest" {
+        pc.git_release_latest = .Some(expect_bool(val, "git_release_latest")?)
+    } else if key == "git_release_name" {
+        pc.git_release_name = .Some(expect_str(val, "git_release_name")?)
+    } else if key == "git_release_generate_notes" {
+        pc.git_release_generate_notes = .Some(expect_bool(val, "git_release_generate_notes")?)
+    } else if key == "git_tag_enable" {
+        pc.git_tag_enable = .Some(expect_bool(val, "git_tag_enable")?)
+    } else if key == "git_tag_name" {
+        pc.git_tag_name = .Some(expect_str(val, "git_tag_name")?)
+    } else if key == "release" {
+        pc.release = .Some(expect_bool(val, "release")?)
+    } else if key == "custom_minor_increment_regex" {
+        let v: str = expect_str(val, "custom_minor_increment_regex")?
+        validate_regex(v, "custom_minor_increment_regex")?
+        pc.custom_minor_increment_regex = .Some(v)
+    } else if key == "custom_major_increment_regex" {
+        let v: str = expect_str(val, "custom_major_increment_regex")?
+        validate_regex(v, "custom_major_increment_regex")?
+        pc.custom_major_increment_regex = .Some(v)
+    } else if key == "no_increment_regex" {
+        let v: str = expect_str(val, "no_increment_regex")?
+        validate_regex(v, "no_increment_regex")?
+        pc.no_increment_regex = .Some(v)
+    } else if key == "verify_check" {
+        pc.verify_check = .Some(expect_bool(val, "verify_check")?)
+    } else if key == "verify_lint" {
+        pc.verify_lint = .Some(expect_bool(val, "verify_lint")?)
+    } else if key == "verify_test" {
+        pc.verify_test = .Some(expect_bool(val, "verify_test")?)
+    } else {
+        return false
+    }
+    true
+}
+
+priv fn parse_workspace_section(entries: [toml.Entry]) -> WorkspaceConfig fails { ConfigError } {
+    let ws: WorkspaceConfig = WorkspaceConfig.default()
+    for i in 0..entries.len() {
+        let k: view str = entries[i].key
+        if apply_package_common_field(mut ws.defaults, k, entries[i].value)? {
+            continue
+        }
+        if k == "allow_dirty" {
+            ws.allow_dirty = .Some(expect_bool(entries[i].value, "allow_dirty")?)
+        } else if k == "changelog_config" {
+            ws.changelog_config = .Some(expect_str(entries[i].value, "changelog_config")?)
+        } else if k == "dependencies_update" {
+            ws.dependencies_update = .Some(expect_bool(entries[i].value, "dependencies_update")?)
+        } else if k == "pr_name" {
+            ws.pr_name = .Some(expect_str(entries[i].value, "pr_name")?)
+        } else if k == "pr_body" {
+            ws.pr_body = .Some(expect_str(entries[i].value, "pr_body")?)
+        } else if k == "pr_draft" {
+            ws.pr_draft = expect_bool(entries[i].value, "pr_draft")?
+        } else if k == "pr_labels" {
+            ws.pr_labels = expect_str_vec(entries[i].value, "pr_labels")?
+        } else if k == "pr_branch_prefix" {
+            ws.pr_branch_prefix = .Some(expect_str(entries[i].value, "pr_branch_prefix")?)
+        } else if k == "publish_timeout" {
+            let v: str = expect_str(entries[i].value, "publish_timeout")?
+            let _ = parse_duration_secs(v)?
+            ws.publish_timeout = .Some(v)
+        } else if k == "repo_url" {
+            let v: str = expect_str(entries[i].value, "repo_url")?
+            let _ = try {
+                RepoUrl.parse(v)?
+            } catch {
+                RepoUrlError { message } => fail ConfigError { message: "invalid repo_url '${v}': ${message}" }
+            }
+            ws.repo_url = .Some(v)
+        } else if k == "release_commits" {
+            let v: str = expect_str(entries[i].value, "release_commits")?
+            validate_regex(v, "release_commits")?
+            ws.release_commits = .Some(v)
+        } else if k == "release_always" {
+            ws.release_always = .Some(expect_bool(entries[i].value, "release_always")?)
+        } else if k == "max_analyze_commits" {
+            ws.max_analyze_commits = expect_u32(entries[i].value, "max_analyze_commits")?
+        } else {
+            fail ConfigError { message: "unknown field '${k}' in [workspace]" }
+        }
+    }
+    ws
+}
+
+priv fn parse_packages_array(val: view toml.Value) -> Vec<PackageOverride> fails { ConfigError } {
+    match val {
+        .Array { items } => {
+            let out: Vec<PackageOverride> = Vec.with_capacity<PackageOverride>(items.len())
+            let seen: Set<str> = Set.new()
+            for i in 0..items.len() {
+                match items[i] {
+                    .Table { entries } => {
+                        let name: Option<str> = .None
+                        let common: PackageConfig = PackageConfig.default()
+                        let changelog_include: Option<Vec<str>> = .None
+                        let version_group: Option<str> = .None
+                        for j in 0..entries.len() {
+                            let k: view str = entries[j].key
+                            if k == "name" {
+                                name = .Some(expect_str(entries[j].value, "package.name")?)
+                            } else if k == "changelog_include" {
+                                changelog_include = .Some(expect_str_vec(entries[j].value, "changelog_include")?)
+                            } else if k == "version_group" {
+                                version_group = .Some(expect_str(entries[j].value, "version_group")?)
+                            } else if !apply_package_common_field(mut common, k, entries[j].value)? {
+                                fail ConfigError { message: "unknown field '${k}' in [[package]]" }
+                            }
+                        }
+                        let .Some(pkg_name) = name else {
+                            fail ConfigError { message: "missing required field 'name' in [[package]]" }
+                        }
+                        if pkg_name.is_empty() {
+                            fail ConfigError { message: "package name cannot be empty in [[package]]" }
+                        }
+                        if !seen.insert(pkg_name.clone()) {
+                            fail ConfigError { message: "package '${pkg_name}' is configured more than once" }
+                        }
+                        out.push(PackageOverride {
+                            name: pkg_name
+                            common: common
+                            changelog_include: changelog_include
+                            version_group: version_group
+                        })
+                    }
+                    _ => fail ConfigError { message: "expected table entries in [[package]]" }
+                }
+            }
+            out
+        }
+        _ => fail ConfigError { message: "expected array of tables for 'package'" }
+    }
+}
+
+pub fn Config.parse_toml(text: str) -> Config fails { ConfigError } {
+    let doc: toml.Value = try {
+        toml.parse(text)?
+    } catch {
+        err => fail ConfigError { message: "TOML parse error: $err" }
+    }
+    let cfg: Config = Config.default()
+    match doc {
+        .Table { entries } => {
+            for i in 0..entries.len() {
+                let k: view str = entries[i].key
+                if k == "workspace" {
+                    match entries[i].value {
+                        .Table { entries: ws_entries } => {
+                            cfg.workspace = parse_workspace_section(ws_entries.view_of())?
+                        }
+                        _ => fail ConfigError { message: "expected table for [workspace]" }
+                    }
+                } else if k == "changelog" {
+                    match entries[i].value {
+                        .Table { entries: cl_entries } => {
+                            cfg.changelog = parse_changelog_section(cl_entries.view_of())?
+                        }
+                        _ => fail ConfigError { message: "expected table for [changelog]" }
+                    }
+                } else if k == "package" {
+                    cfg.packages = parse_packages_array(entries[i].value)?
+                } else {
+                    fail ConfigError { message: "unknown field '${k}', expected one of 'workspace', 'changelog', 'package'" }
+                }
+            }
+        }
+        _ => fail ConfigError { message: "expected TOML table at document root" }
+    }
+    cfg.validate()?
+    cfg
+}
+
+pub fn Config.validate(config: Config) -> () fails { ConfigError } {
+    if config.workspace.changelog_config.is_some() && !config.changelog.is_default() {
+        fail ConfigError {
+            message: "cannot specify both 'workspace.changelog_config' and inline '[changelog]' settings"
+        }
+    }
+    match config.workspace.publish_timeout {
+        .Some(ref_t) => {
+            let _ = parse_duration_secs(ref_t)?
+        }
+        .None => ()
+    }
+    validate_opt_regex(config.workspace.release_commits, "workspace.release_commits")?
+    validate_opt_regex(config.workspace.defaults.custom_minor_increment_regex, "workspace.custom_minor_increment_regex")?
+    validate_opt_regex(config.workspace.defaults.custom_major_increment_regex, "workspace.custom_major_increment_regex")?
+    validate_opt_regex(config.workspace.defaults.no_increment_regex, "workspace.no_increment_regex")?
+
+    let seen: Set<str> = Set.new()
+    for i in 0..config.packages.len() {
+        let p: view PackageOverride = config.packages[i]
+        if p.name.is_empty() {
+            fail ConfigError { message: "package name cannot be empty in [[package]]" }
+        }
+        if !seen.insert(p.name.clone()) {
+            fail ConfigError { message: "package '${p.name}' is configured more than once" }
+        }
+        validate_opt_regex(p.common.custom_minor_increment_regex, "package.custom_minor_increment_regex")?
+        validate_opt_regex(p.common.custom_major_increment_regex, "package.custom_major_increment_regex")?
+        validate_opt_regex(p.common.no_increment_regex, "package.no_increment_regex")?
+    }
+}
+
+pub fn WorkspaceConfig.publish_timeout_secs(ws: WorkspaceConfig) -> u64 fails { ConfigError } {
+    match ws.publish_timeout {
+        .Some(t) => parse_duration_secs(t)?
+        .None => DEFAULT_PUBLISH_TIMEOUT_SECS
+    }
+}
+
+priv fn opt_or_str(a: view Option<str>, b: view Option<str>) -> Option<str> {
+    match a {
+        .Some(v) => .Some(v.clone())
+        .None => match b {
+            .Some(bv) => .Some(bv.clone())
+            .None => .None
+        }
+    }
+}
+
+priv fn opt_or_bool(a: Option<bool>, b: Option<bool>, fallback: bool) -> bool {
+    a ?? (b ?? fallback)
+}
+
+pub fn Config.effective_package(config: Config, name: str) -> EffectivePackageConfig {
+    let d: view PackageConfig = config.workspace.defaults
+    let ov_opt: Option<view PackageOverride> = .None
+    for i in 0..config.packages.len() {
+        if config.packages[i].name == name {
+            ov_opt = .Some(config.packages[i])
+            break
+        }
+    }
+    let pc: PackageConfig = match ov_opt {
+        .Some(ov) => ov.common.clone()
+        .None => PackageConfig.default()
+    }
+    let changelog_include: Vec<str> = match ov_opt {
+        .Some(ov) => ov.changelog_include.clone() ?? []
+        .None => []
+    }
+    let version_group: Option<str> = match ov_opt {
+        .Some(ov) => ov.version_group.clone()
+        .None => .None
+    }
+    let release_enabled: bool = opt_or_bool(pc.release, d.release, true)
+    let mode: ReleaseMode = if release_enabled {
+        .Enabled {
+            git_tag: opt_or_bool(pc.git_tag_enable, d.git_tag_enable, true)
+            git_release: opt_or_bool(pc.git_release_enable, d.git_release_enable, true)
+        }
+    } else {
+        .Disabled
+    }
+    EffectivePackageConfig {
+        name: name.clone()
+        mode: mode
+        changelog_path: opt_or_str(pc.changelog_path, d.changelog_path)
+        changelog_update: opt_or_bool(pc.changelog_update, d.changelog_update, true)
+        changelog_include: changelog_include
+        version_group: version_group
+        features_always_increment_minor: opt_or_bool(pc.features_always_increment_minor, d.features_always_increment_minor, false)
+        breaking_always_increment_major: opt_or_bool(pc.breaking_always_increment_major, d.breaking_always_increment_major, false)
+        git_release_type: pc.git_release_type ?? (d.git_release_type ?? .Prod)
+        git_release_draft: opt_or_bool(pc.git_release_draft, d.git_release_draft, false)
+        git_release_latest: match pc.git_release_latest {
+            .Some(v) => .Some(v)
+            .None => d.git_release_latest
+        }
+        git_release_name: opt_or_str(pc.git_release_name, d.git_release_name)
+        git_release_body: opt_or_str(pc.git_release_body, d.git_release_body)
+        git_release_generate_notes: opt_or_bool(pc.git_release_generate_notes, d.git_release_generate_notes, false)
+        git_tag_name: opt_or_str(pc.git_tag_name, d.git_tag_name)
+        custom_minor_increment_regex: opt_or_str(pc.custom_minor_increment_regex, d.custom_minor_increment_regex)
+        custom_major_increment_regex: opt_or_str(pc.custom_major_increment_regex, d.custom_major_increment_regex)
+        no_increment_regex: opt_or_str(pc.no_increment_regex, d.no_increment_regex)
+        verify_check: opt_or_bool(pc.verify_check, d.verify_check, true)
+        verify_lint: opt_or_bool(pc.verify_lint, d.verify_lint, true)
+        verify_test: opt_or_bool(pc.verify_test, d.verify_test, true)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VerifyOptions {
+    pub release_mode: bool = false
+    pub allow_dirty: bool = false
+}
+
+pub fn EffectivePackageConfig.to_verify_config(eff: EffectivePackageConfig, options: VerifyOptions) -> VerifyConfig {
+    VerifyConfig {
+        check: eff.verify_check
+        lint: eff.verify_lint
+        run_tests: eff.verify_test
+        release_mode: options.release_mode
+        allow_dirty: options.allow_dirty
+    }
+}
+
+priv fn join_config_path(dir: str, rel: str) -> str {
+    if dir.is_empty() || dir == "." {
+        rel.clone()
+    } else if dir.ends_with("/") || dir.ends_with("\\") {
+        "${dir}${rel}"
+    } else {
+        "${dir}/${rel}"
+    }
+}
+
+pub fn load_default_config_in(dir: str) -> Config needs { Fs } fails { ConfigError } {
+    let paths: Vec<str> = default_config_paths()
+    for i in 0..paths.len() {
+        let candidate: str = join_config_path(dir, paths[i])
+        let content_opt: Option<str> = try {
+            .Some(Fs.read_text(candidate)?)
+        } catch {
+            FsError.NotFound { .. } => .None
+            FsError.NotADirectory { .. } => .None
+            err => fail ConfigError { message: "failed to read config file '${candidate}': $err" }
+        }
+        match content_opt {
+            .Some(contents) => return Config.parse_toml(contents)?
+            .None => ()
+        }
+    }
+    Config.default()
+}
+
+pub fn load_config(explicit_path: Option<str>, dir: str) -> Config needs { Fs } fails { ConfigError } {
+    match explicit_path {
+        .Some(path) => {
+            let contents: str = try {
+                Fs.read_text(path)?
+            } catch {
+                FsError.NotFound { .. } => fail ConfigError { message: "specified config file '${path}' does not exist" }
+                FsError.NotADirectory { .. } => fail ConfigError { message: "specified config file '${path}' does not exist" }
+                err => fail ConfigError { message: "failed to read config file '${path}': $err" }
+            }
+            Config.parse_toml(contents)?
+        }
+        .None => load_default_config_in(dir)?
+    }
+}

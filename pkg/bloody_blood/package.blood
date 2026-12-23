@@ -1,0 +1,10 @@
+/// Pure capability-free Blood manifest, workspace, lockfile, and copy-dir backend.
+Package {
+    name: "bloody_blood"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "bloody_core" }
+    ]
+}

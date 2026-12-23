@@ -1,0 +1,417 @@
+// Git repository URL parser and forge endpoint builder matching release-plz repo_url.rs.
+namespace bloody_core
+
+@derive(Copy, Eq, Show)
+pub enum ForgeKind {
+    GitHub
+    GitLab
+    Gitea
+}
+
+@derive(Eq, Show)
+pub struct RepoUrlError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct RepoUrl {
+    pub scheme: str
+    pub host: str
+    pub port: Option<u16>
+    pub owner: str
+    pub name: str
+    pub path: str
+}
+
+priv fn is_unreserved_url_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '-'
+        || b == '.'
+        || b == '_'
+        || b == '~'
+}
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    if nibble < 10 {
+        '0' + nibble
+    } else {
+        'A' + (nibble - 10)
+    }
+}
+
+/// Percent-encodes a URL component, preserving only ASCII alphanumerics and `-._~`.
+pub fn encode_component(value: str) -> str {
+    let bytes: [u8] = value
+    let needs_encode: bool = for i in 0..bytes.len() {
+        if !is_unreserved_url_byte(bytes[i]) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_encode {
+        return value.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len() * 3)
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if is_unreserved_url_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4))
+            out.push_byte(hex_upper(b & 15))
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => value.clone()
+    }
+}
+
+priv fn ascii_lower_str(s: view str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.to_owned()
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: view str, b: view str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0..ab.len() {
+        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32 } else { ab[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32 } else { bb[i] }
+        if ca != cb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn parse_port_u16(s: view str) -> Option<u16> {
+    let bytes: [u8] = s
+    if bytes.len() == 0 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            return .None
+        }
+        val = val * 10 + (b - '0').to_u64()
+        if val > 65535 {
+            return .None
+        }
+    }
+    .Some(val.to_u16())
+}
+
+priv fn strip_userinfo(authority: view str) -> view str {
+    let bytes: [u8] = authority
+    let last_at: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '@' {
+            last_at = .Some(i)
+        }
+    }
+    match last_at {
+        .Some(at) => authority[at + 1..authority.len()]
+        .None => authority
+    }
+}
+
+priv fn parse_host_port(host_port: view str) -> (str, Option<u16>) fails { RepoUrlError } {
+    let bytes: [u8] = host_port
+    if bytes.len() == 0 {
+        fail RepoUrlError { message: "cannot determine host" }
+    }
+    if bytes[0] == '[' {
+        let close: Option<u64> = .None
+        for i in 1..bytes.len() {
+            if bytes[i] == ']' {
+                close = .Some(i)
+                break
+            }
+        }
+        let .Some(idx) = close else {
+            fail RepoUrlError { message: "unclosed IPv6 host bracket" }
+        }
+        let host_v: view str = host_port[0..idx + 1]
+        if idx + 1 == bytes.len() {
+            return (ascii_lower_str(host_v), .None)
+        }
+        if bytes[idx + 1] != ':' {
+            fail RepoUrlError { message: "invalid host port syntax" }
+        }
+        let port_v: view str = host_port[idx + 2..bytes.len()]
+        let .Some(p) = parse_port_u16(port_v) else {
+            fail RepoUrlError { message: "invalid port number" }
+        }
+        return (ascii_lower_str(host_v), .Some(p))
+    }
+
+    let colon: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    match colon {
+        .Some(c) => {
+            let host_v: view str = host_port[0..c]
+            if host_v.is_empty() {
+                fail RepoUrlError { message: "cannot determine host" }
+            }
+            let port_v: view str = host_port[c + 1..bytes.len()]
+            let .Some(p) = parse_port_u16(port_v) else {
+                fail RepoUrlError { message: "invalid port number" }
+            }
+            (ascii_lower_str(host_v), .Some(p))
+        }
+        .None => (ascii_lower_str(host_port), .None)
+    }
+}
+
+priv fn repo_url_from_parts(
+    host: str
+    port: Option<u16>
+    scheme: str
+    raw_path: view str
+) -> RepoUrl fails { RepoUrlError } {
+    let pbytes: [u8] = raw_path
+    let plen: u64 = pbytes.len()
+    if plen > 0 && pbytes[plen - 1] == '/' {
+        plen -= 1
+    }
+    let no_slash: view str = raw_path[0..plen]
+    let trimmed_len: u64 = no_slash.len()
+    if no_slash.ends_with(".git") {
+        trimmed_len -= 4
+    }
+    let clean_path: view str = no_slash[0..trimmed_len]
+    let provider_start: u64 = if clean_path.len() > 0 && clean_path.byte(0) == '/' { 1 } else { 0 }
+    let provider_path: view str = clean_path[provider_start..clean_path.len()]
+    let split_idx: Option<u64> = .None
+    let pp_bytes: [u8] = provider_path
+    for i in 0..pp_bytes.len() {
+        if pp_bytes[i] == '/' {
+            split_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(slash) = split_idx else {
+        fail RepoUrlError { message: "cannot determine git provider" }
+    }
+    let owner_v: view str = provider_path[0..slash]
+    let name_v: view str = provider_path[slash + 1..provider_path.len()]
+    if owner_v.is_empty() || name_v.is_empty() {
+        fail RepoUrlError { message: "cannot determine git provider" }
+    }
+    RepoUrl {
+        scheme: scheme.clone()
+        host: host.clone()
+        port: port
+        owner: owner_v.to_owned()
+        name: name_v.to_owned()
+        path: clean_path.to_owned()
+    }
+}
+
+priv fn parse_scp_url(url: str) -> RepoUrl fails { RepoUrlError } {
+    let bytes: [u8] = url
+    let first_colon: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == ':' {
+            first_colon = .Some(i)
+            break
+        }
+    }
+    let at_pos: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '@' {
+            at_pos = .Some(i)
+            break
+        }
+    }
+    let host_start: u64 = match at_pos {
+        .Some(at) => {
+            match first_colon {
+                .Some(c) => if at < c { at + 1 } else { 0 }
+                .None => at + 1
+            }
+        }
+        .None => 0
+    }
+
+    let separator_opt: Option<u64> = if host_start < bytes.len() && bytes[host_start] == '[' {
+        let found: Option<u64> = .None
+        let i: u64 = host_start
+        while i + 1 < bytes.len() {
+            if bytes[i] == ']' && bytes[i + 1] == ':' {
+                found = .Some(i + 1)
+                break
+            }
+            i += 1
+        }
+        found
+    } else {
+        first_colon
+    }
+    let .Some(separator) = separator_opt else {
+        fail RepoUrlError { message: "cannot determine host" }
+    }
+
+    let authority: view str = url[0..separator]
+    let path_v: view str = url[separator + 1..bytes.len()]
+    if authority.is_empty() || authority.contains("/") || path_v.is_empty() {
+        fail RepoUrlError { message: "invalid SCP-style git URL" }
+    }
+    let host_port: view str = strip_userinfo(authority)
+    let (host, port) = parse_host_port(host_port)?
+    repo_url_from_parts(host, port, "ssh", path_v)?
+}
+
+priv fn parse_scheme_url(url: str, sep_idx: u64) -> RepoUrl fails { RepoUrlError } {
+    let bytes: [u8] = url
+    let raw_scheme: view str = url[0..sep_idx]
+    let scheme_lower: str = ascii_lower_str(raw_scheme)
+    if scheme_lower == "file" {
+        fail RepoUrlError { message: "local file URLs do not identify a git provider" }
+    }
+    let scheme: str = if scheme_lower == "git+ssh" || scheme_lower == "ssh+git" {
+        "ssh"
+    } else {
+        scheme_lower
+    }
+    let rest_start: u64 = sep_idx + 3
+    let path_start: u64 = bytes.len()
+    for i in rest_start..bytes.len() {
+        if bytes[i] == '/' {
+            path_start = i
+            break
+        }
+    }
+    let authority: view str = url[rest_start..path_start]
+    let host_port: view str = strip_userinfo(authority)
+    let (host, port) = parse_host_port(host_port)?
+    let path_v: view str = url[path_start..bytes.len()]
+    repo_url_from_parts(host, port, scheme, path_v)?
+}
+
+pub fn RepoUrl.parse(git_host_url: str) -> RepoUrl fails { RepoUrlError } {
+    let bytes: [u8] = git_host_url
+    if bytes.len() >= 3
+        && is_ascii_letter(bytes[0])
+        && bytes[1] == ':'
+        && (bytes[2] == '/' || bytes[2] == '\\')
+    {
+        fail RepoUrlError { message: "local file paths do not identify a git provider" }
+    }
+    let sep: Option<u64> = try {
+        .Some(git_host_url.find("://")?)
+    } catch {
+        NotFound => .None
+    }
+    match sep {
+        .Some(idx) => parse_scheme_url(git_host_url, idx)?
+        .None => parse_scp_url(git_host_url)?
+    }
+}
+
+priv fn host_with_port(host: str, port: Option<u16>) -> str {
+    match port {
+        .Some(p) => "${host}:${p.to_u64()}"
+        .None => host.clone()
+    }
+}
+
+priv fn api_scheme(r: RepoUrl) -> str {
+    if eq_ignore_ascii_case(r.scheme, "http") { "http" } else { "https" }
+}
+
+priv fn https_port(r: RepoUrl) -> Option<u16> {
+    if eq_ignore_ascii_case(r.scheme, "http") || eq_ignore_ascii_case(r.scheme, "https") {
+        r.port
+    } else {
+        .None
+    }
+}
+
+pub fn RepoUrl.is_on_github(r: RepoUrl) -> bool {
+    r.host.contains("github")
+}
+
+pub fn RepoUrl.is_on_github_dot_com(r: RepoUrl) -> bool {
+    r.host == "github.com" || r.host == "ssh.github.com" || r.host == "www.github.com"
+}
+
+pub fn RepoUrl.full_host(r: RepoUrl) -> str {
+    let hp: str = host_with_port(r.host, https_port(r))
+    "https://${hp}/${r.owner}/${r.name}"
+}
+
+pub fn RepoUrl.git_release_link(r: RepoUrl, prev_tag: str, new_tag: str) -> str {
+    let host: str = r.full_host()
+    if prev_tag == new_tag {
+        "${host}/releases/tag/${new_tag}"
+    } else {
+        "${host}/compare/${prev_tag}...${new_tag}"
+    }
+}
+
+pub fn RepoUrl.git_pr_link_for(r: RepoUrl, forge: ForgeKind) -> str {
+    let host: str = r.full_host()
+    let pull_path: str = match forge {
+        .GitHub => "pull"
+        .Gitea => "pulls"
+        .GitLab => "-/merge_requests"
+    }
+    "${host}/${pull_path}"
+}
+
+pub fn RepoUrl.gitea_api_url(r: RepoUrl) -> str {
+    let hp: str = host_with_port(r.host, r.port)
+    "${r.scheme}://${hp}/api/v1/"
+}
+
+pub fn RepoUrl.gitlab_api_url(r: RepoUrl) -> str {
+    let pbytes: [u8] = r.path
+    let start: u64 = if pbytes.len() > 0 && pbytes[0] == '/' { 1 } else { 0 }
+    let stripped: view str = r.path[start..pbytes.len()]
+    let prj_path: str = encode_component(stripped.to_owned())
+    let scheme: str = if r.scheme == "ssh" { "https" } else { r.scheme.clone() }
+    let hp: str = host_with_port(r.host, r.port)
+    "${scheme}://${hp}/api/v4/projects/${prj_path}"
+}
+
+pub fn RepoUrl.github_api_url(r: RepoUrl) -> str {
+    if r.is_on_github_dot_com() {
+        return "https://api.github.com/"
+    }
+    let hp: str = host_with_port(r.host, https_port(r))
+    "${api_scheme(r)}://${hp}/api/v3/"
+}

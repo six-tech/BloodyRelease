@@ -1,0 +1,12 @@
+/// Pure capability-free core logic, contracts, and protocol codecs for BloodyRelease.
+Package {
+    name: "bloody_core"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "semver", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

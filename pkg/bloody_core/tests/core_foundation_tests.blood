@@ -1,0 +1,594 @@
+// Core foundation tests: RepoUrl (22 cases), release_order + cycles, SecretToken, Config, Diff, FakePackage.
+namespace bloody_core
+
+priv fn assert_order_names(g: WorkspaceGraph, expected: [str]) -> () fails { CycleError } {
+    let ordered: Vec<PackageId> = g.release_order()?
+    assert ordered.len() == expected.len()
+    for i in 0..expected.len() {
+        let .Some(p) = g.package_view(ordered[i]) else {
+            assert false
+            return ()
+        }
+        assert p.name == expected[i]
+    }
+}
+
+priv fn assert_repo_url_err(url: str) {
+    let failed: bool = try {
+        let _ = RepoUrl.parse(url)?
+        false
+    } catch {
+        RepoUrlError { .. } => true
+    }
+    assert failed
+}
+
+priv fn assert_config_err(toml_text: str) {
+    let failed: bool = try {
+        let _ = Config.parse_toml(toml_text)?
+        false
+    } catch {
+        ConfigError { .. } => true
+    }
+    assert failed
+}
+
+priv fn assert_duration_err(raw: str) {
+    let failed: bool = try {
+        let _ = parse_duration_secs(raw)?
+        false
+    } catch {
+        ConfigError { .. } => true
+    }
+    assert failed
+}
+
+// --- SecretToken redaction ---
+
+test "secret: Show and interpolation always redact token" {
+    let tok: SecretToken = SecretToken.new("ghp_super_secret_token_123")
+    assert std.text.show(tok) == "<redacted>"
+    assert "token=${tok}" == "token=<redacted>"
+    assert tok.expose_str() == "ghp_super_secret_token_123"
+    assert !tok.is_empty()
+    let empty_tok: SecretToken = SecretToken.new("")
+    assert empty_tok.is_empty()
+    assert std.text.show(empty_tok) == "<redacted>"
+}
+
+// --- FakePackage (3 upstream tests) ---
+
+test "fake_package: default has no entry and is lib" {
+    let p: FakePackage = FakePackage.new("pkg")
+    assert !p.has_entry
+    assert p.is_lib
+    assert p.version == "0.1.0"
+}
+
+test "fake_package: builders set entry, lib, version, caps" {
+    let p: FakePackage = FakePackage.new("pkg")
+        .with_version("1.2.3")
+        .with_entry(true)
+        .with_lib(false)
+        .with_caps(["Net"])
+    assert p.version == "1.2.3"
+    assert p.has_entry
+    assert !p.is_lib
+    assert p.caps.len() == 1
+    assert p.caps[0] == "Net"
+}
+
+test "fake_package: build_fake_graph assigns dense PackageIds" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("alpha").with_dependencies([FakeDependency.new("beta")])
+        FakePackage.new("beta")
+    ])
+    assert g.len() == 2
+    assert g.find_id("alpha") == .Some(PackageId { raw: 0 })
+    assert g.find_id("beta") == .Some(PackageId { raw: 1 })
+    assert g.edges_view().len() == 1
+}
+
+// --- Release order & cycle detection (8 upstream cases + scratch reuse) ---
+
+test "release_order: single package is returned" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("missing")])
+    ])
+    assert_order_names(g, ["a"])?
+}
+
+test "release_order: two packages cycle is detected" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b")])
+        FakePackage.new("b").with_dependencies([FakeDependency.new("a")])
+    ])
+    let msg: str = try {
+        let _ = g.release_order()?
+        ""
+    } catch {
+        err => err.message()
+    }
+    assert msg == "Circular dependency detected: a -> b"
+}
+
+test "release_order: two packages dev cycle is ok" {
+    let g1: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b").dev()])
+        FakePackage.new("b").with_dependencies([FakeDependency.new("a")])
+    ])
+    assert_order_names(g1, ["a", "b"])?
+
+    let g2: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("b").with_dependencies([FakeDependency.new("a")])
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b").dev()])
+    ])
+    assert_order_names(g2, ["a", "b"])?
+}
+
+test "release_order: three packages cycle is detected" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b"), FakeDependency.new("c")])
+        FakePackage.new("b").with_dependencies([FakeDependency.new("a")])
+        FakePackage.new("c").with_dependencies([FakeDependency.new("b")])
+    ])
+    let failed: bool = try {
+        let _ = g.release_order()?
+        false
+    } catch {
+        CycleError { .. } => true
+    }
+    assert failed
+}
+
+test "release_order: three packages are ordered" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b")])
+        FakePackage.new("b").with_dependencies([FakeDependency.new("c")])
+        FakePackage.new("c")
+    ])
+    assert_order_names(g, ["c", "b", "a"])?
+}
+
+test "release_order: shared dependency is released once" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b"), FakeDependency.new("c")])
+        FakePackage.new("b").with_dependencies([FakeDependency.new("d")])
+        FakePackage.new("c").with_dependencies([FakeDependency.new("d")])
+        FakePackage.new("d")
+    ])
+    assert_order_names(g, ["d", "b", "c", "a"])?
+}
+
+test "release_order: dev cycle with package in features is detected" {
+    let g: WorkspaceGraph = build_fake_graph([
+        FakePackage.new("a").with_dependencies([FakeDependency.new("b").dev().with_in_features()])
+        FakePackage.new("b").with_dependencies([FakeDependency.new("a")])
+    ])
+    let msg: str = try {
+        let _ = g.release_order()?
+        ""
+    } catch {
+        err => err.message()
+    }
+    assert msg == "Circular dependency detected: a -> b"
+}
+
+test "release_order: topo_sort_into reusable scratch matches workspace graph" {
+    let edges: Vec<DepEdge> = [
+        DepEdge { from: PackageId { raw: 0 }, to: PackageId { raw: 1 }, kind: .Workspace }
+        DepEdge { from: PackageId { raw: 1 }, to: PackageId { raw: 2 }, kind: .Workspace }
+    ]
+    let scratch: TopoScratch = TopoScratch.with_capacity(3, 2)
+    let out: Vec<PackageId> = Vec.with_capacity<PackageId>(3)
+    topo_sort_into(3, edges.view_of(), mut scratch, mut out)?
+    assert out.len() == 3
+    assert out[0] == PackageId { raw: 2 }
+    assert out[1] == PackageId { raw: 1 }
+    assert out[2] == PackageId { raw: 0 }
+    topo_sort_into(3, edges.view_of(), mut scratch, mut out)?
+    assert out[0] == PackageId { raw: 2 }
+}
+
+// --- url_utils encode_component ---
+
+test "repo_url: encode_component matches upstream" {
+    assert encode_component("") == ""
+    assert encode_component("azAZ09-._~") == "azAZ09-._~"
+    assert encode_component("group/subgroup/repo") == "group%2Fsubgroup%2Frepo"
+    assert encode_component("release/v1.0+test%2F") == "release%2Fv1.0%2Btest%252F"
+    assert encode_component("a b?c=d&e#f!*'()") == "a%20b%3Fc%3Dd%26e%23f%21%2A%27%28%29"
+    assert encode_component("café/🚀") == "caf%C3%A9%2F%F0%9F%9A%80"
+}
+
+// --- All 22 upstream RepoUrl tests ---
+
+test "repo_url: 01 gh_release_link_first_release" {
+    let r: RepoUrl = RepoUrl.parse("https://github.com/release-plz/release-plz")?
+    assert r.git_release_link("v0.0.1", "v0.0.1") == "https://github.com/release-plz/release-plz/releases/tag/v0.0.1"
+}
+
+test "repo_url: 02 gh_release_link_compare" {
+    let r: RepoUrl = RepoUrl.parse("https://github.com/release-plz/release-plz")?
+    assert r.git_release_link("v0.1.0", "v0.5.0") == "https://github.com/release-plz/release-plz/compare/v0.1.0...v0.5.0"
+}
+
+test "repo_url: 03 gitlab_api_url" {
+    let git_repo: RepoUrl = RepoUrl.parse("git@host.example.com:ab/cd/myproj.git")?
+    assert git_repo.gitlab_api_url() == "https://host.example.com/api/v4/projects/ab%2Fcd%2Fmyproj"
+    let http_repo: RepoUrl = RepoUrl.parse("https://host.example.com/ab/cd/myproj.git")?
+    assert http_repo.gitlab_api_url() == "https://host.example.com/api/v4/projects/ab%2Fcd%2Fmyproj"
+}
+
+test "repo_url: 04 standard_git_url_parts" {
+    let r1: RepoUrl = RepoUrl.parse("https://user:token@host.example.com:8443/ab/cd/myproj.git")?
+    assert r1.scheme == "https" && r1.host == "host.example.com" && r1.port == .Some(8443u16)
+    assert r1.owner == "ab" && r1.name == "cd/myproj" && r1.path == "/ab/cd/myproj"
+
+    let r2: RepoUrl = RepoUrl.parse("ssh://git@host.example.com:2222/ab/cd/myproj.git")?
+    assert r2.scheme == "ssh" && r2.host == "host.example.com" && r2.port == .Some(2222u16)
+    assert r2.path == "/ab/cd/myproj"
+
+    let r3: RepoUrl = RepoUrl.parse("git://host.example.com:9418/ab/cd/myproj.git")?
+    assert r3.scheme == "git" && r3.port == .Some(9418u16) && r3.path == "/ab/cd/myproj"
+
+    let r4: RepoUrl = RepoUrl.parse("git@host.example.com:ab/cd/myproj.git")?
+    assert r4.scheme == "ssh" && r4.port.is_none() && r4.owner == "ab" && r4.name == "cd/myproj" && r4.path == "ab/cd/myproj"
+
+    let r5: RepoUrl = RepoUrl.parse("host.example.com:ab/cd/myproj.git")?
+    assert r5.scheme == "ssh" && r5.port.is_none() && r5.path == "ab/cd/myproj"
+}
+
+test "repo_url: 05 trailing_slash_removed" {
+    let r1: RepoUrl = RepoUrl.parse("https://host.example.com/owner/repo.git/")?
+    assert r1.owner == "owner" && r1.name == "repo" && r1.path == "/owner/repo"
+    assert r1.full_host() == "https://host.example.com/owner/repo"
+    let r2: RepoUrl = RepoUrl.parse("git@host.example.com:owner/repo.git/")?
+    assert r2.owner == "owner" && r2.name == "repo" && r2.path == "owner/repo"
+    assert r2.full_host() == "https://host.example.com/owner/repo"
+}
+
+test "repo_url: 06 scp_hosts_can_match_url_schemes" {
+    let hosts: Vec<str> = ["http", "https", "ftp"]
+    for i in 0..hosts.len() {
+        let r: RepoUrl = RepoUrl.parse("${hosts[i]}:owner/repo.git")?
+        assert r.scheme == "ssh"
+        assert r.host == hosts[i]
+        assert r.owner == "owner"
+        assert r.name == "repo"
+    }
+}
+
+test "repo_url: 07 ssh_scheme_aliases_use_https_for_gitlab_api" {
+    let schemes: Vec<str> = ["ssh", "git+ssh", "ssh+git"]
+    for i in 0..schemes.len() {
+        let r: RepoUrl = RepoUrl.parse("${schemes[i]}://git@host.example.com/owner/repo.git")?
+        assert r.scheme == "ssh"
+        assert r.gitlab_api_url() == "https://host.example.com/api/v4/projects/owner%2Frepo"
+    }
+}
+
+test "repo_url: 08 windows_file_paths_rejected" {
+    assert_repo_url_err("C:\\owner\\repo.git")
+    assert_repo_url_err("C:\\owner/repo.git")
+    assert_repo_url_err("C:/owner/repo.git")
+    assert_repo_url_err("C://base/owner/repo.git")
+}
+
+test "repo_url: 09 scp_style_ipv6_url" {
+    let r: RepoUrl = RepoUrl.parse("git@[2001:db8::1]:owner/repo.git")?
+    assert r.scheme == "ssh"
+    assert r.host == "[2001:db8::1]"
+    assert r.owner == "owner"
+    assert r.name == "repo"
+    assert r.full_host() == "https://[2001:db8::1]/owner/repo"
+}
+
+test "repo_url: 10 scp_style_path_with_ipv6_separator" {
+    let r: RepoUrl = RepoUrl.parse("git@host.example.com:owner/repo]:archive.git")?
+    assert r.host == "host.example.com"
+    assert r.owner == "owner"
+    assert r.name == "repo]:archive"
+}
+
+test "repo_url: 11 file_url_rejected" {
+    assert_repo_url_err("file://host.example.com/owner/repo.git")
+}
+
+test "repo_url: 12 github_api_url_dotcom" {
+    let r: RepoUrl = RepoUrl.parse("https://github.com/owner/repo")?
+    assert r.github_api_url() == "https://api.github.com/"
+    assert r.is_on_github()
+    assert r.is_on_github_dot_com()
+}
+
+test "repo_url: 13 github_api_url_dotcom_http_uses_https" {
+    let r: RepoUrl = RepoUrl.parse("http://github.com/owner/repo")?
+    assert r.github_api_url() == "https://api.github.com/"
+}
+
+test "repo_url: 14 github_api_url_dotcom_aliases" {
+    let r1: RepoUrl = RepoUrl.parse("ssh://git@ssh.github.com:443/owner/repo.git")?
+    assert r1.github_api_url() == "https://api.github.com/"
+    let r2: RepoUrl = RepoUrl.parse("https://www.github.com/owner/repo.git")?
+    assert r2.github_api_url() == "https://api.github.com/"
+}
+
+test "repo_url: 15 github_api_url_enterprise_https" {
+    let r: RepoUrl = RepoUrl.parse("https://github.example.com/owner/repo")?
+    assert r.github_api_url() == "https://github.example.com/api/v3/"
+}
+
+test "repo_url: 16 github_api_url_enterprise_ssh_origin" {
+    let r: RepoUrl = RepoUrl.parse("git@github.example.com:owner/repo.git")?
+    assert r.github_api_url() == "https://github.example.com/api/v3/"
+}
+
+test "repo_url: 17 github_enterprise_https_port_kept" {
+    let r: RepoUrl = RepoUrl.parse("https://github.example.com:8443/owner/repo")?
+    assert r.full_host() == "https://github.example.com:8443/owner/repo"
+    assert r.github_api_url() == "https://github.example.com:8443/api/v3/"
+}
+
+test "repo_url: 18 github_enterprise_ssh_port_dropped" {
+    let r: RepoUrl = RepoUrl.parse("ssh://git@github.example.com:2222/owner/repo.git")?
+    assert r.full_host() == "https://github.example.com/owner/repo"
+    assert r.github_api_url() == "https://github.example.com/api/v3/"
+}
+
+test "repo_url: 19 github_enterprise_git_port_dropped" {
+    let r: RepoUrl = RepoUrl.parse("git://github.example.com:9418/owner/repo.git")?
+    assert r.full_host() == "https://github.example.com/owner/repo"
+    assert r.github_api_url() == "https://github.example.com/api/v3/"
+}
+
+test "repo_url: 20 git_pr_link_github" {
+    let r1: RepoUrl = RepoUrl.parse("https://github.com/owner/repo")?
+    assert r1.git_pr_link_for(.GitHub) == "https://github.com/owner/repo/pull"
+    let r2: RepoUrl = RepoUrl.parse("https://git.company.com/org/repo")?
+    assert r2.git_pr_link_for(.GitHub) == "https://git.company.com/org/repo/pull"
+}
+
+test "repo_url: 21 git_pr_link_gitea_and_api" {
+    let r: RepoUrl = RepoUrl.parse("https://gitea.example.com:3000/owner/repo")?
+    assert r.git_pr_link_for(.Gitea) == "https://gitea.example.com:3000/owner/repo/pulls"
+    assert r.gitea_api_url() == "https://gitea.example.com:3000/api/v1/"
+}
+
+test "repo_url: 22 git_pr_link_gitlab" {
+    let r1: RepoUrl = RepoUrl.parse("https://gitlab.com/owner/repo")?
+    assert r1.git_pr_link_for(.GitLab) == "https://gitlab.com/owner/repo/-/merge_requests"
+    let r2: RepoUrl = RepoUrl.parse("git@git.company.com:group/subgroup/repo.git")?
+    assert r2.git_pr_link_for(.GitLab) == "https://git.company.com/group/subgroup/repo/-/merge_requests"
+}
+
+// --- diff.blood & conventional.blood ---
+
+test "diff: conventional commit checks and regex matching" {
+    assert CommitInfo.new("1", "feat: add feature").is_conventional()
+    assert CommitInfo.new("2", "fix(scope): correct behavior").is_conventional()
+    assert CommitInfo.new("3", "feat!: change behavior").is_conventional()
+    assert CommitInfo.new("4", "feat: add feature\n\nBREAKING CHANGE: new API").is_conventional()
+    assert !CommitInfo.new("5", "update readme").is_conventional()
+    assert !CommitInfo.new("6", "").is_conventional()
+    assert !CommitInfo.new("7", "update readme\n\nfeat: this is only the body").is_conventional()
+
+    let d: PackageDiff = PackageDiff.new(true, .Some("v0.1.0"), .Tagged)
+    d.commits.push(CommitInfo.new("1e6903d", "feature release"))
+    assert d.should_update_version()
+    let m_yes: regex.Matcher = regex.Matcher.compile("^feat", regex.CompileOptions {})?
+    let m_no: regex.Matcher = regex.Matcher.compile("mismatch", regex.CompileOptions {})?
+    assert d.any_commit_matches(m_yes)
+    assert !d.any_commit_matches(m_no)
+    assert !d.commits[0].has_remote_info()
+    let c_pr: CommitInfo = CommitInfo { id: "abc", message: "fix: x", remote_pr_number: .Some(42) }
+    assert c_pr.has_remote_info()
+}
+
+// --- Config parsing, ReleaseMode, overrides, validations ---
+
+test "config: workspace defaults, package overrides, ReleaseMode, and verify flags" {
+    let text: str = """
+        [workspace]
+        dependencies_update = false
+        allow_dirty = false
+        repo_url = "https://github.com/six-tech/BloodyRelease"
+        git_release_enable = true
+        git_release_type = "prod"
+        git_release_draft = false
+        git_release_generate_notes = true
+        pr_branch_prefix = "f-"
+        publish_timeout = "10m"
+        release_commits = "^feat:"
+        verify_check = true
+        verify_lint = true
+        verify_test = false
+
+        [[package]]
+        name = "inherited"
+
+        [[package]]
+        name = "disabled"
+        release = false
+        git_release_generate_notes = false
+        version_group = "core"
+        changelog_include = ["bloody_core"]
+        verify_test = true
+    """
+    let cfg: Config = Config.parse_toml(text)?
+    assert cfg.workspace.publish_timeout_secs()? == 600
+    assert cfg.workspace.pr_branch_prefix == .Some("f-")
+    assert cfg.workspace.max_analyze_commits == 1000
+
+    let eff_unconfigured: EffectivePackageConfig = cfg.effective_package("unconfigured")
+    assert eff_unconfigured.mode == .Enabled { git_tag: true, git_release: true }
+    assert eff_unconfigured.git_release_generate_notes
+    assert !eff_unconfigured.verify_test
+
+    let eff_inherited: EffectivePackageConfig = cfg.effective_package("inherited")
+    assert eff_inherited.git_release_generate_notes
+    assert eff_inherited.verify_check && eff_inherited.verify_lint
+
+    let eff_disabled: EffectivePackageConfig = cfg.effective_package("disabled")
+    assert eff_disabled.mode == .Disabled
+    assert !eff_disabled.git_release_generate_notes
+    assert eff_disabled.version_group == .Some("core")
+    assert eff_disabled.changelog_include.len() == 1
+    assert eff_disabled.changelog_include[0] == "bloody_core"
+    assert eff_disabled.verify_test
+    let vc: VerifyConfig = eff_disabled.to_verify_config(VerifyOptions { release_mode: true, allow_dirty: false })
+    assert vc.check && vc.lint && vc.run_tests && vc.release_mode && !vc.allow_dirty
+}
+
+test "config: parse_duration_secs valid and invalid" {
+    assert parse_duration_secs("30s")? == 30
+    assert parse_duration_secs("5m")? == 300
+    assert parse_duration_secs("1h")? == 3600
+    assert parse_duration_secs("60")? == 60
+    assert_duration_err("")
+    assert_duration_err("30x")
+    assert_duration_err("-30s")
+    assert_duration_err("m")
+}
+
+test "config: rejects unknown fields, duplicates, bad regex, and changelog conflict" {
+    assert_config_err("[unknown]\n")
+    assert_config_err("[workspace]\nunknown = false\nallow_dirty = true\n")
+    assert_config_err("[changelog]\ntrim = true\nunknown = false\n")
+    assert_config_err("[[package]]\nname = \"p1\"\nunknown = false\n")
+    assert_config_err("[[package]]\nversion_group = \"g\"\n")
+    assert_config_err("[[package]]\nname = \"\"\n")
+    assert_config_err("[[package]]\nname = \"dup\"\n[[package]]\nname = \"dup\"\n")
+    assert_config_err("[workspace]\npublish_timeout = \"12x\"\n")
+    assert_config_err("[workspace]\nrelease_commits = \"[unclosed\"\n")
+    assert_config_err("[workspace]\nrepo_url = \"file:///tmp/repo\"\n")
+    assert_config_err("[workspace]\ngit_release_type = \"invalid\"\n")
+    assert_config_err("[changelog]\nsort_commits = \"random\"\n")
+    assert_config_err("[workspace]\ncustom_minor_increment_regex = \"[bad\"\n")
+    assert_config_err("[workspace]\ncustom_major_increment_regex = \"[bad\"\n")
+    assert_config_err("[workspace]\nno_increment_regex = \"[bad\"\n")
+    assert_config_err("[workspace]\nchangelog_config = \"cliff.toml\"\n[changelog]\ntrim = true\n")
+    assert_config_err("invalid toml [[[")
+}
+
+test "config: custom regex fields and changelog section parse" {
+    let text: str = """
+        [workspace]
+        custom_minor_increment_regex = "minor|enhancement"
+        custom_major_increment_regex = "^breaking"
+        no_increment_regex = "^docs$"
+
+        [changelog]
+        header = "# Changelog"
+        trim = true
+        sort_commits = "oldest"
+        protect_breaking_commits = true
+        commit_preprocessors = [{ pattern = "foo", replace = "bar" }]
+        commit_parsers = [{ message = "^feat", group = "Features", continue = true }]
+        link_parsers = [{ pattern = "#([0-9]+)", href = "https://example.test/issues/$1" }]
+    """
+    let cfg: Config = Config.parse_toml(text)?
+    assert cfg.workspace.defaults.custom_minor_increment_regex == .Some("minor|enhancement")
+    assert cfg.changelog.sort_commits == .Some(.Oldest)
+    assert cfg.changelog.trim == .Some(true)
+    assert cfg.changelog.protect_breaking_commits == .Some(true)
+}
+
+// --- Config discovery using Fs.Mem ---
+
+test "config: discovery priority bloody-release.toml through release-plz.toml fallback" {
+    let paths: Vec<str> = default_config_paths()
+    assert paths.len() == 6
+    for i in 0..paths.len() {
+        let mem: MemFsState = MemFsState.new()
+        for j in i..paths.len() {
+            mem.write_str("repo/${paths[j]}", "[workspace]\npr_branch_prefix = \"${paths[j]}\"\n")
+        }
+        let s: Shared<Mutex<MemFsState>> = Shared.new_mutex(move mem)
+        defer Shared.release_mutex(move s)
+        let cfg: Config = provide { Fs.Mem(s.share()) } {
+            load_config(.None, "repo")?
+        }
+        assert cfg.workspace.pr_branch_prefix == .Some(paths[i].clone())
+    }
+}
+
+test "config: discovery defaults, explicit path, missing path, and .config regular file" {
+    let mem: MemFsState = MemFsState.new()
+    mem.write_str("empty/.config", "not a directory")
+    mem.write_str("explicit/custom.toml", "[workspace]\npr_draft = true\n")
+    let s: Shared<Mutex<MemFsState>> = Shared.new_mutex(move mem)
+    defer Shared.release_mutex(move s)
+
+    provide { Fs.Mem(s.share()) } {
+        let cfg_empty: Config = load_config(.None, "empty")?
+        assert cfg_empty == Config.default()
+
+        let cfg_exp: Config = load_config(.Some("explicit/custom.toml"), "empty")?
+        assert cfg_exp.workspace.pr_draft
+
+        let missing_failed: bool = try {
+            let _ = load_config(.Some("explicit/missing.toml"), "empty")?
+            false
+        } catch {
+            ConfigError { .. } => true
+        }
+        assert missing_failed
+    }
+}
+
+// --- Mock services smoke check (verifies BIR 33/44 layers compile and work) ---
+
+test "mock_services: Http.Mock, Forge.InMemory, Git.InMemory, Process.Scripted, Clock.Fixed" {
+    let http_st: MockHttpState = MockHttpState.new()
+    http_st.push_response(200, "ok")
+    let hs: Shared<Mutex<MockHttpState>> = Shared.new_mutex(move http_st)
+    defer Shared.release_mutex(move hs)
+
+    let forge_st: InMemoryForgeState = InMemoryForgeState.new(.GitHub)
+    let fs_st: Shared<Mutex<InMemoryForgeState>> = Shared.new_mutex(move forge_st)
+    defer Shared.release_mutex(move fs_st)
+
+    let git_st: InMemoryGitState = InMemoryGitState.new("repo")
+    let gs: Shared<Mutex<InMemoryGitState>> = Shared.new_mutex(move git_st)
+    defer Shared.release_mutex(move gs)
+
+    let proc_st: ScriptedProcessState = ScriptedProcessState.new()
+    proc_st.push_ok("git version 2.45", "")
+    let ps: Shared<Mutex<ScriptedProcessState>> = Shared.new_mutex(move proc_st)
+    defer Shared.release_mutex(move ps)
+
+    provide {
+        Http.Mock(hs.share())
+        Forge.InMemory(fs_st.share())
+        Git.InMemory(gs.share())
+        Process.Scripted(ps.share())
+        Clock.Fixed(1700000000)
+        Diagnostics.Noop
+    } {
+        let resp: HttpResponse = Http.send(HttpRequest {
+            method: .Get
+            url: "https://example.test"
+            headers: []
+            body: []
+            timeout_ms: 1000
+        })?
+        assert resp.status == 200
+        assert Forge.forge_kind() == .GitHub
+        let pr: PullRequest = Forge.open_pr(NewPrRequest {
+            base_branch: "main"
+            head_branch: "release-plz-1"
+            title: "chore: release"
+            body: "body"
+            draft: false
+            labels: ["release"]
+        })?
+        assert pr.number == 1
+        assert Forge.opened_prs("release-plz-")?.len() == 1
+        assert Git.current_branch("repo")? == .Some("main")
+        let out: ProcessOutput = Process.run("git", ["--version"], .None, [])?
+        assert out.exit_code == 0
+        assert Clock.now_utc_unix_secs() == 1700000000
+        Diagnostics.emit(.Info, "smoke ok")
+    }
+}

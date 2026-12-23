@@ -1,0 +1,226 @@
+// Semantic version bump calculation matching release-plz next_version rules.
+namespace bloody_core
+
+@derive(Copy, Eq, Show)
+pub enum VersionIncrement {
+    Major
+    Minor
+    Patch
+    Prerelease
+}
+
+pub fn increment_major(v: semver.Version) -> semver.Version {
+    semver.Version {
+        major: v.major + 1
+        minor: 0
+        patch: 0
+        pre: semver.Prerelease.EMPTY
+        build: v.build.clone()
+    }
+}
+
+pub fn increment_minor(v: semver.Version) -> semver.Version {
+    semver.Version {
+        major: v.major
+        minor: v.minor + 1
+        patch: 0
+        pre: semver.Prerelease.EMPTY
+        build: v.build.clone()
+    }
+}
+
+pub fn increment_patch(v: semver.Version) -> semver.Version {
+    semver.Version {
+        major: v.major
+        minor: v.minor
+        patch: v.patch + 1
+        pre: semver.Prerelease.EMPTY
+        build: v.build.clone()
+    }
+}
+
+priv fn increment_last_identifier(release: view str) -> str {
+    let bytes: [u8] = release
+    let n: u64 = bytes.len()
+    let last_start: u64 = 0
+    for i in 0..n {
+        if bytes[i] == '.' {
+            last_start = i + 1
+        }
+    }
+
+    let is_digits: bool = last_start < n
+    let val: u64 = 0
+    let overflowed: bool = false
+    for i in last_start..n {
+        let b: u8 = bytes[i]
+        if b < '0' || b > '9' {
+            is_digits = false
+            break
+        }
+        let digit: u64 = (b - '0').to_u64()
+        // Match Rust u32::checked_add(1): max value that can be incremented is 4294967294.
+        if val > 429496729 || (val == 429496729 && digit > 4) {
+            overflowed = true
+            break
+        }
+        val = val * 10 + digit
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8)
+    if is_digits && !overflowed {
+        out.push_bytes(bytes[0..last_start])
+        out.push_u64(val + 1)
+    } else {
+        out.push_bytes(bytes)
+        out.push_str(".1")
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => release.to_owned()
+    }
+}
+
+pub fn increment_prerelease(v: semver.Version) -> semver.Version {
+    let next_pre_str: str = increment_last_identifier(v.pre.as_str())
+    let next_pre: semver.Prerelease = try {
+        semver.Prerelease.parse(next_pre_str)?
+    } catch {
+        semver.Error { .. } => v.pre.clone()
+    }
+    semver.Version {
+        major: v.major
+        minor: v.minor
+        patch: v.patch
+        pre: next_pre
+        build: v.build.clone()
+    }
+}
+
+pub fn bump_version(inc: VersionIncrement, v: semver.Version) -> semver.Version {
+    match inc {
+        .Major => increment_major(v)
+        .Minor => increment_minor(v)
+        .Patch => increment_patch(v)
+        .Prerelease => increment_prerelease(v)
+    }
+}
+
+pub fn breaking_increment(v: semver.Version) -> VersionIncrement {
+    if !v.pre.is_empty() {
+        .Prerelease
+    } else if v.major == 0 && v.minor == 0 {
+        .Patch
+    } else if v.major == 0 {
+        .Minor
+    } else {
+        .Major
+    }
+}
+
+priv fn match_optional_regex(opt: view Option<regex.Matcher>, input: [u8]) -> bool {
+    match opt {
+        .Some(m) => m.is_match_bytes_at(input, 0)
+        .None => false
+    }
+}
+
+/// Computes the version increment for `commits` without allocating on the default path.
+pub fn compute_next_increment(
+    current: semver.Version
+    commits: [str]
+    updater: VersionUpdater
+) -> Option<VersionIncrement> {
+    let breaking_increment_major: bool = current.major != 0 || updater.breaking_always_increment_major
+    let features_increment_minor: bool = current.major != 0 || updater.features_always_increment_minor
+    let has_custom_major: bool = updater.custom_major_increment_regex.is_some()
+    let has_pre: bool = !current.pre.is_empty()
+    let increment: Option<VersionIncrement> = .None
+
+    for i in 0..commits.len() {
+        let msg: [u8] = commits[i]
+        let span_opt: Option<CommitSpan> = parse_span(msg)
+        let regex_input: [u8] = match span_opt {
+            .Some(sp) => msg[sp.type_span.start..sp.type_span.end]
+            .None => msg
+        }
+
+        if match_optional_regex(updater.no_increment_regex, regex_input) {
+            continue
+        }
+        if has_pre {
+            return .Some(.Prerelease)
+        }
+        if increment.is_none() {
+            increment = .Some(.Patch)
+        }
+
+        match span_opt {
+            .Some(sp) => {
+                if sp.breaking {
+                    if breaking_increment_major {
+                        return .Some(.Major)
+                    }
+                    if current.minor != 0 {
+                        increment = .Some(.Minor)
+                    }
+                }
+            }
+            .None => ()
+        }
+
+        if match_optional_regex(updater.custom_major_increment_regex, regex_input) {
+            return .Some(.Major)
+        }
+
+        let is_minor: bool = match increment {
+            .Some(.Minor) => true
+            _ => false
+        }
+        if !is_minor {
+            let is_feature: bool = if features_increment_minor {
+                match span_opt {
+                    .Some(sp) => type_is_feat(msg, sp)
+                    .None => false
+                }
+            } else {
+                false
+            }
+            if is_feature || match_optional_regex(updater.custom_minor_increment_regex, regex_input) {
+                increment = .Some(.Minor)
+                is_minor = true
+            }
+        }
+
+        if !breaking_increment_major && !has_custom_major && is_minor {
+            return .Some(.Minor)
+        }
+    }
+
+    increment
+}
+
+/// Computes the next SemVer version for `commits` under `updater`.
+/// Zero-allocation on non-prerelease releases with default rules and inline build metadata.
+pub fn compute_next(
+    current: semver.Version
+    commits: [str]
+    updater: VersionUpdater
+) -> semver.Version {
+    match compute_next_increment(current, commits, updater) {
+        .Some(inc) => bump_version(inc, current)
+        .None => current.clone()
+    }
+}
+
+pub fn next_version(current: semver.Version, commits: [str]) -> semver.Version {
+    compute_next(current, commits, VersionUpdater.new())
+}
+
+pub fn increment_from_commits(
+    current: semver.Version
+    commits: [str]
+) -> Option<VersionIncrement> {
+    compute_next_increment(current, commits, VersionUpdater.new())
+}

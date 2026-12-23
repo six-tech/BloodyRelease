@@ -1,0 +1,5 @@
+/// BloodyRelease workspace — Blood-native release automation for Blood packages.
+Workspace {
+    members: ["pkg/*"]
+    default: ["pkg/bloody_cli"]
+}

@@ -1,0 +1,256 @@
+// Frozen capability-free service contracts for BloodyRelease (Wave 0 SSOT).
+namespace bloody_core
+
+@derive(Copy, Eq, Show)
+pub enum HttpMethod {
+    Get
+    Post
+    Put
+    Patch
+    Delete
+    Head
+}
+
+@derive(Eq, Show)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+pub struct HttpRequest {
+    pub method: HttpMethod
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+    pub timeout_ms: u64
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<HttpHeader>
+    pub body: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum HttpError {
+    Network { message: str }
+    Timeout { message: str }
+    InvalidUrl { message: str }
+    Tls { message: str }
+    TooLarge { bytes: u64 }
+}
+
+pub shareable service Http {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError }
+}
+
+pub struct ProcessOutput {
+    pub exit_code: i32
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub enum ProcessError {
+    SpawnFailed { message: str }
+    TimedOut { message: str }
+}
+
+pub shareable service Process {
+    fn run(program: str, args: [str], cwd: Option<str>, env: [HttpHeader]) -> ProcessOutput fails { ProcessError }
+}
+
+pub shareable service Clock {
+    fn now_utc_unix_secs() -> i64
+}
+
+@derive(Eq, Show)
+pub enum FsError {
+    NotFound { path: str }
+    NotADirectory { path: str }
+    PermissionDenied { path: str }
+    Io { message: str }
+}
+
+pub shareable service Fs {
+    fn read_text(path: str) -> str fails { FsError }
+    fn read_bytes(path: str) -> Vec<u8> fails { FsError }
+    fn write_text(path: str, content: str) -> () fails { FsError }
+    fn write_bytes(path: str, content: [u8]) -> () fails { FsError }
+    fn exists(path: str) -> bool
+    fn is_dir(path: str) -> bool
+    fn list_dir(path: str) -> Vec<str> fails { FsError }
+    fn make_dir_all(path: str) -> () fails { FsError }
+    fn remove_file(path: str) -> () fails { FsError }
+    fn remove_dir_all(path: str) -> () fails { FsError }
+    fn make_temp_dir(prefix: str) -> str fails { FsError }
+}
+
+@derive(Eq, Show)
+pub struct RawCommit {
+    pub id: str
+    pub message: str
+    pub author_name: str
+    pub author_email: str
+    pub timestamp_secs: i64
+    pub committer_name: str
+    pub committer_email: str
+    pub parent_ids: Vec<str>
+}
+
+@derive(Eq, Show)
+pub enum GitError {
+    CommandFailed { message: str }
+    NotARepo { path: str }
+    DirtyWorktree { message: str }
+    RefNotFound { git_ref: str }
+    InvalidState { message: str }
+}
+
+pub shareable service Git {
+    fn repo_root(path: str) -> str fails { GitError }
+    fn current_branch(repo: str) -> Option<str> fails { GitError }
+    fn is_clean(repo: str) -> bool fails { GitError }
+    fn head_commit(repo: str) -> str fails { GitError }
+    fn remote_url(repo: str, remote: str) -> str fails { GitError }
+    fn list_tags(repo: str) -> Vec<str> fails { GitError }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { GitError }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<RawCommit> fails { GitError }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { GitError }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { GitError }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { GitError }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { GitError }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { GitError }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { GitError }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { GitError }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { GitError }
+    fn remove_worktree(repo: str, dir: str) -> () fails { GitError }
+}
+
+@derive(Eq, Show)
+pub struct PullRequest {
+    pub number: u64
+    pub html_url: str
+    pub branch: str
+    pub sha: str
+    pub title: str
+    pub body: Option<str>
+    pub author_login: str
+    pub labels: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct NewPrRequest {
+    pub base_branch: str
+    pub head_branch: str
+    pub title: str
+    pub body: str
+    pub draft: bool
+    pub labels: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct FileUpdate {
+    pub path: str
+    pub content: str
+}
+
+@derive(Eq, Show)
+pub struct VerifiedCommitRequest {
+    pub branch: str
+    pub expected_head_oid: str
+    pub headline: str
+    pub body: str
+    pub additions: Vec<FileUpdate>
+    pub deletions: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct NewReleaseRequest {
+    pub tag_name: str
+    pub name: str
+    pub body: str
+    pub draft: bool
+    pub prerelease: bool
+    pub make_latest: Option<bool>
+    pub generate_release_notes: bool
+}
+
+@derive(Eq, Show)
+pub struct GitRelease {
+    pub id: u64
+    pub tag_name: str
+    pub html_url: str
+    pub draft: bool
+    pub prerelease: bool
+}
+
+@derive(Eq, Show)
+pub enum ForgeError {
+    Http { status: u16, message: str }
+    Auth { message: str }
+    NotFound { message: str }
+    Protocol { message: str }
+    Unsupported { message: str }
+    Transport { message: str }
+}
+
+pub shareable service Forge {
+    fn forge_kind() -> ForgeKind
+    fn opened_prs(branch_prefix: str) -> Vec<PullRequest> fails { ForgeError }
+    fn associated_prs(commit_sha: str) -> Vec<PullRequest> fails { ForgeError }
+    fn open_pr(req: NewPrRequest) -> PullRequest fails { ForgeError }
+    fn update_pr(number: u64, title: str, body: str) -> PullRequest fails { ForgeError }
+    fn close_pr(number: u64) -> () fails { ForgeError }
+    fn add_labels(number: u64, labels: [str]) -> () fails { ForgeError }
+    fn create_commit_on_branch(req: VerifiedCommitRequest) -> str fails { ForgeError }
+    fn create_release(req: NewReleaseRequest) -> GitRelease fails { ForgeError }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { ForgeError }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VerifyConfig {
+    pub check: bool = true
+    pub lint: bool = true
+    pub run_tests: bool = true
+    pub release_mode: bool = false
+    pub allow_dirty: bool = false
+}
+
+@derive(Eq, Show)
+pub enum BackendError {
+    Manifest { path: str, message: str }
+    Patch { path: str, message: str }
+    Cycle { message: str }
+    VerifyFailed { message: str }
+    Io { message: str }
+}
+
+pub shareable service PackageBackend {
+    fn discover(manifest_path: str) -> WorkspaceGraph fails { BackendError }
+    fn read_package_version(manifest_path: str) -> str fails { BackendError }
+    fn patch_version(manifest_path: str, new_version: str) -> () fails { BackendError }
+    fn patch_git_dep_version(manifest_path: str, dep_name: str, new_tag: str, new_version: str) -> () fails { BackendError }
+    fn diff_package(repo: str, pkg: PackageSpec, baseline_ref: Option<str>) -> PackageDiff fails { BackendError }
+    fn verify_package(repo: str, pkg: PackageSpec, config: VerifyConfig) -> () fails { BackendError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum LogLevel {
+    Error
+    Warn
+    Info
+    Debug
+    Trace
+}
+
+pub shareable service Diagnostics default Diagnostics.Noop {
+    fn emit(level: LogLevel, message: str) -> ()
+}
+
+pub layer Diagnostics.Noop: Diagnostics {
+    fn emit(level: LogLevel, message: str) -> () {
+        let _ = level
+        let _ = message
+    }
+}

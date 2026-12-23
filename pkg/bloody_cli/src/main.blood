@@ -1,0 +1,6 @@
+// Wave 2 stub: implemented by cmds-cli.
+namespace bloody_cli
+
+pub fn main() -> u8 {
+    0
+}

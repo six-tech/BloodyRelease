@@ -1,0 +1,6 @@
+// Wave 1 stub: implemented by http-host.
+namespace bloody_host
+
+pub fn host_version() -> str {
+    "0.1.0"
+}

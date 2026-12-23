@@ -1,0 +1,104 @@
+// Configurable SemVer bump rules matching release-plz VersionUpdater.
+namespace bloody_core
+
+pub struct VersionUpdater {
+    pub features_always_increment_minor: bool
+    pub breaking_always_increment_major: bool
+    pub custom_major_increment_regex: Option<regex.Matcher>
+    pub custom_minor_increment_regex: Option<regex.Matcher>
+    pub no_increment_regex: Option<regex.Matcher>
+}
+
+pub fn VersionUpdater.new() -> VersionUpdater {
+    VersionUpdater {
+        features_always_increment_minor: false
+        breaking_always_increment_major: false
+        custom_major_increment_regex: .None
+        custom_minor_increment_regex: .None
+        no_increment_regex: .None
+    }
+}
+
+pub fn VersionUpdater.with_features_always_increment_minor(
+    move u: VersionUpdater
+    enabled: bool
+) -> VersionUpdater {
+    VersionUpdater {
+        features_always_increment_minor: enabled
+        breaking_always_increment_major: u.breaking_always_increment_major
+        custom_major_increment_regex: move u.custom_major_increment_regex
+        custom_minor_increment_regex: move u.custom_minor_increment_regex
+        no_increment_regex: move u.no_increment_regex
+    }
+}
+
+pub fn VersionUpdater.with_breaking_always_increment_major(
+    move u: VersionUpdater
+    enabled: bool
+) -> VersionUpdater {
+    VersionUpdater {
+        features_always_increment_minor: u.features_always_increment_minor
+        breaking_always_increment_major: enabled
+        custom_major_increment_regex: move u.custom_major_increment_regex
+        custom_minor_increment_regex: move u.custom_minor_increment_regex
+        no_increment_regex: move u.no_increment_regex
+    }
+}
+
+pub fn VersionUpdater.with_custom_major_increment_regex(
+    move u: VersionUpdater
+    pattern: str
+) -> VersionUpdater fails { regex.Refused } {
+    let compiled: regex.Matcher = regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    VersionUpdater {
+        features_always_increment_minor: u.features_always_increment_minor
+        breaking_always_increment_major: u.breaking_always_increment_major
+        custom_major_increment_regex: .Some(move compiled)
+        custom_minor_increment_regex: move u.custom_minor_increment_regex
+        no_increment_regex: move u.no_increment_regex
+    }
+}
+
+pub fn VersionUpdater.with_custom_minor_increment_regex(
+    move u: VersionUpdater
+    pattern: str
+) -> VersionUpdater fails { regex.Refused } {
+    let compiled: regex.Matcher = regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    VersionUpdater {
+        features_always_increment_minor: u.features_always_increment_minor
+        breaking_always_increment_major: u.breaking_always_increment_major
+        custom_major_increment_regex: move u.custom_major_increment_regex
+        custom_minor_increment_regex: .Some(move compiled)
+        no_increment_regex: move u.no_increment_regex
+    }
+}
+
+pub fn VersionUpdater.with_no_increment_regex(
+    move u: VersionUpdater
+    pattern: str
+) -> VersionUpdater fails { regex.Refused } {
+    let compiled: regex.Matcher = regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    VersionUpdater {
+        features_always_increment_minor: u.features_always_increment_minor
+        breaking_always_increment_major: u.breaking_always_increment_major
+        custom_major_increment_regex: move u.custom_major_increment_regex
+        custom_minor_increment_regex: move u.custom_minor_increment_regex
+        no_increment_regex: .Some(move compiled)
+    }
+}
+
+pub fn VersionUpdater.increment_kind(
+    u: VersionUpdater
+    current: semver.Version
+    commits: [str]
+) -> Option<VersionIncrement> {
+    compute_next_increment(current, commits, u)
+}
+
+pub fn VersionUpdater.increment(
+    u: VersionUpdater
+    current: semver.Version
+    commits: [str]
+) -> semver.Version {
+    compute_next(current, commits, u)
+}

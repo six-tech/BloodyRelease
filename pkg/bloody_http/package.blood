@@ -1,0 +1,11 @@
+/// Audited OS TLS HTTP client backed by C23 extern service (WinHTTP / NSURLSession / libcurl).
+Package {
+    name: "bloody_http"
+    version: "0.1.0"
+    caps: [.Net]
+    test_caps: [.Net, .Scheduler]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bloody_core" }
+    ]
+}

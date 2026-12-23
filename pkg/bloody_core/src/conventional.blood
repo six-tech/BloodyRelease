@@ -1,0 +1,204 @@
+// Zero-allocation Conventional Commits 1.0.0 byte-span parser.
+namespace bloody_core
+
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct CommitSpan {
+    pub type_span: ByteSpan
+    pub scope_span: Option<ByteSpan>
+    pub breaking: bool
+    pub desc_span: ByteSpan
+}
+
+pub struct ParsedCommit {
+    pub commit_type: str
+    pub scope: Option<str>
+    pub breaking: bool
+    pub description: str
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_space_or_tab(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn starts_with_bytes(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    if pos + needle.len() > hay.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if hay[pos + i] != needle[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_line_end(msg: [u8], start: u64) -> (u64, u64) {
+    // Returns (content_end_without_cr, next_line_start).
+    let n: u64 = msg.len()
+    let i: u64 = start
+    while i < n && msg[i] != '\n' {
+        i += 1
+    }
+    let content_end: u64 = if i > start && msg[i - 1] == '\r' {
+        i - 1
+    } else {
+        i
+    }
+    let next_start: u64 = if i < n { i + 1 } else { n }
+    (content_end, next_start)
+}
+
+priv fn has_breaking_footer(msg: [u8], body_start: u64) -> bool {
+    let n: u64 = msg.len()
+    let seen_blank: bool = false
+    let pos: u64 = body_start
+    while pos < n {
+        let (line_end, next_pos) = find_line_end(msg, pos)
+        if line_end == pos {
+            seen_blank = true
+        } else if seen_blank {
+            if starts_with_bytes(msg, pos, "BREAKING CHANGE: ")
+                || starts_with_bytes(msg, pos, "BREAKING-CHANGE: ")
+            {
+                return true
+            }
+        }
+        pos = next_pos
+    }
+    false
+}
+
+/// Parses a Conventional Commits 1.0.0 message into byte spans with zero heap allocations.
+pub fn parse_span(msg: [u8]) -> Option<CommitSpan> {
+    let n: u64 = msg.len()
+    if n == 0 {
+        return .None
+    }
+    let (header_end, body_start) = find_line_end(msg, 0)
+    if header_end == 0 {
+        return .None
+    }
+
+    // Type: [a-zA-Z]+
+    let type_end: u64 = 0
+    while type_end < header_end && is_ascii_alpha(msg[type_end]) {
+        type_end += 1
+    }
+    if type_end == 0 {
+        return .None
+    }
+
+    let pos: u64 = type_end
+    let scope_span: Option<ByteSpan> = .None
+
+    // Optional (scope): non-empty, no newlines (already bounded by header_end)
+    if pos < header_end && msg[pos] == '(' {
+        let scope_start: u64 = pos + 1
+        let close: u64 = scope_start
+        while close < header_end && msg[close] != ')' {
+            close += 1
+        }
+        if close >= header_end || close == scope_start {
+            return .None
+        }
+        scope_span = .Some(ByteSpan { start: scope_start, end: close })
+        pos = close + 1
+    }
+
+    // Optional breaking `!`
+    let breaking: bool = false
+    if pos < header_end && msg[pos] == '!' {
+        breaking = true
+        pos += 1
+    }
+
+    // Required `: ` separator
+    if pos + 1 >= header_end || msg[pos] != ':' || msg[pos + 1] != ' ' {
+        return .None
+    }
+    let desc_start: u64 = pos + 2
+    while desc_start < header_end && is_ascii_space_or_tab(msg[desc_start]) {
+        desc_start += 1
+    }
+    let desc_end: u64 = header_end
+    while desc_end > desc_start && is_ascii_space_or_tab(msg[desc_end - 1]) {
+        desc_end -= 1
+    }
+    if desc_end <= desc_start {
+        return .None
+    }
+
+    if !breaking && body_start < n {
+        breaking = has_breaking_footer(msg, body_start)
+    }
+
+    .Some(CommitSpan {
+        type_span: ByteSpan { start: 0, end: type_end }
+        scope_span: scope_span
+        breaking: breaking
+        desc_span: ByteSpan { start: desc_start, end: desc_end }
+    })
+}
+
+pub fn is_conventional(msg: str) -> bool {
+    parse_span(msg).is_some()
+}
+
+pub fn type_is_feat(msg: [u8], span: CommitSpan) -> bool {
+    let s: u64 = span.type_span.start
+    let e: u64 = span.type_span.end
+    if e - s != 4 {
+        return false
+    }
+    let b0: u8 = msg[s] | 32
+    let b1: u8 = msg[s + 1] | 32
+    let b2: u8 = msg[s + 2] | 32
+    let b3: u8 = msg[s + 3] | 32
+    b0 == 'f' && b1 == 'e' && b2 == 'a' && b3 == 't'
+}
+
+pub fn type_view(msg: str, span: CommitSpan) -> view str {
+    msg[span.type_span.start..span.type_span.end]
+}
+
+pub fn scope_view(msg: str, span: CommitSpan) -> Option<view str> {
+    match span.scope_span {
+        .Some(sp) => .Some(msg[sp.start..sp.end])
+        .None => .None
+    }
+}
+
+pub fn desc_view(msg: str, span: CommitSpan) -> view str {
+    msg[span.desc_span.start..span.desc_span.end]
+}
+
+pub fn parse_conventional(msg: str) -> Option<ParsedCommit> {
+    let .Some(span) = parse_span(msg) else {
+        return .None
+    }
+    let scope: Option<str> = match span.scope_span {
+        .Some(sp) => {
+            let sv: view str = msg[sp.start..sp.end]
+            .Some(sv.to_owned())
+        }
+        .None => .None
+    }
+    let tv: view str = msg[span.type_span.start..span.type_span.end]
+    let dv: view str = msg[span.desc_span.start..span.desc_span.end]
+    .Some(ParsedCommit {
+        commit_type: tv.to_owned()
+        scope: scope
+        breaking: span.breaking
+        description: dv.to_owned()
+    })
+}

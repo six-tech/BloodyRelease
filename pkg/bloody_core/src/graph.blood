@@ -1,0 +1,89 @@
+// Dense PackageId(u32) workspace graph SSOT.
+namespace bloody_core
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PackageId {
+    pub raw: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum DepKind {
+    Workspace
+    Path
+    Git
+}
+
+@derive(Copy, Eq, Show)
+pub struct DepEdge {
+    pub from: PackageId
+    pub to: PackageId
+    pub kind: DepKind
+    pub is_dev: bool = false
+    pub in_features: bool = false
+}
+
+pub struct PackageSpec {
+    pub id: PackageId
+    pub name: str
+    pub version: str
+    pub manifest_path: str
+    pub root_dir: str
+    pub version_inherited: bool = false
+    pub has_entry: bool = false
+    pub is_lib: bool = true
+    pub caps: Vec<str> = []
+}
+
+pub struct WorkspaceGraph {
+    pub root_dir: str
+    pub manifest_path: str
+    pub workspace_version: Option<str>
+    pub packages: Vec<PackageSpec>
+    pub edges: Vec<DepEdge>
+    priv name_to_id: Map<str, PackageId>
+}
+
+pub fn WorkspaceGraph.new(
+    root_dir: str
+    manifest_path: str
+    workspace_version: Option<str>
+    move packages: Vec<PackageSpec>
+    move edges: Vec<DepEdge>
+) -> WorkspaceGraph {
+    let name_to_id: Map<str, PackageId> = Map.new()
+    for i in 0..packages.len() {
+        name_to_id.insert(packages[i].name.clone(), packages[i].id)
+    }
+    WorkspaceGraph {
+        root_dir: root_dir.clone()
+        manifest_path: manifest_path.clone()
+        workspace_version: workspace_version.clone()
+        packages: move packages
+        edges: move edges
+        name_to_id: move name_to_id
+    }
+}
+
+pub fn WorkspaceGraph.len(g: WorkspaceGraph) -> u64 {
+    g.packages.len()
+}
+
+pub fn WorkspaceGraph.is_empty(g: WorkspaceGraph) -> bool {
+    g.packages.is_empty()
+}
+
+pub fn WorkspaceGraph.find_id(g: WorkspaceGraph, name: str) -> Option<PackageId> {
+    g.name_to_id.lookup(name)
+}
+
+pub fn WorkspaceGraph.package_view(g: WorkspaceGraph, id: PackageId) -> Option<view PackageSpec> {
+    g.packages.get_view(id.raw.to_u64())
+}
+
+pub fn WorkspaceGraph.edges_view(g: WorkspaceGraph) -> [DepEdge] {
+    g.edges.view_of()
+}
+
+pub fn WorkspaceGraph.release_order(g: WorkspaceGraph) -> Vec<PackageId> fails { CycleError } {
+    compute_release_order(g)?
+}

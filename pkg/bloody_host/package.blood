@@ -1,0 +1,11 @@
+/// Real host service adapters (Git.Hybrid, Http.Native, Process.System, Fs.System, Clock.System, Diagnostics.Log).
+Package {
+    name: "bloody_host"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloody_core" }
+        Dep { name: "bloody_http", caps: [.Net], allow_ffi: true }
+    ]
+}

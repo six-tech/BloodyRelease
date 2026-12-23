@@ -1,0 +1,172 @@
+// Shared FakePackage / FakeDependency builders adapted from upstream crates/fake_package.
+namespace bloody_core
+
+@derive(Eq, Show)
+pub struct FakeDependency {
+    pub name: str
+    pub kind: DepKind = .Workspace
+    pub is_dev: bool = false
+    pub in_features: bool = false
+}
+
+pub fn FakeDependency.new(name: str) -> FakeDependency {
+    FakeDependency {
+        name: name.clone()
+    }
+}
+
+pub fn FakeDependency.dev(move d: FakeDependency) -> FakeDependency {
+    FakeDependency {
+        name: move d.name
+        kind: d.kind
+        is_dev: true
+        in_features: d.in_features
+    }
+}
+
+pub fn FakeDependency.with_in_features(move d: FakeDependency) -> FakeDependency {
+    FakeDependency {
+        name: move d.name
+        kind: d.kind
+        is_dev: d.is_dev
+        in_features: true
+    }
+}
+
+pub fn FakeDependency.path(move d: FakeDependency) -> FakeDependency {
+    FakeDependency {
+        name: move d.name
+        kind: .Path
+        is_dev: d.is_dev
+        in_features: d.in_features
+    }
+}
+
+pub fn FakeDependency.git(move d: FakeDependency) -> FakeDependency {
+    FakeDependency {
+        name: move d.name
+        kind: .Git
+        is_dev: d.is_dev
+        in_features: d.in_features
+    }
+}
+
+pub struct FakePackage {
+    pub name: str
+    pub version: str = "0.1.0"
+    pub deps: Vec<FakeDependency> = []
+    pub has_entry: bool = false
+    pub is_lib: bool = true
+    pub caps: Vec<str> = []
+    pub version_inherited: bool = false
+}
+
+pub fn FakePackage.new(name: str) -> FakePackage {
+    FakePackage {
+        name: name.clone()
+    }
+}
+
+pub fn FakePackage.with_version(move p: FakePackage, version: str) -> FakePackage {
+    FakePackage {
+        name: move p.name
+        version: version.clone()
+        deps: move p.deps
+        has_entry: p.has_entry
+        is_lib: p.is_lib
+        caps: move p.caps
+        version_inherited: p.version_inherited
+    }
+}
+
+pub fn FakePackage.with_dependencies(move p: FakePackage, move deps: Vec<FakeDependency>) -> FakePackage {
+    FakePackage {
+        name: move p.name
+        version: move p.version
+        deps: move deps
+        has_entry: p.has_entry
+        is_lib: p.is_lib
+        caps: move p.caps
+        version_inherited: p.version_inherited
+    }
+}
+
+pub fn FakePackage.with_entry(move p: FakePackage, has_entry: bool) -> FakePackage {
+    FakePackage {
+        name: move p.name
+        version: move p.version
+        deps: move p.deps
+        has_entry: has_entry
+        is_lib: p.is_lib
+        caps: move p.caps
+        version_inherited: p.version_inherited
+    }
+}
+
+pub fn FakePackage.with_lib(move p: FakePackage, is_lib: bool) -> FakePackage {
+    FakePackage {
+        name: move p.name
+        version: move p.version
+        deps: move p.deps
+        has_entry: p.has_entry
+        is_lib: is_lib
+        caps: move p.caps
+        version_inherited: p.version_inherited
+    }
+}
+
+pub fn FakePackage.with_caps(move p: FakePackage, move caps: Vec<str>) -> FakePackage {
+    FakePackage {
+        name: move p.name
+        version: move p.version
+        deps: move p.deps
+        has_entry: p.has_entry
+        is_lib: p.is_lib
+        caps: move caps
+        version_inherited: p.version_inherited
+    }
+}
+
+pub fn build_fake_graph(pkgs: [FakePackage]) -> WorkspaceGraph {
+    let ids: Map<str, PackageId> = Map.new()
+    let specs: Vec<PackageSpec> = Vec.with_capacity<PackageSpec>(pkgs.len())
+    for i in 0..pkgs.len() {
+        let id: PackageId = PackageId { raw: i.to_u32() }
+        let p: view FakePackage = pkgs[i]
+        ids.insert(p.name.clone(), id)
+        specs.push(PackageSpec {
+            id: id
+            name: p.name.clone()
+            version: p.version.clone()
+            manifest_path: "${p.name}/package.blood"
+            root_dir: p.name.clone()
+            version_inherited: p.version_inherited
+            has_entry: p.has_entry
+            is_lib: p.is_lib
+            caps: p.caps.clone()
+        })
+    }
+
+    let edges: Vec<DepEdge> = []
+    for i in 0..pkgs.len() {
+        let from_id: PackageId = PackageId { raw: i.to_u32() }
+        let p: view FakePackage = pkgs[i]
+        for j in 0..p.deps.len() {
+            let d: view FakeDependency = p.deps[j]
+            match ids.lookup(d.name) {
+                .Some(to_id) => {
+                    edges.push(DepEdge {
+                        from: from_id
+                        to: to_id
+                        kind: d.kind
+                        is_dev: d.is_dev
+                        in_features: d.in_features
+                    })
+                }
+                .None => ()
+            }
+        }
+    }
+
+    WorkspaceGraph.new(".", "workspace.blood", .None, move specs, move edges)
+}

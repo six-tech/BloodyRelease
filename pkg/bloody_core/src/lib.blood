@@ -1,0 +1,18 @@
+// Pure capability-free core library for BloodyRelease.
+// Modules in this namespace:
+// - secret.blood: non-Copy redacted SecretToken
+// - conventional.blood: zero-alloc Conventional Commits 1.0.0 span parser
+// - next_version.blood: SemVer bump calculation and prerelease increment
+// - version_updater.blood: configurable version bump rules with regex matchers
+// - graph.blood: dense PackageId(u32) WorkspaceGraph and DepEdge types
+// - release_order.blood: Kahn topological sort with reusable scratch buffer
+// - repo_url.blood: GitHub/GitLab/Gitea HTTPS/SSH/SCP RepoUrl parser and encoder
+// - config.blood: strict TOML config parser, discovery, and ReleaseMode
+// - services.blood: frozen capability-free service contracts
+// - diff.blood: PackageDiff and CommitInfo types
+// - plan.blood: immutable ReleasePlan SSOT
+namespace bloody_core
+
+pub fn core_version() -> str {
+    "0.1.0"
+}

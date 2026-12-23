@@ -1,0 +1,46 @@
+// Immutable ReleasePlan SSOT consumed identically by update, release-pr, release, and set-version.
+namespace bloody_core
+
+@derive(Eq, Show)
+pub struct PlannedPackageUpdate {
+    pub id: PackageId
+    pub name: str
+    pub manifest_path: str
+    pub previous_version: str
+    pub next_version: str
+    pub tag_name: str
+    pub changelog_path: Option<str>
+    pub changelog_entry: Option<str>
+    pub breaking_changes: Option<str>
+    pub mode: ReleaseMode
+    pub is_first_release: bool
+}
+
+pub struct ReleasePlan {
+    pub updates: Vec<PlannedPackageUpdate>
+    pub release_order: Vec<PackageId>
+}
+
+pub fn ReleasePlan.empty() -> ReleasePlan {
+    ReleasePlan {
+        updates: []
+        release_order: []
+    }
+}
+
+pub fn ReleasePlan.len(p: ReleasePlan) -> u64 {
+    p.updates.len()
+}
+
+pub fn ReleasePlan.is_empty(p: ReleasePlan) -> bool {
+    p.updates.is_empty()
+}
+
+pub fn ReleasePlan.find_by_name(p: ReleasePlan, name: str) -> Option<view PlannedPackageUpdate> {
+    for i in 0..p.updates.len() {
+        if p.updates[i].name == name {
+            return .Some(p.updates[i])
+        }
+    }
+    .None
+}

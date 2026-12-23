@@ -1,0 +1,275 @@
+// All 40 upstream next_version tests (32 normal + 8 prerelease) ported to Blood.
+namespace bloody_core
+
+priv fn ver(major: u64, minor: u64, patch: u64) -> semver.Version {
+    semver.Version { major: major, minor: minor, patch: patch }
+}
+
+priv fn parse_ver(s: str) -> semver.Version fails { semver.Error } {
+    semver.Version.parse(s)?
+}
+
+// --- 32 tests from crates/next_version/tests/all/normal.rs ---
+
+test "next_version: 01 no_commits_leave_version_unchanged" {
+    let v: semver.Version = ver(1, 2, 3)
+    assert next_version(v, []) == v
+}
+
+test "next_version: 02 commit_without_semver_prefix_increments_patch_version" {
+    assert next_version(ver(1, 2, 3), ["my change"]) == ver(1, 2, 4)
+}
+
+test "next_version: 03 commit_with_fix_semver_prefix_increments_patch_version" {
+    assert next_version(ver(1, 2, 3), ["my change", "fix: serious bug"]) == ver(1, 2, 4)
+}
+
+test "next_version: 04 commit_with_feat_semver_prefix_increments_minor_version" {
+    assert next_version(ver(1, 3, 3), ["feat: make coffe"]) == ver(1, 4, 0)
+}
+
+test "next_version: 05 commit_with_feat_increments_patch_when_major_is_zero" {
+    assert next_version(ver(0, 2, 3), ["feat: make coffee"]) == ver(0, 2, 4)
+}
+
+test "next_version: 06 commit_with_feat_increments_minor_when_major_is_zero" {
+    let u: VersionUpdater = VersionUpdater.new()
+        .with_features_always_increment_minor(true)
+        .with_breaking_always_increment_major(false)
+    assert u.increment(ver(0, 2, 3), ["feat: make coffee"]) == ver(0, 3, 0)
+}
+
+test "next_version: 07 commit_with_breaking_change_increments_major_version" {
+    assert next_version(ver(1, 2, 3), ["feat!: break user"]) == ver(2, 0, 0)
+}
+
+test "next_version: 08 commit_with_breaking_change_increments_minor_when_major_is_zero" {
+    assert next_version(ver(0, 2, 3), ["feat!: break user"]) == ver(0, 3, 0)
+}
+
+test "next_version: 09 commit_with_breaking_change_increments_major_when_major_is_zero" {
+    let u: VersionUpdater = VersionUpdater.new()
+        .with_features_always_increment_minor(false)
+        .with_breaking_always_increment_major(true)
+    assert u.increment(ver(0, 2, 3), ["feat!: break user"]) == ver(1, 0, 0)
+}
+
+test "next_version: 10 feature_does_not_hide_later_major_increment_when_major_is_zero" {
+    let u: VersionUpdater = VersionUpdater.new()
+        .with_features_always_increment_minor(true)
+        .with_breaking_always_increment_major(true)
+    assert u.increment(ver(0, 2, 3), ["feat: add behavior", "fix!: change behavior"]) == ver(1, 0, 0)
+}
+
+test "next_version: 11 breaking_change_increments_major_when_major_and_minor_are_zero" {
+    let u: VersionUpdater = VersionUpdater.new().with_breaking_always_increment_major(true)
+    assert u.increment(ver(0, 0, 3), ["feat!: break user"]) == ver(1, 0, 0)
+}
+
+test "next_version: 12 breaking_change_among_other_commits" {
+    let breakings: Vec<str> = [
+        "feat!: break user"
+        "feat: change behavior\n\nBREAKING CHANGE: break user"
+    ]
+    for bi in 0..breakings.len() {
+        let br: str = breakings[bi].clone()
+        let lists: Vec<Vec<str>> = [
+            [br.clone(), "feat: add feature", "fix: correct behavior"]
+            ["fix: correct behavior", "feat: add feature", br.clone()]
+        ]
+        for li in 0..lists.len() {
+            let cs: [str] = lists[li].view_of()
+            assert next_version(ver(0, 0, 3), cs) == ver(0, 0, 4)
+            assert next_version(ver(0, 2, 3), cs) == ver(0, 3, 0)
+            assert next_version(ver(1, 2, 3), cs) == ver(2, 0, 0)
+        }
+    }
+}
+
+test "next_version: 13 breaking_feature_increments_minor_from_0_0_x_when_features_always_minor" {
+    let u: VersionUpdater = VersionUpdater.new().with_features_always_increment_minor(true)
+    assert u.increment(ver(0, 0, 3), ["feat!: break user"]) == ver(0, 1, 0)
+}
+
+test "next_version: 14 custom_minor_regex_increments_minor_after_breaking_from_0_0_x" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_minor_increment_regex("^fix$")?
+    assert u.increment(ver(0, 0, 3), ["feat!: break user", "fix: correct behavior"]) == ver(0, 1, 0)
+}
+
+test "next_version: 15 commit_with_custom_major_increment_regex_increments_major" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_major_increment_regex("another|major")?
+    assert u.increment(ver(1, 2, 3), ["major: some changes"]) == ver(2, 0, 0)
+}
+
+test "next_version: 16 commit_with_custom_minor_increment_regex_increments_minor" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_minor_increment_regex("^minor")?
+    assert u.increment(ver(1, 2, 3), ["minor: some changes"]) == ver(1, 3, 0)
+}
+
+test "next_version: 17 non_conventional_commit_with_custom_minor_regex" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_minor_increment_regex("minor")?
+    assert u.increment(ver(1, 2, 3), ["Some non-conventional commit with minor keyword"]) == ver(1, 3, 0)
+}
+
+test "next_version: 18 non_conventional_commit_with_custom_major_regex" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_major_increment_regex("BREAKING")?
+    assert u.increment(ver(1, 2, 3), ["A commit that mentions BREAKING in the message"]) == ver(2, 0, 0)
+}
+
+test "next_version: 19 custom_major_regex_increments_major_when_major_is_zero" {
+    let lists: Vec<Vec<str>> = [
+        ["major: some changes"]
+        ["A major change"]
+        ["major!: some changes"]
+        ["feat!: break user", "major: some changes"]
+        ["feat!: break user", "A major change"]
+    ]
+    let u: VersionUpdater = VersionUpdater.new().with_custom_major_increment_regex("major")?
+    for li in 0..lists.len() {
+        let cs: [str] = lists[li].view_of()
+        assert u.increment(ver(0, 0, 3), cs) == ver(1, 0, 0)
+        assert u.increment(ver(0, 2, 3), cs) == ver(1, 0, 0)
+    }
+}
+
+test "next_version: 20 non_matching_custom_major_regex_preserves_breaking_increments" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_major_increment_regex("major")?
+    assert u.increment(ver(0, 0, 3), ["feat!: break user"]) == ver(0, 0, 4)
+    assert u.increment(ver(0, 2, 3), ["feat!: break user"]) == ver(0, 3, 0)
+    assert u.increment(ver(1, 2, 3), ["feat!: break user"]) == ver(2, 0, 0)
+}
+
+test "next_version: 21 conventional_description_does_not_trigger_custom_minor_regex" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_minor_increment_regex("minor")?
+    assert u.increment(ver(1, 2, 3), ["fix: a minor bug"]) == ver(1, 2, 4)
+}
+
+test "next_version: 22 conventional_description_does_not_trigger_custom_major_regex" {
+    let u: VersionUpdater = VersionUpdater.new().with_custom_major_increment_regex("major")?
+    assert u.increment(ver(1, 2, 3), ["fix: a major bug"]) == ver(1, 2, 4)
+}
+
+test "next_version: 23 no_increment_regex_filters_matching_but_keeps_other_bumps" {
+    let u: VersionUpdater = VersionUpdater.new().with_no_increment_regex("^docs$")?
+    assert u.increment(ver(1, 2, 3), ["docs: update readme", "feat: make coffee"]) == ver(1, 3, 0)
+}
+
+test "next_version: 24 no_increment_regex_filters_breaking_commits" {
+    let u: VersionUpdater = VersionUpdater.new().with_no_increment_regex("^docs$")?
+    assert u.increment(ver(1, 2, 3), ["docs!: change documentation", "fix: correct behavior"]) == ver(1, 2, 4)
+}
+
+test "next_version: 25 non_conventional_commit_with_no_increment_regex" {
+    let u: VersionUpdater = VersionUpdater.new().with_no_increment_regex("skip release")?
+    assert u.increment(ver(1, 2, 3), ["chore only: skip release"]) == ver(1, 2, 3)
+}
+
+test "next_version: 26 no_increment_regex_does_not_match_conventional_description" {
+    let u: VersionUpdater = VersionUpdater.new().with_no_increment_regex("skip release")?
+    assert u.increment(ver(1, 2, 3), ["fix: skip release"]) == ver(1, 2, 4)
+}
+
+test "next_version: 27 no_increment_regex_skips_prerelease_increment" {
+    let u: VersionUpdater = VersionUpdater.new().with_no_increment_regex("^docs$")?
+    let v: semver.Version = parse_ver("1.2.3-alpha.1")?
+    assert u.increment(v, ["docs: update readme"]) == v
+}
+
+test "next_version: 28 commit_with_scope" {
+    assert next_version(ver(1, 0, 0), ["feat(my_scope)!: this is a test commit"]) == ver(2, 0, 0)
+}
+
+test "next_version: 29 commit_with_scope_whitespace" {
+    assert next_version(ver(1, 0, 0), ["feat(my scope)!: this is a test commit"]) == ver(2, 0, 0)
+}
+
+test "next_version: 30 commit_with_scope_minor" {
+    assert next_version(ver(1, 0, 0), ["feat(my scope): this is a test commit"]) == ver(1, 1, 0)
+}
+
+test "next_version: 31 major_takes_precedence_over_minor_regardless_of_order" {
+    let majors: Vec<str> = [
+        "major: incompatible change"
+        "An incompatible change"
+        "fix!: breaking fix"
+    ]
+    let minors: Vec<str> = [
+        "feat: new feature"
+        "minor: new behavior"
+        "New minor behavior"
+    ]
+    let u: VersionUpdater = VersionUpdater.new()
+        .with_custom_major_increment_regex("major|incompatible")?
+        .with_custom_minor_increment_regex("minor")?
+    for mi in 0..majors.len() {
+        for ni in 0..minors.len() {
+            let a: Vec<str> = [minors[ni].clone(), majors[mi].clone()]
+            let b: Vec<str> = [majors[mi].clone(), minors[ni].clone()]
+            assert u.increment(ver(1, 2, 3), a.view_of()) == ver(2, 0, 0)
+            assert u.increment(ver(1, 2, 3), b.view_of()) == ver(2, 0, 0)
+        }
+    }
+}
+
+test "next_version: 32 no_increment_regex_takes_precedence_over_custom_regexes" {
+    let u: VersionUpdater = VersionUpdater.new()
+        .with_no_increment_regex("skip")?
+        .with_custom_major_increment_regex("skip")?
+        .with_custom_minor_increment_regex("skip")?
+    assert u.increment(ver(1, 2, 3), ["skip: conventional change", "Please skip this change"]) == ver(1, 2, 3)
+}
+
+// --- 8 tests from crates/next_version/tests/all/pre_release.rs ---
+
+test "next_version: 33 no_commits_leave_pre_release_unchanged" {
+    let v: semver.Version = parse_ver("1.0.0-alpha.2")?
+    assert next_version(v, []) == v
+}
+
+test "next_version: 34 pre_release_increment_uses_first_non_ignored_commit" {
+    let u: VersionUpdater = VersionUpdater.new().with_no_increment_regex("^docs$")?
+    let v: semver.Version = parse_ver("1.0.0-alpha.2")?
+    let cs: Vec<str> = [
+        "docs: update readme"
+        "fix: correct typo"
+        "feat!: change behavior"
+    ]
+    assert u.increment(v, cs.view_of()) == parse_ver("1.0.0-alpha.3")?
+}
+
+test "next_version: 35 commit_without_semver_prefix_increments_pre_release" {
+    let v: semver.Version = parse_ver("1.0.0-alpha.2")?
+    assert next_version(v, ["my change"]) == parse_ver("1.0.0-alpha.3")?
+}
+
+test "next_version: 36 commit_with_breaking_change_increments_pre_release" {
+    let v: semver.Version = parse_ver("1.0.0-alpha.2")?
+    assert next_version(v, ["feat!: break user"]) == parse_ver("1.0.0-alpha.3")?
+}
+
+test "next_version: 37 dot_1_added_to_unversioned_pre_release" {
+    let v: semver.Version = parse_ver("1.0.0-alpha")?
+    assert next_version(v, ["feat!: break user"]) == parse_ver("1.0.0-alpha.1")?
+}
+
+test "next_version: 38 dot_1_added_to_last_identifier_in_pre_release" {
+    let v: semver.Version = parse_ver("1.0.0-beta.1.2")?
+    assert next_version(v, ["feat!: break user"]) == parse_ver("1.0.0-beta.1.3")?
+}
+
+test "next_version: 39 dot_1_added_to_character_identifier_in_pre_release" {
+    let v: semver.Version = parse_ver("1.0.0-beta.1.a")?
+    assert next_version(v, ["feat!: break user"]) == parse_ver("1.0.0-beta.1.a.1")?
+}
+
+test "next_version: 40 single_numeric_identifier_in_pre_release_is_incremented" {
+    let v: semver.Version = parse_ver("1.0.0-1")?
+    assert next_version(v, ["feat!: break user"]) == parse_ver("1.0.0-2")?
+}
+
+test "next_version: build metadata preserved across bumps" {
+    let v1: semver.Version = parse_ver("1.0.0-beta.1+1.1.0")?
+    assert next_version(v1, ["my change"]) == parse_ver("1.0.0-beta.2+1.1.0")?
+    let v2: semver.Version = parse_ver("1.0.0+abcd")?
+    assert next_version(v2, ["my change"]) == parse_ver("1.0.1+abcd")?
+}

@@ -1,0 +1,5 @@
+namespace set_version_in_package
+
+pub fn main() -> u8 {
+    0
+}

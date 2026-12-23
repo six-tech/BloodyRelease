@@ -1,0 +1,1189 @@
+// Shared in-memory mock service layers obeying Blood 0.0.19 shareable service rules (BIR 33/44).
+// All Shared.with_mutex calls live in named priv fn helpers outside layer bodies.
+namespace bloody_core
+
+// --- Http.Mock ---
+
+pub enum MockHttpReply {
+    Response { resp: HttpResponse }
+    Error { err: HttpError }
+}
+
+pub struct MockHttpState {
+    pub requests: Vec<HttpRequest>
+    pub replies: Vec<MockHttpReply>
+    pub cursor: u64
+}
+
+pub fn MockHttpState.new() -> MockHttpState {
+    MockHttpState {
+        requests: []
+        replies: []
+        cursor: 0
+    }
+}
+
+pub fn MockHttpState.push_response(mut st: MockHttpState, status: u16, body: str) {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    st.replies.push(.Response {
+        resp: HttpResponse {
+            status: status
+            headers: []
+            body: bytes
+        }
+    })
+}
+
+pub fn MockHttpState.push_response_with_headers(
+    mut st: MockHttpState
+    status: u16
+    move headers: Vec<HttpHeader>
+    body: str
+) {
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    st.replies.push(.Response {
+        resp: HttpResponse {
+            status: status
+            headers: move headers
+            body: bytes
+        }
+    })
+}
+
+pub fn MockHttpState.push_error(mut st: MockHttpState, move err: HttpError) {
+    st.replies.push(.Error { err: move err })
+}
+
+priv fn clone_headers(headers: [HttpHeader]) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(headers.len())
+    for i in 0..headers.len() {
+        out.push(HttpHeader {
+            name: headers[i].name.clone()
+            value: headers[i].value.clone()
+        })
+    }
+    out
+}
+
+priv fn clone_http_request(req: HttpRequest) -> HttpRequest {
+    HttpRequest {
+        method: req.method
+        url: req.url.clone()
+        headers: clone_headers(req.headers.view_of())
+        body: req.body.clone()
+        timeout_ms: req.timeout_ms
+    }
+}
+
+priv fn mock_http_send(state: view Shared<Mutex<MockHttpState>>, req: HttpRequest) -> HttpResponse fails { HttpError } {
+    let saved: HttpRequest = clone_http_request(req)
+    let reply_opt: Option<MockHttpReply> = Shared.with_mutex(state) { mut st =>
+        st.requests.push(saved.clone())
+        if st.cursor >= st.replies.len() {
+            .None
+        } else {
+            let idx: u64 = st.cursor
+            st.cursor = idx + 1
+            match st.replies[idx] {
+                .Response { resp } => .Some(.Response {
+                    resp: HttpResponse {
+                        status: resp.status
+                        headers: clone_headers(resp.headers.view_of())
+                        body: resp.body.clone()
+                    }
+                })
+                .Error { err } => .Some(.Error { err: err.clone() })
+            }
+        }
+    }
+    match move reply_opt {
+        .Some(.Response { resp }) => resp
+        .Some(.Error { err }) => fail err
+        .None => fail .Network { message: "Http.Mock reply queue exhausted for ${req.url}" }
+    }
+}
+
+pub layer Http.Mock(move state: Shared<Mutex<MockHttpState>>): Http {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        mock_http_send(state, req)?
+    }
+}
+
+// --- Forge.InMemory ---
+
+pub struct InMemoryForgeState {
+    pub kind: ForgeKind
+    pub prs: Vec<PullRequest>
+    pub next_pr_number: u64
+    pub associated_by_sha: Map<str, Vec<u64>>
+    pub releases: Vec<GitRelease>
+    pub release_requests: Vec<NewReleaseRequest>
+    pub next_release_id: u64
+    pub verified_commits: Vec<VerifiedCommitRequest>
+    pub commit_authors: Map<str, str>
+    pub next_commit_seq: u64
+    pub fail_next_error: Option<ForgeError>
+}
+
+pub fn InMemoryForgeState.new(kind: ForgeKind) -> InMemoryForgeState {
+    InMemoryForgeState {
+        kind: kind
+        prs: []
+        next_pr_number: 1
+        associated_by_sha: Map.new()
+        releases: []
+        release_requests: []
+        next_release_id: 1
+        verified_commits: []
+        commit_authors: Map.new()
+        next_commit_seq: 1
+        fail_next_error: .None
+    }
+}
+
+priv fn clone_pr(pr: view PullRequest) -> PullRequest {
+    PullRequest {
+        number: pr.number
+        html_url: pr.html_url.clone()
+        branch: pr.branch.clone()
+        sha: pr.sha.clone()
+        title: pr.title.clone()
+        body: pr.body.clone()
+        author_login: pr.author_login.clone()
+        labels: pr.labels.clone()
+    }
+}
+
+priv fn take_forge_error(mut st: InMemoryForgeState) -> Option<ForgeError> {
+    let err: Option<ForgeError> = st.fail_next_error.clone()
+    st.fail_next_error = .None
+    err
+}
+
+priv fn mock_forge_kind(state: view Shared<Mutex<InMemoryForgeState>>) -> ForgeKind {
+    Shared.with_mutex(state) { mut st =>
+        st.kind
+    }
+}
+
+priv fn mock_forge_opened_prs(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    branch_prefix: str
+) -> Vec<PullRequest> fails { ForgeError } {
+    let (err_opt, prs): (Option<ForgeError>, Vec<PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, [])
+        } else {
+            let out: Vec<PullRequest> = []
+            for i in 0..st.prs.len() {
+                if st.prs[i].branch.starts_with(branch_prefix) {
+                    out.push(clone_pr(st.prs[i]))
+                }
+            }
+            (.None, out)
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => prs
+    }
+}
+
+priv fn mock_forge_associated_prs(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    commit_sha: str
+) -> Vec<PullRequest> fails { ForgeError } {
+    let (err_opt, prs): (Option<ForgeError>, Vec<PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, [])
+        } else {
+            let out: Vec<PullRequest> = []
+            match st.associated_by_sha.get_view(commit_sha) {
+                .Some(nums) => {
+                    for i in 0..nums.len() {
+                        let num: u64 = nums[i]
+                        for j in 0..st.prs.len() {
+                            if st.prs[j].number == num {
+                                out.push(clone_pr(st.prs[j]))
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            (.None, out)
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => prs
+    }
+}
+
+priv fn mock_forge_open_pr(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    req: NewPrRequest
+) -> PullRequest fails { ForgeError } {
+    let head_branch: str = req.head_branch.clone()
+    let title: str = req.title.clone()
+    let body: str = req.body.clone()
+    let labels: Vec<str> = req.labels.clone()
+    let (err_opt, pr_opt): (Option<ForgeError>, Option<PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, .None)
+        } else {
+            let num: u64 = st.next_pr_number
+            st.next_pr_number = num + 1
+            let created: PullRequest = PullRequest {
+                number: num
+                html_url: "https://example.test/owner/repo/pull/${num}"
+                branch: head_branch.clone()
+                sha: "mock-sha-${num}"
+                title: title.clone()
+                body: .Some(body.clone())
+                author_login: "bloody-bot"
+                labels: labels.clone()
+            }
+            st.prs.push(clone_pr(created))
+            (.None, .Some(created))
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => match pr_opt {
+            .Some(pr) => pr
+            .None => fail .Protocol { message: "failed to create mock PR" }
+        }
+    }
+}
+
+priv fn mock_forge_update_pr(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    number: u64
+    title: str
+    body: str
+) -> PullRequest fails { ForgeError } {
+    let t: str = title.clone()
+    let b: str = body.clone()
+    let (err_opt, pr_opt): (Option<ForgeError>, Option<PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, .None)
+        } else {
+            let found: Option<PullRequest> = .None
+            for i in 0..st.prs.len() {
+                if st.prs[i].number == number {
+                    st.prs[i].title = t.clone()
+                    st.prs[i].body = .Some(b.clone())
+                    found = .Some(clone_pr(st.prs[i]))
+                    break
+                }
+            }
+            (.None, found)
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => match pr_opt {
+            .Some(pr) => pr
+            .None => fail .NotFound { message: "PR #${number} not found" }
+        }
+    }
+}
+
+priv fn mock_forge_close_pr(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    number: u64
+) -> () fails { ForgeError } {
+    let (err_opt, removed): (Option<ForgeError>, bool) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, false)
+        } else {
+            let idx_opt: Option<u64> = .None
+            for i in 0..st.prs.len() {
+                if st.prs[i].number == number {
+                    idx_opt = .Some(i)
+                    break
+                }
+            }
+            match idx_opt {
+                .Some(idx) => {
+                    let _ = try st.prs.remove(idx)
+                    (.None, true)
+                }
+                .None => (.None, false)
+            }
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => {
+            if !removed {
+                fail .NotFound { message: "PR #${number} not found" }
+            }
+        }
+    }
+}
+
+priv fn mock_forge_add_labels(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    number: u64
+    labels: [str]
+) -> () fails { ForgeError } {
+    let copy_labels: Vec<str> = []
+    for i in 0..labels.len() {
+        copy_labels.push(labels[i].clone())
+    }
+    let (err_opt, found): (Option<ForgeError>, bool) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, false)
+        } else {
+            let ok: bool = false
+            for i in 0..st.prs.len() {
+                if st.prs[i].number == number {
+                    for j in 0..copy_labels.len() {
+                        if !st.prs[i].labels.contains(copy_labels[j]) {
+                            st.prs[i].labels.push(copy_labels[j].clone())
+                        }
+                    }
+                    ok = true
+                    break
+                }
+            }
+            (.None, ok)
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => {
+            if !found {
+                fail .NotFound { message: "PR #${number} not found" }
+            }
+        }
+    }
+}
+
+priv fn mock_forge_create_commit(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    req: VerifiedCommitRequest
+) -> str fails { ForgeError } {
+    let saved: VerifiedCommitRequest = req.clone()
+    let (err_opt, sha): (Option<ForgeError>, str) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, "")
+        } else {
+            let seq: u64 = st.next_commit_seq
+            st.next_commit_seq = seq + 1
+            st.verified_commits.push(saved.clone())
+            (.None, "verified-sha-${seq}")
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => sha
+    }
+}
+
+priv fn mock_forge_create_release(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    req: NewReleaseRequest
+) -> GitRelease fails { ForgeError } {
+    let saved: NewReleaseRequest = req.clone()
+    let (err_opt, rel_opt): (Option<ForgeError>, Option<GitRelease>) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, .None)
+        } else {
+            let id: u64 = st.next_release_id
+            st.next_release_id = id + 1
+            let rel: GitRelease = GitRelease {
+                id: id
+                tag_name: saved.tag_name.clone()
+                html_url: "https://example.test/owner/repo/releases/tag/${saved.tag_name}"
+                draft: saved.draft
+                prerelease: saved.prerelease
+            }
+            st.release_requests.push(saved.clone())
+            st.releases.push(rel.clone())
+            (.None, .Some(rel))
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => match rel_opt {
+            .Some(rel) => rel
+            .None => fail .Protocol { message: "failed to create mock release" }
+        }
+    }
+}
+
+priv fn mock_forge_author_login(
+    state: view Shared<Mutex<InMemoryForgeState>>
+    commit_sha: str
+) -> Option<str> fails { ForgeError } {
+    let sha: str = commit_sha.clone()
+    let (err_opt, login): (Option<ForgeError>, Option<str>) = Shared.with_mutex(state) { mut st =>
+        let e: Option<ForgeError> = take_forge_error(mut st)
+        if e.is_some() {
+            (e, .None)
+        } else {
+            (.None, st.commit_authors.lookup(sha))
+        }
+    }
+    match err_opt {
+        .Some(e) => fail e
+        .None => login
+    }
+}
+
+pub layer Forge.InMemory(move state: Shared<Mutex<InMemoryForgeState>>): Forge {
+    fn forge_kind() -> ForgeKind {
+        mock_forge_kind(state)
+    }
+    fn opened_prs(branch_prefix: str) -> Vec<PullRequest> fails { ForgeError } {
+        mock_forge_opened_prs(state, branch_prefix)?
+    }
+    fn associated_prs(commit_sha: str) -> Vec<PullRequest> fails { ForgeError } {
+        mock_forge_associated_prs(state, commit_sha)?
+    }
+    fn open_pr(req: NewPrRequest) -> PullRequest fails { ForgeError } {
+        mock_forge_open_pr(state, req)?
+    }
+    fn update_pr(number: u64, title: str, body: str) -> PullRequest fails { ForgeError } {
+        mock_forge_update_pr(state, number, title, body)?
+    }
+    fn close_pr(number: u64) -> () fails { ForgeError } {
+        mock_forge_close_pr(state, number)?
+    }
+    fn add_labels(number: u64, labels: [str]) -> () fails { ForgeError } {
+        mock_forge_add_labels(state, number, labels)?
+    }
+    fn create_commit_on_branch(req: VerifiedCommitRequest) -> str fails { ForgeError } {
+        mock_forge_create_commit(state, req)?
+    }
+    fn create_release(req: NewReleaseRequest) -> GitRelease fails { ForgeError } {
+        mock_forge_create_release(state, req)?
+    }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { ForgeError } {
+        mock_forge_author_login(state, commit_sha)?
+    }
+}
+
+// --- Git.InMemory ---
+
+pub struct InMemoryGitState {
+    pub repo_root: str
+    pub branch: Option<str>
+    pub clean: bool
+    pub head_sha: str
+    pub remote_urls: Map<str, str>
+    pub tags: Vec<str>
+    pub tag_commits: Map<str, str>
+    pub commits: Vec<RawCommit>
+    pub signatures: Map<str, str>
+    pub files_at_ref: Map<str, str>
+    pub changed_files: Vec<str>
+    pub created_tags: Vec<str>
+    pub pushed_refspecs: Vec<str>
+    pub worktrees: Vec<str>
+    pub commit_messages: Vec<str>
+    pub next_sha_seq: u64
+}
+
+pub fn InMemoryGitState.new(repo_root: str) -> InMemoryGitState {
+    InMemoryGitState {
+        repo_root: repo_root.clone()
+        branch: .Some("main")
+        clean: true
+        head_sha: "0000000000000000000000000000000000000001"
+        remote_urls: Map.new()
+        tags: []
+        tag_commits: Map.new()
+        commits: []
+        signatures: Map.new()
+        files_at_ref: Map.new()
+        changed_files: []
+        created_tags: []
+        pushed_refspecs: []
+        worktrees: []
+        commit_messages: []
+        next_sha_seq: 2
+    }
+}
+
+priv fn mock_git_repo_root(state: view Shared<Mutex<InMemoryGitState>>) -> str {
+    Shared.with_mutex(state) { mut st =>
+        st.repo_root.clone()
+    }
+}
+
+priv fn mock_git_current_branch(state: view Shared<Mutex<InMemoryGitState>>) -> Option<str> {
+    Shared.with_mutex(state) { mut st =>
+        st.branch.clone()
+    }
+}
+
+priv fn mock_git_is_clean(state: view Shared<Mutex<InMemoryGitState>>) -> bool {
+    Shared.with_mutex(state) { mut st =>
+        st.clean
+    }
+}
+
+priv fn mock_git_head_commit(state: view Shared<Mutex<InMemoryGitState>>) -> str {
+    Shared.with_mutex(state) { mut st =>
+        st.head_sha.clone()
+    }
+}
+
+priv fn mock_git_remote_url(state: view Shared<Mutex<InMemoryGitState>>, remote: str) -> str fails { GitError } {
+    let key: str = remote.clone()
+    let found: Option<str> = Shared.with_mutex(state) { mut st =>
+        st.remote_urls.lookup(key)
+    }
+    match found {
+        .Some(u) => u
+        .None => fail .CommandFailed { message: "remote '${remote}' not configured" }
+    }
+}
+
+priv fn mock_git_list_tags(state: view Shared<Mutex<InMemoryGitState>>) -> Vec<str> {
+    Shared.with_mutex(state) { mut st =>
+        st.tags.clone()
+    }
+}
+
+priv fn mock_git_tag_commit(state: view Shared<Mutex<InMemoryGitState>>, tag: str) -> Option<str> {
+    let key: str = tag.clone()
+    Shared.with_mutex(state) { mut st =>
+        st.tag_commits.lookup(key)
+    }
+}
+
+priv fn mock_git_commits_range(
+    state: view Shared<Mutex<InMemoryGitState>>
+    max_count: u64
+) -> Vec<RawCommit> {
+    Shared.with_mutex(state) { mut st =>
+        let limit: u64 = if max_count == 0 || max_count > st.commits.len() {
+            st.commits.len()
+        } else {
+            max_count
+        }
+        let out: Vec<RawCommit> = Vec.with_capacity<RawCommit>(limit)
+        for i in 0..limit {
+            out.push(st.commits[i].clone())
+        }
+        out
+    }
+}
+
+priv fn mock_git_signatures(
+    state: view Shared<Mutex<InMemoryGitState>>
+    shas: [str]
+) -> Map<str, str> {
+    let keys: Vec<str> = []
+    for i in 0..shas.len() {
+        keys.push(shas[i].clone())
+    }
+    Shared.with_mutex(state) { mut st =>
+        let out: Map<str, str> = Map.new()
+        for i in 0..keys.len() {
+            match st.signatures.lookup(keys[i]) {
+                .Some(sig) => out.insert(keys[i].clone(), sig)
+                .None => ()
+            }
+        }
+        out
+    }
+}
+
+priv fn mock_git_file_at_ref(
+    state: view Shared<Mutex<InMemoryGitState>>
+    git_ref: str
+    rel_path: str
+) -> Option<str> {
+    let key: str = "${git_ref}:${rel_path}"
+    Shared.with_mutex(state) { mut st =>
+        st.files_at_ref.lookup(key)
+    }
+}
+
+priv fn mock_git_changed_files(
+    state: view Shared<Mutex<InMemoryGitState>>
+    prefix: str
+) -> Vec<str> {
+    let pref: str = prefix.clone()
+    Shared.with_mutex(state) { mut st =>
+        let out: Vec<str> = []
+        for i in 0..st.changed_files.len() {
+            if pref.is_empty() || st.changed_files[i].starts_with(pref) {
+                out.push(st.changed_files[i].clone())
+            }
+        }
+        out
+    }
+}
+
+priv fn mock_git_checkout_branch(
+    state: view Shared<Mutex<InMemoryGitState>>
+    branch: str
+) -> () {
+    let b: str = branch.clone()
+    Shared.with_mutex(state) { mut st =>
+        st.branch = .Some(b.clone())
+    }
+}
+
+priv fn mock_git_commit(
+    state: view Shared<Mutex<InMemoryGitState>>
+    message: str
+) -> str {
+    let msg: str = message.clone()
+    Shared.with_mutex(state) { mut st =>
+        let seq: u64 = st.next_sha_seq
+        st.next_sha_seq = seq + 1
+        let sha: str = "mock-commit-${seq}"
+        st.head_sha = sha.clone()
+        st.commit_messages.push(msg.clone())
+        st.clean = true
+        sha
+    }
+}
+
+priv fn mock_git_create_tag(
+    state: view Shared<Mutex<InMemoryGitState>>
+    tag: str
+) -> () {
+    let t: str = tag.clone()
+    Shared.with_mutex(state) { mut st =>
+        st.tags.push(t.clone())
+        st.created_tags.push(t.clone())
+        st.tag_commits.insert(t.clone(), st.head_sha.clone())
+    }
+}
+
+priv fn mock_git_push(
+    state: view Shared<Mutex<InMemoryGitState>>
+    remote: str
+    refspec: str
+) -> () {
+    let entry: str = "${remote}:${refspec}"
+    Shared.with_mutex(state) { mut st =>
+        st.pushed_refspecs.push(entry.clone())
+    }
+}
+
+priv fn mock_git_add_worktree(
+    state: view Shared<Mutex<InMemoryGitState>>
+    dir: str
+) -> () {
+    let d: str = dir.clone()
+    Shared.with_mutex(state) { mut st =>
+        st.worktrees.push(d.clone())
+    }
+}
+
+priv fn mock_git_remove_worktree(
+    state: view Shared<Mutex<InMemoryGitState>>
+    dir: str
+) -> () {
+    let d: str = dir.clone()
+    Shared.with_mutex(state) { mut st =>
+        let idx_opt: Option<u64> = .None
+        for i in 0..st.worktrees.len() {
+            if st.worktrees[i] == d {
+                idx_opt = .Some(i)
+                break
+            }
+        }
+        match idx_opt {
+            .Some(idx) => {
+                let _ = try st.worktrees.remove(idx)
+            }
+            .None => ()
+        }
+    }
+}
+
+pub layer Git.InMemory(move state: Shared<Mutex<InMemoryGitState>>): Git {
+    fn repo_root(path: str) -> str fails { GitError } {
+        let _ = path
+        mock_git_repo_root(state)
+    }
+    fn current_branch(repo: str) -> Option<str> fails { GitError } {
+        let _ = repo
+        mock_git_current_branch(state)
+    }
+    fn is_clean(repo: str) -> bool fails { GitError } {
+        let _ = repo
+        mock_git_is_clean(state)
+    }
+    fn head_commit(repo: str) -> str fails { GitError } {
+        let _ = repo
+        mock_git_head_commit(state)
+    }
+    fn remote_url(repo: str, remote: str) -> str fails { GitError } {
+        let _ = repo
+        mock_git_remote_url(state, remote)?
+    }
+    fn list_tags(repo: str) -> Vec<str> fails { GitError } {
+        let _ = repo
+        mock_git_list_tags(state)
+    }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { GitError } {
+        let _ = repo
+        mock_git_tag_commit(state, tag)
+    }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<RawCommit> fails { GitError } {
+        let _ = repo
+        let _ = from_ref
+        let _ = to_ref
+        let _ = paths
+        mock_git_commits_range(state, max_count)
+    }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { GitError } {
+        let _ = repo
+        mock_git_signatures(state, shas)
+    }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { GitError } {
+        let _ = repo
+        mock_git_file_at_ref(state, git_ref, rel_path)
+    }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { GitError } {
+        let _ = repo
+        let _ = base_ref
+        let _ = head_ref
+        mock_git_changed_files(state, prefix)
+    }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { GitError } {
+        let _ = repo
+        let _ = create
+        mock_git_checkout_branch(state, branch)
+    }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { GitError } {
+        let _ = repo
+        mock_git_commit(state, message)
+    }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { GitError } {
+        let _ = repo
+        let _ = message
+        mock_git_create_tag(state, tag)
+    }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { GitError } {
+        let _ = repo
+        let _ = force
+        mock_git_push(state, remote, refspec)
+    }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { GitError } {
+        let _ = repo
+        let _ = git_ref
+        mock_git_add_worktree(state, dir)
+    }
+    fn remove_worktree(repo: str, dir: str) -> () fails { GitError } {
+        let _ = repo
+        mock_git_remove_worktree(state, dir)
+    }
+}
+
+// --- Process.Scripted ---
+
+pub enum MockProcessReply {
+    Output { out: ProcessOutput }
+    Error { err: ProcessError }
+}
+
+pub struct ProcessCall {
+    pub program: str
+    pub args: Vec<str>
+    pub cwd: Option<str>
+}
+
+pub struct ScriptedProcessState {
+    pub calls: Vec<ProcessCall>
+    pub replies: Vec<MockProcessReply>
+    pub cursor: u64
+}
+
+pub fn ScriptedProcessState.new() -> ScriptedProcessState {
+    ScriptedProcessState {
+        calls: []
+        replies: []
+        cursor: 0
+    }
+}
+
+pub fn ScriptedProcessState.push_ok(mut st: ScriptedProcessState, stdout: str, stderr: str) {
+    st.replies.push(.Output {
+        out: ProcessOutput {
+            exit_code: 0
+            stdout: std.bytes.of_str(stdout)
+            stderr: std.bytes.of_str(stderr)
+        }
+    })
+}
+
+pub fn ScriptedProcessState.push_exit(mut st: ScriptedProcessState, code: i32, stdout: str, stderr: str) {
+    st.replies.push(.Output {
+        out: ProcessOutput {
+            exit_code: code
+            stdout: std.bytes.of_str(stdout)
+            stderr: std.bytes.of_str(stderr)
+        }
+    })
+}
+
+priv fn mock_process_run(
+    state: view Shared<Mutex<ScriptedProcessState>>
+    program: str
+    args: [str]
+    cwd: Option<str>
+) -> ProcessOutput fails { ProcessError } {
+    let copied_args: Vec<str> = []
+    for i in 0..args.len() {
+        copied_args.push(args[i].clone())
+    }
+    let call: ProcessCall = ProcessCall {
+        program: program.clone()
+        args: copied_args
+        cwd: cwd.clone()
+    }
+    let reply_opt: Option<MockProcessReply> = Shared.with_mutex(state) { mut st =>
+        st.calls.push(ProcessCall {
+            program: call.program.clone()
+            args: call.args.clone()
+            cwd: call.cwd.clone()
+        })
+        if st.cursor >= st.replies.len() {
+            .None
+        } else {
+            let idx: u64 = st.cursor
+            st.cursor = idx + 1
+            match st.replies[idx] {
+                .Output { out } => .Some(.Output {
+                    out: ProcessOutput {
+                        exit_code: out.exit_code
+                        stdout: out.stdout.clone()
+                        stderr: out.stderr.clone()
+                    }
+                })
+                .Error { err } => .Some(.Error { err: err.clone() })
+            }
+        }
+    }
+    match move reply_opt {
+        .Some(.Output { out }) => out
+        .Some(.Error { err }) => fail err
+        .None => fail .SpawnFailed { message: "Process.Scripted reply queue exhausted for ${program}" }
+    }
+}
+
+pub layer Process.Scripted(move state: Shared<Mutex<ScriptedProcessState>>): Process {
+    fn run(program: str, args: [str], cwd: Option<str>, env: [HttpHeader]) -> ProcessOutput fails { ProcessError } {
+        let _ = env
+        mock_process_run(state, program, args, cwd)?
+    }
+}
+
+// --- Fs.Mem ---
+
+pub struct MemFsState {
+    pub files: Map<str, Vec<u8>>
+    pub dirs: Set<str>
+    pub next_temp_id: u64
+}
+
+pub fn MemFsState.new() -> MemFsState {
+    let dirs: Set<str> = Set.new()
+    dirs.insert(".")
+    MemFsState {
+        files: Map.new()
+        dirs: move dirs
+        next_temp_id: 1
+    }
+}
+
+priv fn norm_mem_path(path: str) -> str {
+    let s: str = path.replace("\\", "/")
+    let trimmed: str = if s.starts_with("./") {
+        let tail: view str = s[2..s.len()]
+        tail.to_owned()
+    } else {
+        s
+    }
+    if trimmed.len() > 1 && trimmed.ends_with("/") {
+        let cut: view str = trimmed[0..trimmed.len() - 1]
+        cut.to_owned()
+    } else if trimmed.is_empty() {
+        "."
+    } else {
+        trimmed
+    }
+}
+
+priv fn has_file_ancestor(files: Map<str, Vec<u8>>, path: str) -> bool {
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            let parent_v: view str = path[0..i]
+            if files.contains(parent_v.to_owned()) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn parent_of_mem_path(path: str) -> Option<str> {
+    let bytes: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx == 0 {
+                .None
+            } else {
+                let p: view str = path[0..idx]
+                .Some(p.to_owned())
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn MemFsState.write_str(mut st: MemFsState, path: str, content: str) {
+    let norm: str = norm_mem_path(path)
+    let p_opt: Option<str> = parent_of_mem_path(norm)
+    loop (cur = p_opt) {
+        match cur {
+            .Some(dir) => {
+                let _ = st.dirs.insert(dir.clone())
+                continue(parent_of_mem_path(dir))
+            }
+            .None => break
+        }
+    }
+    st.files.insert(norm, std.bytes.of_str(content))
+}
+
+priv fn mock_fs_read_bytes(state: view Shared<Mutex<MemFsState>>, path: str) -> Vec<u8> fails { FsError } {
+    let norm: str = norm_mem_path(path)
+    let (kind, bytes): (u8, Vec<u8>) = Shared.with_mutex(state) { mut st =>
+        match st.files.get_view(norm) {
+            .Some(data) => {
+                let copy: Vec<u8> = Vec.with_capacity<u8>(data.len())
+                for i in 0..data.len() {
+                    copy.push(data[i])
+                }
+                (0u8, copy)
+            }
+            .None => {
+                if has_file_ancestor(st.files, norm) {
+                    (1u8, [])
+                } else {
+                    (2u8, [])
+                }
+            }
+        }
+    }
+    if kind == 0 {
+        bytes
+    } else if kind == 1 {
+        fail .NotADirectory { path: path.clone() }
+    } else {
+        fail .NotFound { path: path.clone() }
+    }
+}
+
+priv fn mock_fs_read_text(state: view Shared<Mutex<MemFsState>>, path: str) -> str fails { FsError } {
+    let data: Vec<u8> = mock_fs_read_bytes(state, path)?
+    try {
+        std.text.from_utf8(data)?
+    } catch {
+        _ => fail .Io { message: "invalid UTF-8 in '${path}'" }
+    }
+}
+
+priv fn mock_fs_write_bytes(state: view Shared<Mutex<MemFsState>>, path: str, content: [u8]) -> () {
+    let norm: str = norm_mem_path(path)
+    let data: Vec<u8> = []
+    for i in 0..content.len() {
+        data.push(content[i])
+    }
+    Shared.with_mutex(state) { mut st =>
+        let p_opt: Option<str> = parent_of_mem_path(norm)
+        loop (cur = p_opt) {
+            match cur {
+                .Some(dir) => {
+                    let _ = st.dirs.insert(dir.clone())
+                    continue(parent_of_mem_path(dir))
+                }
+                .None => break
+            }
+        }
+        st.files.insert(norm.clone(), data.clone())
+    }
+}
+
+priv fn mock_fs_exists(state: view Shared<Mutex<MemFsState>>, path: str) -> bool {
+    let norm: str = norm_mem_path(path)
+    Shared.with_mutex(state) { mut st =>
+        st.files.contains(norm) || st.dirs.contains(norm)
+    }
+}
+
+priv fn mock_fs_is_dir(state: view Shared<Mutex<MemFsState>>, path: str) -> bool {
+    let norm: str = norm_mem_path(path)
+    Shared.with_mutex(state) { mut st =>
+        st.dirs.contains(norm)
+    }
+}
+
+priv fn mock_fs_list_dir(state: view Shared<Mutex<MemFsState>>, path: str) -> Vec<str> fails { FsError } {
+    let norm: str = norm_mem_path(path)
+    let prefix: str = if norm == "." { "" } else { "${norm}/" }
+    let (ok, items): (bool, Vec<str>) = Shared.with_mutex(state) { mut st =>
+        if !st.dirs.contains(norm) {
+            (false, [])
+        } else {
+            let seen: Set<str> = Set.new()
+            let out: Vec<str> = []
+            let keys: [str] = st.files.keys_view()
+            for i in 0..keys.len() {
+                let k: view str = keys[i]
+                if prefix.is_empty() || k.starts_with(prefix) {
+                    let rest: view str = k[prefix.len()..k.len()]
+                    let rb: [u8] = rest
+                    let end: u64 = rb.len()
+                    for j in 0..rb.len() {
+                        if rb[j] == '/' {
+                            end = j
+                            break
+                        }
+                    }
+                    let name_v: view str = rest[0..end]
+                    let name: str = name_v.to_owned()
+                    if !name.is_empty() && seen.insert(name.clone()) {
+                        out.push(name)
+                    }
+                }
+            }
+            (true, out)
+        }
+    }
+    if !ok {
+        fail .NotFound { path: path.clone() }
+    }
+    items
+}
+
+priv fn mock_fs_make_dir_all(state: view Shared<Mutex<MemFsState>>, path: str) -> () {
+    let norm: str = norm_mem_path(path)
+    Shared.with_mutex(state) { mut st =>
+        let _ = st.dirs.insert(norm.clone())
+        let p_opt: Option<str> = parent_of_mem_path(norm)
+        loop (cur = p_opt) {
+            match cur {
+                .Some(dir) => {
+                    let _ = st.dirs.insert(dir.clone())
+                    continue(parent_of_mem_path(dir))
+                }
+                .None => break
+            }
+        }
+    }
+}
+
+priv fn mock_fs_remove_file(state: view Shared<Mutex<MemFsState>>, path: str) -> () fails { FsError } {
+    let norm: str = norm_mem_path(path)
+    let removed: bool = Shared.with_mutex(state) { mut st =>
+        st.files.remove(norm).is_some()
+    }
+    if !removed {
+        fail .NotFound { path: path.clone() }
+    }
+}
+
+priv fn mock_fs_remove_dir_all(state: view Shared<Mutex<MemFsState>>, path: str) -> () {
+    let norm: str = norm_mem_path(path)
+    let prefix: str = "${norm}/"
+    Shared.with_mutex(state) { mut st =>
+        let to_drop: Vec<str> = []
+        let keys: [str] = st.files.keys_view()
+        for i in 0..keys.len() {
+            let k: view str = keys[i]
+            if k.starts_with(prefix) {
+                to_drop.push(k.to_owned())
+            }
+        }
+        for i in 0..to_drop.len() {
+            let _ = st.files.remove(to_drop[i])
+        }
+        let _ = st.dirs.remove(norm)
+    }
+}
+
+priv fn mock_fs_make_temp_dir(state: view Shared<Mutex<MemFsState>>, prefix: str) -> str {
+    let p: str = prefix.clone()
+    Shared.with_mutex(state) { mut st =>
+        let id: u64 = st.next_temp_id
+        st.next_temp_id = id + 1
+        let dir: str = "memtmp/${p}-${id}"
+        let _ = st.dirs.insert("memtmp")
+        let _ = st.dirs.insert(dir.clone())
+        dir
+    }
+}
+
+pub layer Fs.Mem(move state: Shared<Mutex<MemFsState>>): Fs {
+    fn read_text(path: str) -> str fails { FsError } {
+        mock_fs_read_text(state, path)?
+    }
+    fn read_bytes(path: str) -> Vec<u8> fails { FsError } {
+        mock_fs_read_bytes(state, path)?
+    }
+    fn write_text(path: str, content: str) -> () fails { FsError } {
+        mock_fs_write_bytes(state, path, content)
+    }
+    fn write_bytes(path: str, content: [u8]) -> () fails { FsError } {
+        mock_fs_write_bytes(state, path, content)
+    }
+    fn exists(path: str) -> bool {
+        mock_fs_exists(state, path)
+    }
+    fn is_dir(path: str) -> bool {
+        mock_fs_is_dir(state, path)
+    }
+    fn list_dir(path: str) -> Vec<str> fails { FsError } {
+        mock_fs_list_dir(state, path)?
+    }
+    fn make_dir_all(path: str) -> () fails { FsError } {
+        mock_fs_make_dir_all(state, path)
+    }
+    fn remove_file(path: str) -> () fails { FsError } {
+        mock_fs_remove_file(state, path)?
+    }
+    fn remove_dir_all(path: str) -> () fails { FsError } {
+        mock_fs_remove_dir_all(state, path)
+    }
+    fn make_temp_dir(prefix: str) -> str fails { FsError } {
+        mock_fs_make_temp_dir(state, prefix)
+    }
+}
+
+// --- Clock.Fixed ---
+
+pub layer Clock.Fixed(now_secs: i64): Clock {
+    fn now_utc_unix_secs() -> i64 {
+        now_secs
+    }
+}

@@ -1,0 +1,13 @@
+/// BloodyRelease CLI binary and end-to-end workflow test suite.
+Package {
+    name: "bloody_cli"
+    version: "0.1.0"
+    entry: "bloody_cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bloody_core" }
+        Dep { name: "bloody_blood" }
+        Dep { name: "bloody_host", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

@@ -1,0 +1,6 @@
+// Wave 1 stub: implemented by blood-backend.
+namespace bloody_blood
+
+pub fn backend_version() -> str {
+    "0.1.0"
+}

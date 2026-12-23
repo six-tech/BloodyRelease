@@ -1,0 +1,196 @@
+// Dense PackageId(u32) Kahn topological sort with reusable zero-alloc scratch buffers.
+namespace bloody_core
+
+@derive(Eq, Show)
+pub struct CycleError {
+    pub from_id: PackageId
+    pub to_id: PackageId
+    pub from_name: str
+    pub to_name: str
+}
+
+pub fn CycleError.message(e: CycleError) -> str {
+    if !e.from_name.is_empty() && !e.to_name.is_empty() {
+        "Circular dependency detected: ${e.from_name} -> ${e.to_name}"
+    } else {
+        "Circular dependency detected: ${e.from_id.raw} -> ${e.to_id.raw}"
+    }
+}
+
+pub struct TopoScratch {
+    pub in_degree: Vec<u32>
+    pub queue: Vec<PackageId>
+    pub adj_offsets: Vec<u32>
+    pub adj_targets: Vec<PackageId>
+    pub cursors: Vec<u32>
+}
+
+pub fn TopoScratch.new() -> TopoScratch {
+    TopoScratch {
+        in_degree: []
+        queue: []
+        adj_offsets: []
+        adj_targets: []
+        cursors: []
+    }
+}
+
+pub fn TopoScratch.with_capacity(nodes: u64, edges: u64) -> TopoScratch {
+    TopoScratch {
+        in_degree: Vec.with_capacity<u32>(nodes)
+        queue: Vec.with_capacity<PackageId>(nodes)
+        adj_offsets: Vec.with_capacity<u32>(nodes + 1)
+        adj_targets: Vec.with_capacity<PackageId>(edges)
+        cursors: Vec.with_capacity<u32>(nodes)
+    }
+}
+
+pub fn TopoScratch.clear(mut s: TopoScratch) {
+    s.in_degree.clear()
+    s.queue.clear()
+    s.adj_offsets.clear()
+    s.adj_targets.clear()
+    s.cursors.clear()
+}
+
+priv fn edge_participates(edge: DepEdge, node_count: u64) -> bool {
+    let from_i: u64 = edge.from.raw.to_u64()
+    let to_i: u64 = edge.to.raw.to_u64()
+    from_i < node_count
+        && to_i < node_count
+        && from_i != to_i
+        && (!edge.is_dev || edge.in_features)
+}
+
+/// Computes release order (dependencies before dependents) into `out` using `scratch`.
+/// Zero heap allocations once `scratch` and `out` have sufficient capacity.
+pub fn topo_sort_into(
+    node_count: u64
+    edges: [DepEdge]
+    mut scratch: TopoScratch
+    mut out: Vec<PackageId>
+) -> () fails { CycleError } {
+    scratch.clear()
+    out.clear()
+    if node_count == 0 {
+        return ()
+    }
+
+    for _ in 0..node_count {
+        scratch.in_degree.push(0u32)
+        scratch.adj_offsets.push(0u32)
+    }
+    scratch.adj_offsets.push(0u32)
+
+    let active_count: u64 = 0
+    for i in 0..edges.len() {
+        let e: DepEdge = edges[i]
+        if edge_participates(e, node_count) {
+            let from_i: u64 = e.from.raw.to_u64()
+            let to_i: u64 = e.to.raw.to_u64()
+            scratch.in_degree[from_i] = scratch.in_degree[from_i] + 1
+            scratch.adj_offsets[to_i + 1] = scratch.adj_offsets[to_i + 1] + 1
+            active_count += 1
+        }
+    }
+
+    for i in 0..node_count {
+        let next_off: u32 = scratch.adj_offsets[i] + scratch.adj_offsets[i + 1]
+        scratch.adj_offsets[i + 1] = next_off
+        scratch.cursors.push(scratch.adj_offsets[i])
+    }
+
+    let zero_id: PackageId = PackageId { raw: 0 }
+    for _ in 0..active_count {
+        scratch.adj_targets.push(zero_id)
+    }
+
+    for i in 0..edges.len() {
+        let e: DepEdge = edges[i]
+        if edge_participates(e, node_count) {
+            let to_i: u64 = e.to.raw.to_u64()
+            let dst: u64 = scratch.cursors[to_i].to_u64()
+            scratch.adj_targets[dst] = e.from
+            scratch.cursors[to_i] = scratch.cursors[to_i] + 1
+        }
+    }
+
+    for i in 0..node_count {
+        if scratch.in_degree[i] == 0 {
+            scratch.queue.push(PackageId { raw: i.to_u32() })
+        }
+    }
+
+    let head: u64 = 0
+    while head < scratch.queue.len() {
+        let u: PackageId = scratch.queue[head]
+        head += 1
+        out.push(u)
+        let ui: u64 = u.raw.to_u64()
+        let start: u64 = scratch.adj_offsets[ui].to_u64()
+        let end: u64 = scratch.adj_offsets[ui + 1].to_u64()
+        for k in start..end {
+            let v: PackageId = scratch.adj_targets[k]
+            let vi: u64 = v.raw.to_u64()
+            let deg: u32 = scratch.in_degree[vi] - 1
+            scratch.in_degree[vi] = deg
+            if deg == 0 {
+                scratch.queue.push(v)
+            }
+        }
+    }
+
+    if out.len() < node_count {
+        for i in 0..edges.len() {
+            let e: DepEdge = edges[i]
+            if edge_participates(e, node_count)
+                && scratch.in_degree[e.from.raw.to_u64()] > 0
+                && scratch.in_degree[e.to.raw.to_u64()] > 0
+            {
+                fail CycleError {
+                    from_id: e.from
+                    to_id: e.to
+                    from_name: ""
+                    to_name: ""
+                }
+            }
+        }
+        fail CycleError {
+            from_id: zero_id
+            to_id: zero_id
+            from_name: ""
+            to_name: ""
+        }
+    }
+}
+
+pub fn compute_release_order(graph: WorkspaceGraph) -> Vec<PackageId> fails { CycleError } {
+    let n: u64 = graph.packages.len()
+    let scratch: TopoScratch = TopoScratch.with_capacity(n, graph.edges.len())
+    let out: Vec<PackageId> = Vec.with_capacity<PackageId>(n)
+    try {
+        topo_sort_into(n, graph.edges.view_of(), mut scratch, mut out)?
+    } catch {
+        CycleError { from_id, to_id, .. } => {
+            let from_name: str = match graph.package_view(from_id) {
+                .Some(p) => p.name.clone()
+                .None => ""
+            }
+            let to_name: str = match graph.package_view(to_id) {
+                .Some(p) => p.name.clone()
+                .None => ""
+            }
+            fail CycleError {
+                from_id: from_id
+                to_id: to_id
+                from_name: from_name
+                to_name: to_name
+            }
+        }
+    }
+    out
+}
+
+pub fn release_order(graph: WorkspaceGraph) -> Vec<PackageId> fails { CycleError } {
+    compute_release_order(graph)?
+}
