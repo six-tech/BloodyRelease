@@ -1,0 +1,38 @@
+# BloodyRelease configuration for BloodyRelease itself.
+# Keeps all 5 workspace packages aligned on a single `vX.Y.Z` tag and lets
+# `.github/workflows/release.yml` build and publish Linux, macOS, and Windows binaries.
+
+[workspace]
+allow_dirty = false
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+dependencies_update = true
+git_tag_name = "v{{ version }}"
+git_tag_enable = false
+git_release_enable = false
+pr_name = "chore: release v{{ version }}"
+pr_labels = ["release"]
+verify_check = true
+verify_lint = true
+verify_test = true
+
+[[package]]
+name = "bloody_core"
+version_group = "bloody-release"
+git_tag_enable = true
+
+[[package]]
+name = "bloody_blood"
+version_group = "bloody-release"
+
+[[package]]
+name = "bloody_http"
+version_group = "bloody-release"
+
+[[package]]
+name = "bloody_host"
+version_group = "bloody-release"
+
+[[package]]
+name = "bloody_cli"
+version_group = "bloody-release"

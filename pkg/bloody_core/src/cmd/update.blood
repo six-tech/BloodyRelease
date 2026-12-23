@@ -147,8 +147,18 @@ priv fn clone_diff(d: view bloody_core.PackageDiff) -> bloody_core.PackageDiff {
     }
 }
 
+priv fn resolve_pkg_repo_rel(repo: str, ws_root: str, pkg_root: str) -> str {
+    let nr: str = norm_cmd_path(repo)
+    let np: str = norm_cmd_path(pkg_root)
+    if np == nr || np.starts_with("${nr}/") || (nr == "." && !np.starts_with("..")) {
+        return rel_to_root(nr, np)
+    }
+    rel_to_root(ws_root, np)
+}
+
 priv fn package_diff_for_node(
     repo: str
+    ws_root: str
     pkg: view bloody_core.PackageSpec
     eff: bloody_core.EffectivePackageConfig
     tags: [str]
@@ -170,7 +180,8 @@ priv fn package_diff_for_node(
     let commits: Vec<bloody_core.CommitInfo> = if !backend_diff.commits.is_empty() {
         backend_diff.commits.clone()
     } else {
-        collect_package_commits(repo, pkg.root_dir, baseline_tag, "HEAD", max_analyze)?
+        let pkg_rel: str = resolve_pkg_repo_rel(repo, ws_root, pkg.root_dir)
+        collect_package_commits(repo, pkg_rel, baseline_tag, "HEAD", max_analyze)?
     }
     let ver_tagged: bool = is_version_tagged(tags, pkg.name, pkg.version, is_multi, eff.git_tag_name)
     let last_ver: Option<str> = match latest_tag_opt {
@@ -319,7 +330,7 @@ pub fn plan_release(
     for i in 0..graph.packages.len() {
         let pkg: view bloody_core.PackageSpec = graph.packages[i]
         let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
-        let (d, bt) = package_diff_for_node(repo, pkg, eff, tags.view_of(), is_multi, max_analyze)?
+        let (d, bt) = package_diff_for_node(repo, graph.root_dir, pkg, eff, tags.view_of(), is_multi, max_analyze)?
         diffs.push(move d)
         baselines.push(bt)
     }

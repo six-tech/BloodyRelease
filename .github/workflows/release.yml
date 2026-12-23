@@ -18,14 +18,14 @@ env:
   BLOOD_VERSION: "0.0.19"
 
 jobs:
-  release:
-    name: Verify, build CLI & publish GitHub Release
+  meta:
+    name: Resolve & validate release tag
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
     steps:
-      - name: Resolve release tag
-        id: meta
+      - id: resolve
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -44,22 +44,44 @@ jobs:
       - name: Checkout tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ steps.resolve.outputs.tag }}
 
-      - name: Verify package.blood version matches tag
+      - name: Verify package.blood versions match tag
         run: |
           set -euo pipefail
-          VER="${{ steps.meta.outputs.version }}"
+          VER="${{ steps.resolve.outputs.version }}"
           for manifest in pkg/bloody_core/package.blood pkg/bloody_blood/package.blood pkg/bloody_http/package.blood pkg/bloody_host/package.blood pkg/bloody_cli/package.blood; do
             PKG_VER=$(awk -F'"' '/^[[:space:]]*version:[[:space:]]*"/ { print $2; exit }' "$manifest")
             if [ "$PKG_VER" != "$VER" ]; then
-              echo "::error::$manifest version '$PKG_VER' does not match tag '${{ steps.meta.outputs.tag }}'"
+              echo "::error::$manifest version '$PKG_VER' does not match tag '${{ steps.resolve.outputs.tag }}'"
               exit 1
             fi
             echo "Verified $manifest version == $PKG_VER"
           done
 
-      - name: Install Clang 16+ & libcurl dev headers
+  build-unix:
+    name: Verify & build (${{ matrix.target }})
+    needs: meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            os: ubuntu-24.04
+            emit_win_ir: true
+          - target: macos-arm64
+            os: macos-15
+            emit_win_ir: false
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+
+      - name: Install Clang 16+ & libcurl dev headers (Linux)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -67,17 +89,28 @@ jobs:
           clang --version
           curl-config --version
 
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
       - name: Install Blood v${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
           sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH & print version
+        run: |
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Full release gate (fetch, check, scoped lint, release tests)
+      - name: Fetch locked Blood dependencies
         run: |
           set -euo pipefail
           # Upstream Blood 0.0.19 hashes POSIX executable bits in `package.lock` (pkg_mount.blood:220).
@@ -92,6 +125,10 @@ jobs:
           p.write_text(text.replace(win, posix, 1), encoding="utf-8")
           '
           blood pkg fetch
+
+      - name: Full release gate (check, scoped lint, release tests)
+        run: |
+          set -euo pipefail
           blood check
           out=$(blood lint --json \
             pkg/bloody_core/src/ pkg/bloody_core/tests/ \
@@ -112,26 +149,119 @@ jobs:
           ' "$out"
           blood test --release --all-reaching
 
-      - name: Build release CLI binary, source archive & SHA256SUMS.txt
+      - name: Build release CLI binary (${{ matrix.target }})
         run: |
           set -euo pipefail
-          VER="${{ steps.meta.outputs.version }}"
           mkdir -p dist
-          blood build --opt 3 pkg/bloody_cli -o dist/bloody-release
-          git archive --format=tar.gz --prefix="bloody-release-${VER}/" -o "dist/bloody-release-${VER}.tar.gz" HEAD
-          (cd dist && sha256sum "bloody-release" "bloody-release-${VER}.tar.gz" > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
+          blood build --opt 3 pkg/bloody_cli -o "dist/bloody-release-${{ matrix.target }}"
+          "dist/bloody-release-${{ matrix.target }}" --version
+          "dist/bloody-release-${{ matrix.target }}" --help
 
-      - name: Create or update GitHub Release
+      - name: Create source archive (Linux)
+        if: matrix.emit_win_ir
+        run: |
+          set -euo pipefail
+          VER="${{ needs.meta.outputs.version }}"
+          git archive --format=tar.gz --prefix="bloody-release-${VER}/" -o "dist/bloody-release-${VER}.tar.gz" HEAD
+
+      - name: Cross-emit Windows x86_64 LLVM IR (Linux)
+        if: matrix.emit_win_ir
+        run: |
+          set -euo pipefail
+          blood build pkg/bloody_cli --emit ir --target x86_64-pc-windows-msvc -o ir-win
+          tar -czf ir-win.tar.gz ir-win
+
+      - name: Upload Unix release assets
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+
+      - name: Upload Windows cross-emit IR
+        if: matrix.emit_win_ir
+        uses: actions/upload-artifact@v6
+        with:
+          name: ir-win
+          path: ir-win.tar.gz
+
+  build-windows:
+    name: Build & smoke-test (windows-x86_64)
+    needs: [meta, build-unix]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download cross-emitted Windows IR
+        uses: actions/download-artifact@v6
+        with:
+          name: ir-win
+
+      - name: Compile & link bloody-release-windows-x86_64.exe (Clang + WinHTTP)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          tar -xzf ir-win.tar.gz
+          # Enter VS Developer environment so MSVC CRT / Windows SDK LIB paths are configured.
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path -LiteralPath $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+            if ($vsPath) {
+              $devShell = Join-Path $vsPath "Common7\Tools\Launch-VsDevShell.ps1"
+              if (Test-Path -LiteralPath $devShell) {
+                & $devShell -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+              }
+            }
+          }
+          # `blood build --emit ir` emits `bootstrap.ps1` without package link libs; append `-lwinhttp` for `http_win.c`.
+          $bp = "ir-win/bootstrap.ps1"
+          $txt = [System.IO.File]::ReadAllText($bp, [System.Text.UTF8Encoding]::new($false))
+          $old = "'-lvcruntime')"
+          $new = "'-lvcruntime', '-lwinhttp')"
+          if (-not $txt.Contains($old)) { throw "Expected '$old' in bootstrap.ps1" }
+          $txt = $txt.Replace($old, $new)
+          [System.IO.File]::WriteAllText($bp, $txt, [System.Text.UTF8Encoding]::new($false))
+
+          & $bp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Move-Item -LiteralPath "ir-win/blood0.exe" -Destination "dist/bloody-release-windows-x86_64.exe" -Force
+          & "dist/bloody-release-windows-x86_64.exe" --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "dist/bloody-release-windows-x86_64.exe" --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release executable
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-windows-x86_64
+          path: dist/bloody-release-windows-x86_64.exe
+
+  publish:
+    name: Publish GitHub Release
+    needs: [meta, build-unix, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all release assets
+        uses: actions/download-artifact@v6
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt & publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.meta.outputs.tag }}"
-          VER="${{ steps.meta.outputs.version }}"
-          BIN="dist/bloody-release"
-          ARCHIVE="dist/bloody-release-${VER}.tar.gz"
-          SUMS="dist/SHA256SUMS.txt"
+          TAG="${{ needs.meta.outputs.tag }}"
+          VER="${{ needs.meta.outputs.version }}"
+          ls -la dist
+          (cd dist && sha256sum \
+            bloody-release-linux-x86_64 \
+            bloody-release-macos-arm64 \
+            bloody-release-windows-x86_64.exe \
+            "bloody-release-${VER}.tar.gz" \
+            > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
 
           cat > dist/release-notes.md <<EOF
           ## Install in Blood
@@ -140,28 +270,35 @@ jobs:
           blood pkg add github:${{ github.repository }}@${TAG} --path pkg/bloody_core
           \`\`\`
 
-          Or in \`package.blood\`:
+          ## Prebuilt CLI Executables
 
-          \`\`\`blood
-          Dep {
-              name: "bloody_core"
-              source: .Git { url: "https://github.com/${{ github.repository }}", tag: "${TAG}", path: "pkg/bloody_core" }
-          }
-          \`\`\`
+          | Platform | Asset | TLS Backend |
+          | --- | --- | --- |
+          | Linux \`x86_64\` | \`bloody-release-linux-x86_64\` | \`libcurl\` + OpenSSL (system CA) |
+          | macOS \`arm64\` | \`bloody-release-macos-arm64\` | \`NSURLSession\` (Apple Keychain) |
+          | Windows \`x86_64\` | \`bloody-release-windows-x86_64.exe\` | \`WinHTTP\` (Schannel) |
 
-          ## Assets
-
-          - \`bloody-release\` — optimized \`ubuntu-24.04\` CLI binary (\`blood build --opt 3 pkg/bloody_cli\`)
-          - \`bloody-release-${VER}.tar.gz\` — tagged source archive
-          - \`SHA256SUMS.txt\` — SHA-256 checksums
+          Also included: \`bloody-release-${VER}.tar.gz\` source archive and \`SHA256SUMS.txt\`.
 
           Verified with Blood \`v${BLOOD_VERSION}\`: \`blood check\`, scoped \`blood lint --json\` (0 findings), and full \`blood test --release --all-reaching\`.
           EOF
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$BIN" "$ARCHIVE" "$SUMS" --clobber
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/bloody-release-linux-x86_64 \
+              dist/bloody-release-macos-arm64 \
+              dist/bloody-release-windows-x86_64.exe \
+              "dist/bloody-release-${VER}.tar.gz" \
+              dist/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "$TAG" "$BIN" "$ARCHIVE" "$SUMS" \
+            gh release create "$TAG" \
+              dist/bloody-release-linux-x86_64 \
+              dist/bloody-release-macos-arm64 \
+              dist/bloody-release-windows-x86_64.exe \
+              "dist/bloody-release-${VER}.tar.gz" \
+              dist/SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
               --title "BloodyRelease ${TAG}" \
               --notes-file dist/release-notes.md \
               --generate-notes
