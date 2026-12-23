@@ -1,0 +1,288 @@
+// CLI argument schema using @derive(cli.Command) for all 8 BloodyRelease subcommands.
+namespace bloody_cli
+
+/// Update package versions and changelogs based on commit messages.
+@derive(cli.Command)
+pub struct UpdateArgs {
+    /// Path to package.blood or workspace.blood manifest.
+    @cli.Command(long: "manifest-path", default: ".", value_name: "PATH")
+    pub manifest_path: str = "."
+
+    /// Path to bloody-release.toml (or release-plz.toml) config file.
+    @cli.Command(long: "config", value_name: "PATH")
+    pub config: Option<str> = .None
+
+    /// Limit update to a single package name.
+    @cli.Command(short: "p", long: "package", value_name: "NAME")
+    pub package: Option<str> = .None
+
+    /// Output format: text or json.
+    @cli.Command(short: "o", long: "output", default: "text", value_name: "FORMAT")
+    pub output: str = "text"
+
+    /// Compute and display plan without writing files.
+    @cli.Command(long: "dry-run")
+    pub dry_run: bool = false
+
+    /// Allow dirty git working tree.
+    @cli.Command(long: "allow-dirty")
+    pub allow_dirty: bool = false
+
+    /// Repository URL override.
+    @cli.Command(long: "repo-url", value_name: "URL")
+    pub repo_url: Option<str> = .None
+
+    /// Forge type: github, gitlab, or gitea.
+    @cli.Command(long: "forge", default: "github", value_name: "FORGE")
+    pub forge: str = "github"
+
+    /// Git remote name.
+    @cli.Command(long: "remote", default: "origin", value_name: "REMOTE")
+    pub remote: str = "origin"
+}
+
+/// Create or update a Release Pull Request / Merge Request.
+@derive(cli.Command)
+pub struct ReleasePrArgs {
+    /// Path to package.blood or workspace.blood manifest.
+    @cli.Command(long: "manifest-path", default: ".", value_name: "PATH")
+    pub manifest_path: str = "."
+
+    /// Path to config file.
+    @cli.Command(long: "config", value_name: "PATH")
+    pub config: Option<str> = .None
+
+    /// Git forge API token (falls back to GIT_TOKEN env var).
+    @cli.Command(long: "git-token", env: "GIT_TOKEN", value_name: "TOKEN")
+    pub git_token: Option<str> = .None
+
+    /// Forge type: github, gitlab, or gitea.
+    @cli.Command(long: "forge", default: "github", value_name: "FORGE")
+    pub forge: str = "github"
+
+    /// Base branch for the Release PR.
+    @cli.Command(long: "base-branch", value_name: "BRANCH")
+    pub base_branch: Option<str> = .None
+
+    /// PR branch prefix.
+    @cli.Command(long: "pr-branch-prefix", value_name: "PREFIX")
+    pub pr_branch_prefix: Option<str> = .None
+
+    /// Mark created Release PR as draft.
+    @cli.Command(long: "draft")
+    pub draft: bool = false
+
+    /// Output format: text or json.
+    @cli.Command(short: "o", long: "output", default: "text", value_name: "FORMAT")
+    pub output: str = "text"
+
+    /// Compute PR plan without mutating git or forge.
+    @cli.Command(long: "dry-run")
+    pub dry_run: bool = false
+
+    /// Allow dirty working tree.
+    @cli.Command(long: "allow-dirty")
+    pub allow_dirty: bool = false
+
+    /// Repository URL override.
+    @cli.Command(long: "repo-url", value_name: "URL")
+    pub repo_url: Option<str> = .None
+
+    /// Git remote name.
+    @cli.Command(long: "remote", default: "origin", value_name: "REMOTE")
+    pub remote: str = "origin"
+}
+
+/// Tag packages and create forge releases in topological order.
+@derive(cli.Command)
+pub struct ReleaseArgs {
+    /// Path to package.blood or workspace.blood manifest.
+    @cli.Command(long: "manifest-path", default: ".", value_name: "PATH")
+    pub manifest_path: str = "."
+
+    /// Path to config file.
+    @cli.Command(long: "config", value_name: "PATH")
+    pub config: Option<str> = .None
+
+    /// Git forge API token (falls back to GIT_TOKEN env var).
+    @cli.Command(long: "git-token", env: "GIT_TOKEN", value_name: "TOKEN")
+    pub git_token: Option<str> = .None
+
+    /// Forge type: github, gitlab, or gitea.
+    @cli.Command(long: "forge", default: "github", value_name: "FORGE")
+    pub forge: str = "github"
+
+    /// Limit release to a single package name.
+    @cli.Command(short: "p", long: "package", value_name: "NAME")
+    pub package: Option<str> = .None
+
+    /// Output format: text or json.
+    @cli.Command(short: "o", long: "output", default: "text", value_name: "FORMAT")
+    pub output: str = "text"
+
+    /// Perform checks without creating tags or forge releases.
+    @cli.Command(long: "dry-run")
+    pub dry_run: bool = false
+
+    /// Skip Blood verification gate (check/lint/test).
+    @cli.Command(long: "no-verify")
+    pub no_verify: bool = false
+
+    /// Allow dirty git working tree.
+    @cli.Command(long: "allow-dirty")
+    pub allow_dirty: bool = false
+
+    /// Release only when HEAD is associated with a merged release PR.
+    @cli.Command(long: "release-on-pr-merge")
+    pub release_on_pr_merge: bool = false
+
+    /// Repository URL override.
+    @cli.Command(long: "repo-url", value_name: "URL")
+    pub repo_url: Option<str> = .None
+
+    /// Git remote name.
+    @cli.Command(long: "remote", default: "origin", value_name: "REMOTE")
+    pub remote: str = "origin"
+}
+
+/// Set explicit package or workspace version(s).
+@derive(cli.Command)
+pub struct SetVersionArgs {
+    /// One or more `<version>` or `<package>@<version>` specs.
+    @cli.Command(positional: true, value_name: "VERSION_SPEC")
+    pub specs: Vec<str> = []
+
+    /// Path to package.blood or workspace.blood manifest.
+    @cli.Command(long: "manifest-path", default: ".", value_name: "PATH")
+    pub manifest_path: str = "."
+
+    /// Path to config file.
+    @cli.Command(long: "config", value_name: "PATH")
+    pub config: Option<str> = .None
+
+    /// Output format: text or json.
+    @cli.Command(short: "o", long: "output", default: "text", value_name: "FORMAT")
+    pub output: str = "text"
+}
+
+/// Initialize BloodyRelease GitHub Actions workflow.
+@derive(cli.Command)
+pub struct InitArgs {
+    /// Path to package.blood or workspace.blood manifest.
+    @cli.Command(long: "manifest-path", default: ".", value_name: "PATH")
+    pub manifest_path: str = "."
+
+    /// Skip manifest validation warnings.
+    @cli.Command(long: "no-manifest-check")
+    pub no_manifest_check: bool = false
+
+    /// Keep git credentials persisted in checkout steps.
+    @cli.Command(long: "persist-credentials")
+    pub persist_credentials: bool = false
+}
+
+/// Generate shell completion script (bash, zsh, or fish).
+@derive(cli.Command)
+pub struct GenerateCompletionsArgs {
+    /// Shell name: bash, zsh, or fish.
+    @cli.Command(positional: true, default: "bash", value_name: "SHELL")
+    pub shell: str = "bash"
+}
+
+@derive(cli.Command)
+pub enum CliCommand {
+    /// Update package versions and changelogs from commits.
+    Update { args: UpdateArgs }
+    /// Create or update a Release Pull Request.
+    ReleasePr { args: ReleasePrArgs }
+    /// Tag and publish forge releases in topological order.
+    Release { args: ReleaseArgs }
+    /// Set explicit package or workspace version(s).
+    SetVersion { args: SetVersionArgs }
+    /// Generate .github/workflows/bloody-release.yml for Blood packages.
+    Init { args: InitArgs }
+    /// Generate shell autocompletions (bash, zsh, fish).
+    GenerateCompletions { args: GenerateCompletionsArgs }
+    /// Write JSON Schema for bloody-release.toml to .schema/latest.json.
+    GenerateSchema
+    /// Check if a newer BloodyRelease version is available.
+    CheckUpdates
+}
+
+/// Blood-native release automation for Blood packages.
+@derive(cli.Command)
+@cli.Command(name: "bloody-release", about: "Blood-native release automation for Blood packages", version: "0.1.0")
+pub struct CliArgs {
+    /// Verbosity (-v INFO, -vv DEBUG, -vvv TRACE).
+    @cli.Command(short: "v", count: true, help: "Increase log verbosity (-v, -vv, -vvv)")
+    pub verbose: u8 = 0
+
+    /// Subcommand to execute.
+    pub command: CliCommand
+}
+
+/// Parses verbosity count and BLOODY_RELEASE_LOG env override into a LogLevel.
+pub fn resolve_log_level(verbose: u8, env_log: Option<str>) -> bloody_core.LogLevel fails { bloody_core.cmd.CommandError } {
+    if verbose > 3 {
+        fail bloody_core.cmd.CommandError { message: "invalid verbosity level. Use -v, -vv, or -vvv." }
+    }
+    if verbose == 1 {
+        return .Info
+    }
+    if verbose == 2 {
+        return .Debug
+    }
+    if verbose == 3 {
+        return .Trace
+    }
+    match env_log {
+        .Some(raw) => {
+            let trimmed: str = raw.trim()
+            if trimmed == "ERROR" || trimmed == "error" {
+                .Error
+            } else if trimmed == "WARN" || trimmed == "warn" {
+                .Warn
+            } else if trimmed == "INFO" || trimmed == "info" || trimmed.is_empty() {
+                .Info
+            } else if trimmed == "DEBUG" || trimmed == "debug" {
+                .Debug
+            } else if trimmed == "TRACE" || trimmed == "trace" {
+                .Trace
+            } else {
+                fail bloody_core.cmd.CommandError { message: "invalid BLOODY_RELEASE_LOG level '${trimmed}'" }
+            }
+        }
+        .None => .Info
+    }
+}
+
+/// Parses forge kind string (`github`, `gitlab`, `gitea`).
+pub fn parse_forge_kind(s: str) -> bloody_core.ForgeKind fails { bloody_core.cmd.CommandError } {
+    let t: str = s.trim()
+    if t == "github" || t == "GitHub" {
+        .GitHub
+    } else if t == "gitlab" || t == "GitLab" {
+        .GitLab
+    } else if t == "gitea" || t == "Gitea" {
+        .Gitea
+    } else {
+        fail bloody_core.cmd.CommandError { message: "unsupported forge '${s}'. Expected github, gitlab, or gitea." }
+    }
+}
+
+/// Parses output format string (`text`, `json`).
+pub fn parse_output_format(s: str) -> bloody_core.cmd.OutputFormat fails { bloody_core.cmd.CommandError } {
+    let t: str = s.trim()
+    if t == "text" || t.is_empty() {
+        .Text
+    } else if t == "json" {
+        .Json
+    } else {
+        fail bloody_core.cmd.CommandError { message: "unsupported output format '${s}'. Expected text or json." }
+    }
+}
+
+/// Returns the canonical cli.Spec for BloodyRelease.
+pub fn build_cli_spec() -> cli.Spec {
+    cli.describe<CliArgs>("bloody-release")
+}

@@ -131,27 +131,161 @@ priv fn clone_value(val: view TemplateValue) -> TemplateValue {
     }
 }
 
-// --- Context ---
+// --- Flat Copy Arena + Context (Zero enum-match copies during render_into) ---
+
+priv const FTAG_NULL: u8 = 0
+priv const FTAG_BOOL: u8 = 1
+priv const FTAG_INT: u8 = 2
+priv const FTAG_STR: u8 = 3
+priv const FTAG_LIST: u8 = 4
+priv const FTAG_OBJECT: u8 = 5
+priv const FTAG_PAIR: u8 = 6
+
+@derive(Copy, Eq)
+priv struct FlatVal {
+    tag: u8
+    a: u32
+    b: u32
+    c: u32
+    i: i64
+}
+
+@derive(Copy, Eq)
+priv struct FlatField {
+    key_start: u32
+    key_len: u32
+    val_node: u32
+}
+
+priv fn push_flat_str_bytes(mut buf: std.bytes.Bytes, s: view str) -> (u32, u32) {
+    let start: u32 = buf.len().to_u32()
+    buf.push_str(s)
+    let len: u32 = buf.len().to_u32() - start
+    (start, len)
+}
+
+priv fn flatten_value_into(
+    val: view TemplateValue
+    mut nodes: Vec<FlatVal>
+    mut fields: Vec<FlatField>
+    mut items: Vec<u32>
+    mut str_buf: std.bytes.Bytes
+) -> u32 {
+    match val {
+        .Null => {
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_NULL, a: 0, b: 0, c: 0, i: 0 })
+            idx
+        }
+        .Bool { v } => {
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_BOOL, a: if v { 1 } else { 0 }, b: 0, c: 0, i: 0 })
+            idx
+        }
+        .Int { v } => {
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_INT, a: 0, b: 0, c: 0, i: v })
+            idx
+        }
+        .Str { v } => {
+            let (s_start, s_len): (u32, u32) = push_flat_str_bytes(mut str_buf, v)
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_STR, a: s_start, b: s_len, c: 0, i: 0 })
+            idx
+        }
+        .List { items: src_items } => {
+            let child_ids: Vec<u32> = Vec.with_capacity<u32>(src_items.len())
+            for k in 0..src_items.len() {
+                child_ids.push(flatten_value_into(src_items[k], mut nodes, mut fields, mut items, mut str_buf))
+            }
+            let start: u32 = items.len().to_u32()
+            for k in 0..child_ids.len() {
+                items.push(child_ids[k])
+            }
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_LIST, a: start, b: child_ids.len().to_u32(), c: 0, i: 0 })
+            idx
+        }
+        .Object { fields: src_fields } => {
+            let child_fields: Vec<FlatField> = Vec.with_capacity<FlatField>(src_fields.len())
+            for k in 0..src_fields.len() {
+                let (ks, kl): (u32, u32) = push_flat_str_bytes(mut str_buf, src_fields[k].key)
+                let vn: u32 = flatten_value_into(src_fields[k].value, mut nodes, mut fields, mut items, mut str_buf)
+                child_fields.push(FlatField { key_start: ks, key_len: kl, val_node: vn })
+            }
+            let start: u32 = fields.len().to_u32()
+            for k in 0..child_fields.len() {
+                fields.push(child_fields[k])
+            }
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_OBJECT, a: start, b: child_fields.len().to_u32(), c: 0, i: 0 })
+            idx
+        }
+        .Pair { key, items: src_items } => {
+            let (ks, kl): (u32, u32) = push_flat_str_bytes(mut str_buf, key)
+            let child_ids: Vec<u32> = Vec.with_capacity<u32>(src_items.len())
+            for k in 0..src_items.len() {
+                child_ids.push(flatten_value_into(src_items[k], mut nodes, mut fields, mut items, mut str_buf))
+            }
+            let start: u32 = items.len().to_u32()
+            for k in 0..child_ids.len() {
+                items.push(child_ids[k])
+            }
+            let idx: u32 = nodes.len().to_u32()
+            nodes.push(FlatVal { tag: FTAG_PAIR, a: ks, b: kl, c: start, i: child_ids.len().to_i64() })
+            idx
+        }
+    }
+}
 
 pub struct TemplateContext {
     pub vars: Vec<TemplateField>
+    priv flat_nodes: Vec<FlatVal>
+    priv flat_fields: Vec<FlatField>
+    priv flat_items: Vec<u32>
+    priv flat_str_buf: std.bytes.Bytes
+    priv flat_roots: Vec<FlatField>
 }
 
 pub fn TemplateContext.new() -> TemplateContext {
-    TemplateContext { vars: [] }
+    TemplateContext {
+        vars: []
+        flat_nodes: []
+        flat_fields: []
+        flat_items: []
+        flat_str_buf: std.bytes.Bytes.new()
+        flat_roots: []
+    }
 }
 
 pub fn TemplateContext.with_capacity(cap: u64) -> TemplateContext {
-    TemplateContext { vars: Vec.with_capacity<TemplateField>(cap) }
+    TemplateContext {
+        vars: Vec.with_capacity<TemplateField>(cap)
+        flat_nodes: Vec.with_capacity<FlatVal>(cap)
+        flat_fields: []
+        flat_items: []
+        flat_str_buf: std.bytes.Bytes.new()
+        flat_roots: Vec.with_capacity<FlatField>(cap)
+    }
 }
 
 pub fn TemplateContext.insert(mut ctx: TemplateContext, key: str, move value: TemplateValue) {
+    let node_idx: u32 = flatten_value_into(
+        value
+        mut ctx.flat_nodes
+        mut ctx.flat_fields
+        mut ctx.flat_items
+        mut ctx.flat_str_buf
+    )
     for i in 0..ctx.vars.len() {
         if ctx.vars[i].key == key {
             ctx.vars[i].value = move value
+            ctx.flat_roots[i].val_node = node_idx
             return ()
         }
     }
+    let (ks, kl): (u32, u32) = push_flat_str_bytes(mut ctx.flat_str_buf, key)
+    ctx.flat_roots.push(FlatField { key_start: ks, key_len: kl, val_node: node_idx })
     ctx.vars.push(TemplateField { key: key.clone(), value: move value })
 }
 
@@ -1272,46 +1406,201 @@ pub fn format_utc_rfc3339(secs: i64) -> str {
     }
 }
 
-// --- Zero-Alloc Ready Iterative Evaluator ---
+// --- Zero-Alloc Iterative Evaluator (Flat Copy Arena + Pooled Scratch) ---
 
+priv const FRAME_SEQ: u8 = 1
+priv const FRAME_FOR_CTX_LIST: u8 = 2
+priv const FRAME_FOR_GROUPS: u8 = 3
+priv const FRAME_FOR_GROUP_ITEMS: u8 = 4
+priv const FRAME_FOR_TEMP_LIST: u8 = 5
+priv const FRAME_SET: u8 = 6
+
+priv const REF_NULL: u8 = 0
+priv const REF_CTX_NODE: u8 = 1
+priv const REF_CAP_SLICE: u8 = 2
+priv const REF_GROUP_KEY: u8 = 3
+priv const REF_GROUP_LIST: u8 = 4
+priv const REF_LOOP: u8 = 5
+priv const REF_TEMP: u8 = 6
+priv const REF_STR_LIT: u8 = 7
+priv const REF_INT_LIT: u8 = 8
+priv const REF_BOOL_LIT: u8 = 9
+priv const REF_TEMP_LIST_ITEM: u8 = 10
+priv const REF_CTX_STR_SLICE: u8 = 11
+priv const REF_CTX_ITEM_SLICE: u8 = 12
+
+@derive(Copy, Eq)
+priv struct ValRef {
+    kind: u8
+    a: u32
+    b: u32
+    i: i64
+}
+
+@derive(Copy, Eq)
+priv struct ScratchLocal {
+    name_idx: u32
+    val: ValRef
+}
+
+@derive(Copy, Eq)
+priv struct GroupEntry {
+    key_node: u32
+    head_node: u32
+    tail_node: u32
+    count: u32
+    cap_start: u32
+    cap_len: u32
+}
+
+@derive(Copy, Eq)
 priv struct EvalFrame {
     kind: u8
     start: u32
     end: u32
     pos: u32
     scope_mark: u32
-    iter_items: Vec<TemplateValue>
-    iter_idx: u64
+    iter_idx: u32
+    iter_total: u32
     key_name: u32
     val_name: u32
+    loop_name: u32
     set_name: u32
+    aux: u32
 }
-
-priv const FRAME_SEQ: u8 = 1
-priv const FRAME_FOR: u8 = 2
-priv const FRAME_SET: u8 = 3
 
 pub struct TemplateScratch {
     priv frames: Vec<EvalFrame>
-    priv locals: Vec<TemplateField>
+    priv locals: Vec<ScratchLocal>
+    priv cap_bytes: std.bytes.Bytes
+    priv cap_marks: Vec<u32>
+    priv groups: Vec<GroupEntry>
+    priv group_order: Vec<u32>
+    priv group_member_item: Vec<u32>
+    priv group_member_next: Vec<u32>
+    priv group_list_node: u32
+    priv group_attr_idx: u32
+    priv temp_vals: Vec<TemplateValue>
     priv tmp_bytes: std.bytes.Bytes
     priv raw_buf: std.bytes.Bytes
 }
 
 pub fn TemplateScratch.new() -> TemplateScratch {
     TemplateScratch {
-        frames: Vec.with_capacity<EvalFrame>(16)
-        locals: Vec.with_capacity<TemplateField>(16)
+        frames: Vec.with_capacity<EvalFrame>(32)
+        locals: Vec.with_capacity<ScratchLocal>(64)
+        cap_bytes: std.bytes.Bytes.with_capacity(512)
+        cap_marks: Vec.with_capacity<u32>(8)
+        groups: Vec.with_capacity<GroupEntry>(16)
+        group_order: Vec.with_capacity<u32>(16)
+        group_member_item: Vec.with_capacity<u32>(64)
+        group_member_next: Vec.with_capacity<u32>(64)
+        group_list_node: NO_NODE
+        group_attr_idx: NO_NODE
+        temp_vals: Vec.with_capacity<TemplateValue>(16)
         tmp_bytes: std.bytes.Bytes.with_capacity(256)
-        raw_buf: std.bytes.Bytes.with_capacity(256)
+        raw_buf: std.bytes.Bytes.with_capacity(1024)
     }
 }
 
 pub fn TemplateScratch.clear(mut sc: TemplateScratch) {
     sc.frames.clear()
     sc.locals.clear()
+    sc.cap_bytes.clear()
+    sc.cap_marks.clear()
+    sc.groups.clear()
+    sc.group_order.clear()
+    sc.group_member_item.clear()
+    sc.group_member_next.clear()
+    sc.group_list_node = NO_NODE
+    sc.group_attr_idx = NO_NODE
+    sc.temp_vals.clear()
     sc.tmp_bytes.clear()
     sc.raw_buf.clear()
+}
+
+priv fn null_ref() -> ValRef {
+    ValRef { kind: REF_NULL, a: 0, b: 0, i: 0 }
+}
+
+priv fn pop_frames_to(mut sc: TemplateScratch, mark: u64) {
+    while sc.frames.len() > mark {
+        match (try sc.frames.pop()) {
+            .Ok(_) => ()
+            .Err(NotFound) => break
+        }
+    }
+}
+
+priv fn pop_locals_to(mut sc: TemplateScratch, mark: u64) {
+    while sc.locals.len() > mark {
+        match (try sc.locals.pop()) {
+            .Ok(_) => ()
+            .Err(NotFound) => break
+        }
+    }
+}
+
+priv fn eq_byte_slices(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn cmp_byte_slices(a: [u8], b: [u8]) -> i64 {
+    let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        if a[i] < b[i] {
+            return -1
+        }
+        if a[i] > b[i] {
+            return 1
+        }
+    }
+    if a.len() < b.len() {
+        -1
+    } else if a.len() > b.len() {
+        1
+    } else {
+        0
+    }
+}
+
+priv fn utf8_char_count_bytes(bytes: [u8]) -> u64 {
+    let count: u64 = 0
+    for i in 0..bytes.len() {
+        if (bytes[i] & 0xC0) != 0x80 {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn eq_str_views(a: view str, b: view str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    eq_byte_slices(ab, bb)
+}
+
+priv fn cmp_str_views(a: view str, b: view str) -> i64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    cmp_byte_slices(ab, bb)
+}
+
+priv fn find_string_idx(tpl: Template, want: str) -> u32 {
+    for i in 0..tpl.strings.len() {
+        if tpl.strings[i] == want {
+            return i.to_u32()
+        }
+    }
+    NO_NODE
 }
 
 priv fn push_value_into(val: view TemplateValue, mut out: std.bytes.Bytes) {
@@ -1350,41 +1639,361 @@ priv fn value_to_str(val: view TemplateValue, mut tmp: std.bytes.Bytes) -> str f
     }
 }
 
-priv fn lookup_var_view(
-    ctx: TemplateContext
-    locals: [TemplateField]
-    key: str
-) -> Option<view TemplateValue> {
-    let i: u64 = locals.len()
-    while i > 0 {
-        i -= 1
-        if locals[i].key == key {
-            return .Some(locals[i].value)
+// --- Zero-alloc FlatVal Accessors ---
+
+priv fn flat_lookup_root(ctx: TemplateContext, want: [u8]) -> u32 {
+    let buf: [u8] = ctx.flat_str_buf.view_of()
+    for i in 0..ctx.flat_roots.len() {
+        let rf: FlatField = ctx.flat_roots[i]
+        let rs: u64 = rf.key_start.to_u64()
+        if eq_byte_slices(buf[rs..(rs + rf.key_len.to_u64())], want) {
+            return rf.val_node
         }
     }
-    ctx.get_view(key)
+    NO_NODE
 }
 
-priv fn resolve_path_view(
-    tpl: Template
-    ctx: TemplateContext
-    locals: [TemplateField]
-    seg_start: u32
-    seg_len: u32
-) -> Option<view TemplateValue> {
-    if seg_len == 0 {
+priv fn flat_object_get(ctx: TemplateContext, node_idx: u32, want: [u8]) -> u32 {
+    if node_idx == NO_NODE || node_idx.to_u64() >= ctx.flat_nodes.len() {
+        return NO_NODE
+    }
+    let fv: FlatVal = ctx.flat_nodes[node_idx.to_u64()]
+    if fv.tag != FTAG_OBJECT {
+        return NO_NODE
+    }
+    let buf: [u8] = ctx.flat_str_buf.view_of()
+    let fstart: u64 = fv.a.to_u64()
+    for i in 0..fv.b.to_u64() {
+        let ff: FlatField = ctx.flat_fields[fstart + i]
+        let ks: u64 = ff.key_start.to_u64()
+        if eq_byte_slices(buf[ks..(ks + ff.key_len.to_u64())], want) {
+            return ff.val_node
+        }
+    }
+    NO_NODE
+}
+
+priv fn flat_node_truthy(ctx: TemplateContext, node_idx: u32) -> bool {
+    if node_idx == NO_NODE || node_idx.to_u64() >= ctx.flat_nodes.len() {
+        return false
+    }
+    let fv: FlatVal = ctx.flat_nodes[node_idx.to_u64()]
+    if fv.tag == FTAG_NULL {
+        false
+    } else if fv.tag == FTAG_BOOL {
+        fv.a != 0
+    } else if fv.tag == FTAG_INT {
+        fv.i != 0
+    } else if fv.tag == FTAG_STR || fv.tag == FTAG_LIST || fv.tag == FTAG_OBJECT {
+        fv.b > 0
+    } else if fv.tag == FTAG_PAIR {
+        fv.i != 0
+    } else {
+        false
+    }
+}
+
+priv fn push_flat_node_into(ctx: TemplateContext, node_idx: u32, mut out: std.bytes.Bytes) {
+    if node_idx == NO_NODE || node_idx.to_u64() >= ctx.flat_nodes.len() {
+        return ()
+    }
+    let fv: FlatVal = ctx.flat_nodes[node_idx.to_u64()]
+    if fv.tag == FTAG_NULL {
+        return ()
+    } else if fv.tag == FTAG_BOOL {
+        out.push_str(if fv.a != 0 { "true" } else { "false" })
+    } else if fv.tag == FTAG_INT {
+        out.push_i64(fv.i)
+    } else if fv.tag == FTAG_STR || fv.tag == FTAG_PAIR {
+        let s: u64 = fv.a.to_u64()
+        out.push_bytes(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())])
+    } else if fv.tag == FTAG_LIST {
+        let start: u64 = fv.a.to_u64()
+        for k in 0..fv.b.to_u64() {
+            if k > 0 {
+                out.push_str(", ")
+            }
+            push_flat_node_into(ctx, ctx.flat_items[start + k], mut out)
+        }
+    } else if fv.tag == FTAG_OBJECT {
+        out.push_str("[object]")
+    }
+}
+
+priv fn push_flat_item_slice_into(ctx: TemplateContext, start: u32, count: u32, mut out: std.bytes.Bytes) {
+    let s: u64 = start.to_u64()
+    for k in 0..count.to_u64() {
+        if k > 0 {
+            out.push_str(", ")
+        }
+        push_flat_node_into(ctx, ctx.flat_items[s + k], mut out)
+    }
+}
+
+priv fn materialize_flat_node(ctx: TemplateContext, node_idx: u32) -> TemplateValue fails { TemplateError } {
+    if node_idx == NO_NODE || node_idx.to_u64() >= ctx.flat_nodes.len() {
+        return .Null
+    }
+    let fv: FlatVal = ctx.flat_nodes[node_idx.to_u64()]
+    if fv.tag == FTAG_NULL {
+        .Null
+    } else if fv.tag == FTAG_BOOL {
+        .Bool { v: fv.a != 0 }
+    } else if fv.tag == FTAG_INT {
+        .Int { v: fv.i }
+    } else if fv.tag == FTAG_STR {
+        let s: u64 = fv.a.to_u64()
+        let sv: str = try {
+            std.text.from_utf8_slice(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())])?
+        } catch {
+            std.Malformed { .. } => fail TemplateError { message: "invalid UTF-8 in template string" }
+        }
+        .Str { v: sv }
+    } else if fv.tag == FTAG_LIST {
+        let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(fv.b.to_u64())
+        let start: u64 = fv.a.to_u64()
+        for k in 0..fv.b.to_u64() {
+            out.push(materialize_flat_node(ctx, ctx.flat_items[start + k])?)
+        }
+        .List { items: move out }
+    } else if fv.tag == FTAG_OBJECT {
+        let out: Vec<TemplateField> = Vec.with_capacity<TemplateField>(fv.b.to_u64())
+        let fstart: u64 = fv.a.to_u64()
+        for k in 0..fv.b.to_u64() {
+            let ff: FlatField = ctx.flat_fields[fstart + k]
+            let ks: u64 = ff.key_start.to_u64()
+            let key_s: str = try {
+                std.text.from_utf8_slice(ctx.flat_str_buf.view_of()[ks..(ks + ff.key_len.to_u64())])?
+            } catch {
+                std.Malformed { .. } => fail TemplateError { message: "invalid UTF-8 in template field key" }
+            }
+            let val: TemplateValue = materialize_flat_node(ctx, ff.val_node)?
+            out.push(TemplateField { key: key_s, value: move val })
+        }
+        .Object { fields: move out }
+    } else if fv.tag == FTAG_PAIR {
+        let ks: u64 = fv.a.to_u64()
+        let key_s: str = try {
+            std.text.from_utf8_slice(ctx.flat_str_buf.view_of()[ks..(ks + fv.b.to_u64())])?
+        } catch {
+            std.Malformed { .. } => fail TemplateError { message: "invalid UTF-8 in template pair key" }
+        }
+        let count: u64 = if fv.i < 0 { 0 } else { fv.i.to_u64() }
+        let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(count)
+        let start: u64 = fv.c.to_u64()
+        for k in 0..count {
+            out.push(materialize_flat_node(ctx, ctx.flat_items[start + k])?)
+        }
+        .Pair { key: key_s, items: move out }
+    } else {
+        .Null
+    }
+}
+
+priv fn materialize_flat_item_slice(ctx: TemplateContext, start: u32, count: u32) -> TemplateValue fails { TemplateError } {
+    let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(count.to_u64())
+    let s: u64 = start.to_u64()
+    for k in 0..count.to_u64() {
+        out.push(materialize_flat_node(ctx, ctx.flat_items[s + k])?)
+    }
+    .List { items: move out }
+}
+
+priv fn resolve_loop_prop_int(frames: [EvalFrame], frame_idx: u32, prop: str) -> Option<i64> {
+    if frame_idx.to_u64() >= frames.len() {
         return .None
     }
-    let root_name: str = tpl.strings[tpl.path_segs[seg_start.to_u64()].to_u64()]
-    let cur_opt: Option<view TemplateValue> = lookup_var_view(ctx, locals, root_name)
-    for i in 1..seg_len {
-        let .Some(cur) = cur_opt else {
-            return .None
-        }
-        let seg_name: str = tpl.strings[tpl.path_segs[(seg_start + i).to_u64()].to_u64()]
-        cur_opt = cur.get_field(seg_name)
+    let f: EvalFrame = frames[frame_idx.to_u64()]
+    if prop == "index" {
+        .Some(f.iter_idx.to_i64())
+    } else if prop == "index0" {
+        if f.iter_idx > 0 { .Some((f.iter_idx - 1).to_i64()) } else { .Some(0) }
+    } else {
+        .None
     }
-    cur_opt
+}
+
+priv fn resolve_loop_prop_bool(frames: [EvalFrame], frame_idx: u32, prop: str) -> Option<bool> {
+    if frame_idx.to_u64() >= frames.len() {
+        return .None
+    }
+    let f: EvalFrame = frames[frame_idx.to_u64()]
+    if prop == "first" {
+        .Some(f.iter_idx == 1)
+    } else if prop == "last" {
+        .Some(f.iter_idx == f.iter_total)
+    } else {
+        .None
+    }
+}
+
+priv fn group_key_is_nonempty(ctx: TemplateContext, sc: TemplateScratch, g_idx: u32) -> bool {
+    if g_idx.to_u64() >= sc.groups.len() {
+        return false
+    }
+    let g: GroupEntry = sc.groups[g_idx.to_u64()]
+    if g.cap_len > 0 {
+        return true
+    }
+    if g.key_node == NO_NODE || g.key_node.to_u64() >= ctx.flat_nodes.len() {
+        return false
+    }
+    let fv: FlatVal = ctx.flat_nodes[g.key_node.to_u64()]
+    fv.tag == FTAG_STR && fv.b > 0
+}
+
+priv fn push_group_key_into(ctx: TemplateContext, sc: TemplateScratch, g_idx: u32, mut out: std.bytes.Bytes) {
+    if g_idx.to_u64() >= sc.groups.len() {
+        return ()
+    }
+    let g: GroupEntry = sc.groups[g_idx.to_u64()]
+    if g.cap_len > 0 {
+        let s: u64 = g.cap_start.to_u64()
+        out.push_bytes(sc.cap_bytes.view_of()[s..(s + g.cap_len.to_u64())])
+        return ()
+    }
+    if g.key_node == NO_NODE || g.key_node.to_u64() >= ctx.flat_nodes.len() {
+        return ()
+    }
+    let fv: FlatVal = ctx.flat_nodes[g.key_node.to_u64()]
+    if fv.tag == FTAG_STR {
+        let s: u64 = fv.a.to_u64()
+        out.push_bytes(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())])
+    }
+}
+
+priv fn push_group_key_upper_first_into(ctx: TemplateContext, sc: TemplateScratch, g_idx: u32, mut out: std.bytes.Bytes) {
+    if g_idx.to_u64() >= sc.groups.len() {
+        return ()
+    }
+    let g: GroupEntry = sc.groups[g_idx.to_u64()]
+    if g.cap_len > 0 {
+        let s: u64 = g.cap_start.to_u64()
+        push_upper_first_bytes_into(sc.cap_bytes.view_of()[s..(s + g.cap_len.to_u64())], mut out)
+        return ()
+    }
+    if g.key_node == NO_NODE || g.key_node.to_u64() >= ctx.flat_nodes.len() {
+        return ()
+    }
+    let fv: FlatVal = ctx.flat_nodes[g.key_node.to_u64()]
+    if fv.tag == FTAG_STR {
+        let s: u64 = fv.a.to_u64()
+        push_upper_first_bytes_into(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())], mut out)
+    }
+}
+
+priv fn materialize_group_key_value(ctx: TemplateContext, sc: TemplateScratch, g_idx: u32) -> TemplateValue fails { TemplateError } {
+    if g_idx.to_u64() >= sc.groups.len() {
+        return .Null
+    }
+    let g: GroupEntry = sc.groups[g_idx.to_u64()]
+    if g.cap_len > 0 {
+        let s: u64 = g.cap_start.to_u64()
+        let str_v: str = try {
+            std.text.from_utf8_slice(sc.cap_bytes.view_of()[s..(s + g.cap_len.to_u64())])?
+        } catch {
+            std.Malformed { .. } => fail TemplateError { message: "group key contains invalid UTF-8" }
+        }
+        return .Str { v: str_v }
+    }
+    materialize_flat_node(ctx, g.key_node)?
+}
+
+priv fn resolve_path_ref(
+    tpl: Template
+    ctx: TemplateContext
+    mut sc: TemplateScratch
+    seg_start: u32
+    seg_len: u32
+) -> ValRef {
+    if seg_len == 0 {
+        return null_ref()
+    }
+    let root_idx_str: u32 = tpl.path_segs[seg_start.to_u64()]
+    let root_bytes: [u8] = tpl.strings[root_idx_str.to_u64()]
+
+    // Search locals from innermost to outermost (matches shadowed bindings)
+    let base_ref: ValRef = null_ref()
+    let found_local: bool = false
+    let li: u64 = sc.locals.len()
+    while li > 0 {
+        li -= 1
+        if sc.locals[li].name_idx == root_idx_str {
+            base_ref = sc.locals[li].val
+            found_local = true
+            break
+        }
+    }
+    if !found_local {
+        let node_idx: u32 = flat_lookup_root(ctx, root_bytes)
+        if node_idx == NO_NODE {
+            return null_ref()
+        }
+        base_ref = ValRef { kind: REF_CTX_NODE, a: node_idx, b: 0, i: 0 }
+    }
+    if seg_len == 1 {
+        return base_ref
+    }
+    if base_ref.kind == REF_LOOP && seg_len == 2 {
+        let prop: str = tpl.strings[tpl.path_segs[(seg_start + 1).to_u64()].to_u64()]
+        match resolve_loop_prop_int(sc.frames.view_of(), base_ref.a, prop) {
+            .Some(iv) => return ValRef { kind: REF_INT_LIT, a: 0, b: 0, i: iv }
+            .None => ()
+        }
+        match resolve_loop_prop_bool(sc.frames.view_of(), base_ref.a, prop) {
+            .Some(bv) => return ValRef { kind: REF_BOOL_LIT, a: if bv { 1 } else { 0 }, b: 0, i: 0 }
+            .None => return null_ref()
+        }
+    }
+    if base_ref.kind == REF_CTX_NODE {
+        let cur: u32 = base_ref.a
+        for s in 1..seg_len {
+            let seg_bytes: [u8] = tpl.strings[tpl.path_segs[(seg_start + s).to_u64()].to_u64()]
+            cur = flat_object_get(ctx, cur, seg_bytes)
+            if cur == NO_NODE {
+                return null_ref()
+            }
+        }
+        return ValRef { kind: REF_CTX_NODE, a: cur, b: 0, i: 0 }
+    }
+    if base_ref.kind == REF_TEMP || base_ref.kind == REF_TEMP_LIST_ITEM {
+        let cur_opt: Option<TemplateValue> = .None
+        if base_ref.kind == REF_TEMP {
+            if base_ref.a.to_u64() < sc.temp_vals.len() {
+                cur_opt = .Some(clone_value(sc.temp_vals[base_ref.a.to_u64()]))
+            }
+        } else {
+            if base_ref.a.to_u64() < sc.temp_vals.len() {
+                match sc.temp_vals[base_ref.a.to_u64()] {
+                    .List { items } => {
+                        if base_ref.b.to_u64() < items.len() {
+                            cur_opt = .Some(clone_value(items[base_ref.b.to_u64()]))
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        for s in 1..seg_len {
+            let .Some(cur) = cur_opt else {
+                return null_ref()
+            }
+            let seg_name: str = tpl.strings[tpl.path_segs[(seg_start + s).to_u64()].to_u64()]
+            cur_opt = match cur.get_field(seg_name) {
+                .Some(fv) => .Some(clone_value(fv))
+                .None => .None
+            }
+        }
+        match move cur_opt {
+            .Some(v) => {
+                let tidx: u32 = sc.temp_vals.len().to_u32()
+                sc.temp_vals.push(move v)
+                return ValRef { kind: REF_TEMP, a: tidx, b: 0, i: 0 }
+            }
+            .None => return null_ref()
+        }
+    }
+    null_ref()
 }
 
 priv fn values_equal(a: view TemplateValue, b: view TemplateValue) -> bool {
@@ -1392,7 +2001,7 @@ priv fn values_equal(a: view TemplateValue, b: view TemplateValue) -> bool {
         (.Null, .Null) => true
         (.Bool { v: x }, .Bool { v: y }) => x == y
         (.Int { v: x }, .Int { v: y }) => x == y
-        (.Str { v: x }, .Str { v: y }) => x == y
+        (.Str { v: x }, .Str { v: y }) => eq_str_views(x, y)
         _ => false
     }
 }
@@ -1400,7 +2009,7 @@ priv fn values_equal(a: view TemplateValue, b: view TemplateValue) -> bool {
 priv fn compare_values(a: view TemplateValue, b: view TemplateValue) -> i64 {
     match (a, b) {
         (.Int { v: x }, .Int { v: y }) => if x < y { -1 } else if x > y { 1 } else { 0 }
-        (.Str { v: x }, .Str { v: y }) => if x < y { -1 } else if x > y { 1 } else { 0 }
+        (.Str { v: x }, .Str { v: y }) => cmp_str_views(x, y)
         _ => 0
     }
 }
@@ -1409,16 +2018,23 @@ priv fn ascii_upper_byte(b: u8) -> u8 {
     if b >= 'a' && b <= 'z' { b - 32 } else { b }
 }
 
+priv fn push_upper_first_bytes_into(bytes: [u8], mut out: std.bytes.Bytes) {
+    if bytes.len() == 0 {
+        return ()
+    }
+    out.push_byte(ascii_upper_byte(bytes[0]))
+    if bytes.len() > 1 {
+        out.push_bytes(bytes[1..bytes.len()])
+    }
+}
+
 priv fn upper_first_str(s: str) -> str {
     let bytes: [u8] = s
     if bytes.len() == 0 {
         return ""
     }
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
-    out.push_byte(ascii_upper_byte(bytes[0]))
-    if bytes.len() > 1 {
-        out.push_bytes(bytes[1..bytes.len()])
-    }
+    push_upper_first_bytes_into(bytes, mut out)
     try {
         out.to_str()?
     } catch {
@@ -1480,7 +2096,6 @@ priv fn sort_template_values(mut items: Vec<TemplateValue>, attr_opt: Option<str
     if n < 2 {
         return ()
     }
-    // Simple insertion sort preserves stability and avoids closure captures over attr_opt.
     for i in 1..n {
         let j: u64 = i
         while j > 0 {
@@ -1533,65 +2148,764 @@ priv fn sort_pair_groups(mut groups: Vec<TemplateValue>) {
     }
 }
 
-priv fn eval_expr_into_fast(
+priv fn group_entry_eq_bytes(
+    ctx: TemplateContext
+    cap_bytes: [u8]
+    g: GroupEntry
+    target: [u8]
+) -> bool {
+    if g.cap_len > 0 {
+        let s: u64 = g.cap_start.to_u64()
+        return eq_byte_slices(cap_bytes[s..(s + g.cap_len.to_u64())], target)
+    }
+    if g.key_node == NO_NODE || g.key_node.to_u64() >= ctx.flat_nodes.len() {
+        return target.len() == 0
+    }
+    let fv: FlatVal = ctx.flat_nodes[g.key_node.to_u64()]
+    if fv.tag == FTAG_STR {
+        let s: u64 = fv.a.to_u64()
+        return eq_byte_slices(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())], target)
+    }
+    target.len() == 0
+}
+
+priv fn cmp_group_entry_with_bytes(
+    ctx: TemplateContext
+    cap_bytes: [u8]
+    ga: GroupEntry
+    kb: [u8]
+) -> i64 {
+    if ga.cap_len > 0 {
+        let sa: u64 = ga.cap_start.to_u64()
+        return cmp_byte_slices(cap_bytes[sa..(sa + ga.cap_len.to_u64())], kb)
+    }
+    if ga.key_node != NO_NODE && ga.key_node.to_u64() < ctx.flat_nodes.len() {
+        let fva: FlatVal = ctx.flat_nodes[ga.key_node.to_u64()]
+        if fva.tag == FTAG_STR {
+            let sa: u64 = fva.a.to_u64()
+            return cmp_byte_slices(ctx.flat_str_buf.view_of()[sa..(sa + fva.b.to_u64())], kb)
+        }
+    }
+    let empty: [u8] = ""
+    cmp_byte_slices(empty, kb)
+}
+
+priv fn cmp_group_entries(
+    ctx: TemplateContext
+    cap_bytes: [u8]
+    ga: GroupEntry
+    gb: GroupEntry
+) -> i64 {
+    if gb.cap_len > 0 {
+        let sb: u64 = gb.cap_start.to_u64()
+        return cmp_group_entry_with_bytes(ctx, cap_bytes, ga, cap_bytes[sb..(sb + gb.cap_len.to_u64())])
+    }
+    if gb.key_node != NO_NODE && gb.key_node.to_u64() < ctx.flat_nodes.len() {
+        let fvb: FlatVal = ctx.flat_nodes[gb.key_node.to_u64()]
+        if fvb.tag == FTAG_STR {
+            let sb: u64 = fvb.a.to_u64()
+            return cmp_group_entry_with_bytes(ctx, cap_bytes, ga, ctx.flat_str_buf.view_of()[sb..(sb + fvb.b.to_u64())])
+        }
+    }
+    let empty: [u8] = ""
+    cmp_group_entry_with_bytes(ctx, cap_bytes, ga, empty)
+}
+
+/// Zero-allocation `group_by` populating flat linked-list index tables inside `TemplateScratch`.
+priv fn build_groups_zero_alloc(
     tpl: Template
     ctx: TemplateContext
-    locals: [TemplateField]
-    expr_idx: u32
-    mut out: std.bytes.Bytes
-    mut tmp: std.bytes.Bytes
-) -> bool fails { TemplateError } {
-    // Zero-alloc fast path for plain variable / dotted field / string / int / bool literals.
-    match tpl.exprs[expr_idx.to_u64()] {
-        .Path { seg_start, seg_len } => {
-            match resolve_path_view(tpl, ctx, locals, seg_start, seg_len) {
-                .Some(v) => push_value_into(v, mut out)
-                .None => ()
+    list_node_idx: u32
+    attr_idx: u32
+    mut sc: TemplateScratch
+) -> bool {
+    if list_node_idx == NO_NODE || list_node_idx.to_u64() >= ctx.flat_nodes.len() {
+        return false
+    }
+    let list_fv: FlatVal = ctx.flat_nodes[list_node_idx.to_u64()]
+    if list_fv.tag != FTAG_LIST {
+        return false
+    }
+    let attr_bytes: [u8] = tpl.strings[attr_idx.to_u64()]
+    let list_start: u64 = list_fv.a.to_u64()
+    let list_len: u64 = list_fv.b.to_u64()
+
+    sc.groups.clear()
+    sc.group_order.clear()
+    sc.group_member_item.clear()
+    sc.group_member_next.clear()
+    sc.group_list_node = list_node_idx
+    sc.group_attr_idx = attr_idx
+
+    for i in 0..list_len {
+        let item_node: u32 = ctx.flat_items[list_start + i]
+        let key_node: u32 = flat_object_get(ctx, item_node, attr_bytes)
+        if key_node == NO_NODE || key_node.to_u64() >= ctx.flat_nodes.len() {
+            continue
+        }
+        let kfv: FlatVal = ctx.flat_nodes[key_node.to_u64()]
+        if kfv.tag == FTAG_NULL {
+            continue
+        }
+        let cap_start: u32 = 0
+        let cap_len: u32 = 0
+        let is_str_key: bool = kfv.tag == FTAG_STR
+        if !is_str_key {
+            cap_start = sc.cap_bytes.len().to_u32()
+            push_flat_node_into(ctx, key_node, mut sc.cap_bytes)
+            cap_len = sc.cap_bytes.len().to_u32() - cap_start
+        }
+        let cur_cap: [u8] = sc.cap_bytes.view_of()
+        let found_gi: u32 = NO_NODE
+        if is_str_key {
+            let ks: u64 = kfv.a.to_u64()
+            let kb: [u8] = ctx.flat_str_buf.view_of()[ks..(ks + kfv.b.to_u64())]
+            for gi in 0..sc.groups.len() {
+                if group_entry_eq_bytes(ctx, cur_cap, sc.groups[gi], kb) {
+                    found_gi = gi.to_u32()
+                    break
+                }
             }
-            true
+        } else {
+            let cs: u64 = cap_start.to_u64()
+            let kb: [u8] = cur_cap[cs..(cs + cap_len.to_u64())]
+            for gi in 0..sc.groups.len() {
+                if group_entry_eq_bytes(ctx, cur_cap, sc.groups[gi], kb) {
+                    found_gi = gi.to_u32()
+                    break
+                }
+            }
         }
-        .StrLit { str_idx } => {
-            out.push_str(tpl.strings[str_idx.to_u64()])
-            true
+        let node_idx: u32 = sc.group_member_item.len().to_u32()
+        sc.group_member_item.push(item_node)
+        sc.group_member_next.push(NO_NODE)
+        if found_gi == NO_NODE {
+            let new_gi: u32 = sc.groups.len().to_u32()
+            sc.groups.push(GroupEntry {
+                key_node: key_node
+                head_node: node_idx
+                tail_node: node_idx
+                count: 1
+                cap_start: cap_start
+                cap_len: cap_len
+            })
+            sc.group_order.push(new_gi)
+        } else {
+            let g_i: u64 = found_gi.to_u64()
+            let prev_tail: u32 = sc.groups[g_i].tail_node
+            sc.group_member_next[prev_tail.to_u64()] = node_idx
+            sc.groups[g_i].tail_node = node_idx
+            sc.groups[g_i].count += 1
         }
-        .IntLit { v } => {
-            out.push_i64(v)
-            true
+    }
+
+    // Insertion-sort group_order alphabetically by borrowed key bytes (zero allocations).
+    let gn: u64 = sc.group_order.len()
+    let cap_v: [u8] = sc.cap_bytes.view_of()
+    if gn >= 2 {
+        for i in 1..gn {
+            let j: u64 = i
+            while j > 0 {
+                let g_prev: GroupEntry = sc.groups[sc.group_order[j - 1].to_u64()]
+                let g_cur: GroupEntry = sc.groups[sc.group_order[j].to_u64()]
+                if cmp_group_entries(ctx, cap_v, g_prev, g_cur) <= 0 {
+                    break
+                }
+                let tmp_idx: u32 = sc.group_order[j - 1]
+                sc.group_order[j - 1] = sc.group_order[j]
+                sc.group_order[j] = tmp_idx
+                j -= 1
+            }
         }
-        .BoolLit { v } => {
-            out.push_str(if v { "true" } else { "false" })
-            true
+    }
+    true
+}
+
+priv fn eval_ref_truthy(tpl: Template, ctx: TemplateContext, sc: TemplateScratch, vr: ValRef) -> bool {
+    if vr.kind == REF_NULL {
+        false
+    } else if vr.kind == REF_BOOL_LIT {
+        vr.a != 0
+    } else if vr.kind == REF_INT_LIT {
+        vr.i != 0
+    } else if vr.kind == REF_STR_LIT {
+        !tpl.strings[vr.a.to_u64()].is_empty()
+    } else if vr.kind == REF_CAP_SLICE || vr.kind == REF_CTX_STR_SLICE || vr.kind == REF_CTX_ITEM_SLICE {
+        vr.b > 0
+    } else if vr.kind == REF_GROUP_KEY {
+        group_key_is_nonempty(ctx, sc, vr.a)
+    } else if vr.kind == REF_GROUP_LIST {
+        vr.a.to_u64() < sc.groups.len() && sc.groups[vr.a.to_u64()].count > 0
+    } else if vr.kind == REF_CTX_NODE {
+        flat_node_truthy(ctx, vr.a)
+    } else if vr.kind == REF_TEMP {
+        vr.a.to_u64() < sc.temp_vals.len() && sc.temp_vals[vr.a.to_u64()].is_truthy()
+    } else if vr.kind == REF_TEMP_LIST_ITEM {
+        if vr.a.to_u64() < sc.temp_vals.len() {
+            match sc.temp_vals[vr.a.to_u64()] {
+                .List { items } => vr.b.to_u64() < items.len() && items[vr.b.to_u64()].is_truthy()
+                _ => false
+            }
+        } else {
+            false
         }
-        .NullLit => true
-        _ => {
-            let val: TemplateValue = eval_expr(tpl, ctx, locals, expr_idx, mut tmp)?
-            push_value_into(val, mut out)
-            true
+    } else {
+        false
+    }
+}
+
+priv fn push_val_ref_into(
+    tpl: Template
+    ctx: TemplateContext
+    sc: TemplateScratch
+    vr: ValRef
+    mut out: std.bytes.Bytes
+) {
+    if vr.kind == REF_NULL {
+        return ()
+    }
+    if vr.kind == REF_BOOL_LIT {
+        out.push_str(if vr.a != 0 { "true" } else { "false" })
+    } else if vr.kind == REF_INT_LIT {
+        out.push_i64(vr.i)
+    } else if vr.kind == REF_STR_LIT {
+        out.push_str(tpl.strings[vr.a.to_u64()])
+    } else if vr.kind == REF_CAP_SLICE {
+        let s: u64 = vr.a.to_u64()
+        out.push_bytes(sc.cap_bytes.view_of()[s..(s + vr.b.to_u64())])
+    } else if vr.kind == REF_CTX_STR_SLICE {
+        let s: u64 = vr.a.to_u64()
+        out.push_bytes(ctx.flat_str_buf.view_of()[s..(s + vr.b.to_u64())])
+    } else if vr.kind == REF_CTX_ITEM_SLICE {
+        push_flat_item_slice_into(ctx, vr.a, vr.b, mut out)
+    } else if vr.kind == REF_GROUP_KEY {
+        push_group_key_into(ctx, sc, vr.a, mut out)
+    } else if vr.kind == REF_CTX_NODE {
+        push_flat_node_into(ctx, vr.a, mut out)
+    } else if vr.kind == REF_TEMP {
+        if vr.a.to_u64() < sc.temp_vals.len() {
+            push_value_into(sc.temp_vals[vr.a.to_u64()], mut out)
+        }
+    } else if vr.kind == REF_TEMP_LIST_ITEM {
+        if vr.a.to_u64() < sc.temp_vals.len() {
+            match sc.temp_vals[vr.a.to_u64()] {
+                .List { items } => {
+                    if vr.b.to_u64() < items.len() {
+                        push_value_into(items[vr.b.to_u64()], mut out)
+                    }
+                }
+                _ => ()
+            }
         }
     }
 }
 
-priv fn eval_expr_truthy(
+priv fn push_val_ref_upper_first_into(
     tpl: Template
     ctx: TemplateContext
-    locals: [TemplateField]
-    expr_idx: u32
-    mut tmp: std.bytes.Bytes
-) -> bool fails { TemplateError } {
-    match tpl.exprs[expr_idx.to_u64()] {
-        .Path { seg_start, seg_len } => {
-            match resolve_path_view(tpl, ctx, locals, seg_start, seg_len) {
-                .Some(v) => v.is_truthy()
-                .None => false
+    sc: TemplateScratch
+    vr: ValRef
+    mut out: std.bytes.Bytes
+) -> bool {
+    if vr.kind == REF_GROUP_KEY {
+        push_group_key_upper_first_into(ctx, sc, vr.a, mut out)
+        return true
+    }
+    if vr.kind == REF_STR_LIT {
+        let sb: [u8] = tpl.strings[vr.a.to_u64()]
+        push_upper_first_bytes_into(sb, mut out)
+        return true
+    }
+    if vr.kind == REF_CAP_SLICE {
+        let s: u64 = vr.a.to_u64()
+        push_upper_first_bytes_into(sc.cap_bytes.view_of()[s..(s + vr.b.to_u64())], mut out)
+        return true
+    }
+    if vr.kind == REF_CTX_STR_SLICE {
+        let s: u64 = vr.a.to_u64()
+        push_upper_first_bytes_into(ctx.flat_str_buf.view_of()[s..(s + vr.b.to_u64())], mut out)
+        return true
+    }
+    if vr.kind == REF_CTX_NODE {
+        if vr.a != NO_NODE && vr.a.to_u64() < ctx.flat_nodes.len() {
+            let fv: FlatVal = ctx.flat_nodes[vr.a.to_u64()]
+            if fv.tag == FTAG_STR {
+                let s: u64 = fv.a.to_u64()
+                push_upper_first_bytes_into(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())], mut out)
+                return true
             }
         }
-        .BoolLit { v } => v
+        return false
+    }
+    false
+}
+
+priv fn val_ref_length(tpl: Template, ctx: TemplateContext, sc: TemplateScratch, vr: ValRef) -> Option<i64> {
+    if vr.kind == REF_CTX_NODE {
+        if vr.a == NO_NODE || vr.a.to_u64() >= ctx.flat_nodes.len() {
+            return .Some(0)
+        }
+        let fv: FlatVal = ctx.flat_nodes[vr.a.to_u64()]
+        if fv.tag == FTAG_STR {
+            let s: u64 = fv.a.to_u64()
+            .Some(utf8_char_count_bytes(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())]).to_i64())
+        } else if fv.tag == FTAG_LIST || fv.tag == FTAG_OBJECT {
+            .Some(fv.b.to_i64())
+        } else {
+            .Some(0)
+        }
+    } else if vr.kind == REF_GROUP_LIST {
+        if vr.a.to_u64() < sc.groups.len() {
+            .Some(sc.groups[vr.a.to_u64()].count.to_i64())
+        } else {
+            .Some(0)
+        }
+    } else if vr.kind == REF_STR_LIT {
+        let sb: [u8] = tpl.strings[vr.a.to_u64()]
+        .Some(utf8_char_count_bytes(sb).to_i64())
+    } else if vr.kind == REF_CAP_SLICE {
+        let s: u64 = vr.a.to_u64()
+        .Some(utf8_char_count_bytes(sc.cap_bytes.view_of()[s..(s + vr.b.to_u64())]).to_i64())
+    } else if vr.kind == REF_CTX_STR_SLICE {
+        let s: u64 = vr.a.to_u64()
+        .Some(utf8_char_count_bytes(ctx.flat_str_buf.view_of()[s..(s + vr.b.to_u64())]).to_i64())
+    } else if vr.kind == REF_CTX_ITEM_SLICE {
+        .Some(vr.b.to_i64())
+    } else {
+        .None
+    }
+}
+
+priv fn val_ref_as_int(ctx: TemplateContext, vr: ValRef) -> Option<i64> {
+    if vr.kind == REF_INT_LIT {
+        .Some(vr.i)
+    } else if vr.kind == REF_CTX_NODE && vr.a != NO_NODE && vr.a.to_u64() < ctx.flat_nodes.len() {
+        let fv: FlatVal = ctx.flat_nodes[vr.a.to_u64()]
+        if fv.tag == FTAG_INT { .Some(fv.i) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn val_ref_as_bool(ctx: TemplateContext, vr: ValRef) -> Option<bool> {
+    if vr.kind == REF_BOOL_LIT {
+        .Some(vr.a != 0)
+    } else if vr.kind == REF_CTX_NODE && vr.a != NO_NODE && vr.a.to_u64() < ctx.flat_nodes.len() {
+        let fv: FlatVal = ctx.flat_nodes[vr.a.to_u64()]
+        if fv.tag == FTAG_BOOL { .Some(fv.a != 0) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn val_ref_is_null(ctx: TemplateContext, vr: ValRef) -> bool {
+    if vr.kind == REF_NULL {
+        true
+    } else if vr.kind == REF_CTX_NODE {
+        if vr.a == NO_NODE || vr.a.to_u64() >= ctx.flat_nodes.len() {
+            true
+        } else {
+            ctx.flat_nodes[vr.a.to_u64()].tag == FTAG_NULL
+        }
+    } else {
+        false
+    }
+}
+
+priv fn try_eval_simple_ref(
+    tpl: Template
+    ctx: TemplateContext
+    mut sc: TemplateScratch
+    expr_idx: u32
+) -> Option<ValRef> {
+    match tpl.exprs[expr_idx.to_u64()] {
+        .NullLit => .Some(null_ref())
+        .BoolLit { v } => .Some(ValRef { kind: REF_BOOL_LIT, a: if v { 1 } else { 0 }, b: 0, i: 0 })
+        .IntLit { v } => .Some(ValRef { kind: REF_INT_LIT, a: 0, b: 0, i: v })
+        .StrLit { str_idx } => .Some(ValRef { kind: REF_STR_LIT, a: str_idx, b: 0, i: 0 })
+        .Path { seg_start, seg_len } => .Some(resolve_path_ref(tpl, ctx, mut sc, seg_start, seg_len))
+        .Filter { target, name_idx, arg_len, .. } => {
+            if tpl.strings[name_idx.to_u64()] == "length" && arg_len == 0 {
+                let .Some(inner) = try_eval_simple_ref(tpl, ctx, mut sc, target) else {
+                    return .None
+                }
+                let .Some(n) = val_ref_length(tpl, ctx, sc, inner) else {
+                    return .None
+                }
+                return .Some(ValRef { kind: REF_INT_LIT, a: 0, b: 0, i: n })
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn cmp_val_ref_with_bytes(
+    tpl: Template
+    ctx: TemplateContext
+    sc: TemplateScratch
+    vr: ValRef
+    target: [u8]
+) -> Option<i64> {
+    if vr.kind == REF_STR_LIT {
+        let vb: [u8] = tpl.strings[vr.a.to_u64()]
+        return .Some(cmp_byte_slices(vb, target))
+    }
+    if vr.kind == REF_CAP_SLICE {
+        let s: u64 = vr.a.to_u64()
+        return .Some(cmp_byte_slices(sc.cap_bytes.view_of()[s..(s + vr.b.to_u64())], target))
+    }
+    if vr.kind == REF_CTX_STR_SLICE {
+        let s: u64 = vr.a.to_u64()
+        return .Some(cmp_byte_slices(ctx.flat_str_buf.view_of()[s..(s + vr.b.to_u64())], target))
+    }
+    if vr.kind == REF_CTX_NODE {
+        if vr.a != NO_NODE && vr.a.to_u64() < ctx.flat_nodes.len() {
+            let fv: FlatVal = ctx.flat_nodes[vr.a.to_u64()]
+            if fv.tag == FTAG_STR {
+                let s: u64 = fv.a.to_u64()
+                return .Some(cmp_byte_slices(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())], target))
+            }
+        }
+        return .None
+    }
+    if vr.kind == REF_GROUP_KEY {
+        if vr.a.to_u64() >= sc.groups.len() {
+            return .None
+        }
+        let g: GroupEntry = sc.groups[vr.a.to_u64()]
+        if g.cap_len > 0 {
+            let s: u64 = g.cap_start.to_u64()
+            return .Some(cmp_byte_slices(sc.cap_bytes.view_of()[s..(s + g.cap_len.to_u64())], target))
+        }
+        if g.key_node != NO_NODE && g.key_node.to_u64() < ctx.flat_nodes.len() {
+            let fv: FlatVal = ctx.flat_nodes[g.key_node.to_u64()]
+            if fv.tag == FTAG_STR {
+                let s: u64 = fv.a.to_u64()
+                return .Some(cmp_byte_slices(ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())], target))
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn cmp_val_refs_as_str(
+    tpl: Template
+    ctx: TemplateContext
+    sc: TemplateScratch
+    a: ValRef
+    b: ValRef
+) -> Option<i64> {
+    if b.kind == REF_STR_LIT {
+        let tb: [u8] = tpl.strings[b.a.to_u64()]
+        return cmp_val_ref_with_bytes(tpl, ctx, sc, a, tb)
+    }
+    if b.kind == REF_CAP_SLICE {
+        let s: u64 = b.a.to_u64()
+        return cmp_val_ref_with_bytes(tpl, ctx, sc, a, sc.cap_bytes.view_of()[s..(s + b.b.to_u64())])
+    }
+    if b.kind == REF_CTX_STR_SLICE {
+        let s: u64 = b.a.to_u64()
+        return cmp_val_ref_with_bytes(tpl, ctx, sc, a, ctx.flat_str_buf.view_of()[s..(s + b.b.to_u64())])
+    }
+    if b.kind == REF_CTX_NODE {
+        if b.a != NO_NODE && b.a.to_u64() < ctx.flat_nodes.len() {
+            let fv: FlatVal = ctx.flat_nodes[b.a.to_u64()]
+            if fv.tag == FTAG_STR {
+                let s: u64 = fv.a.to_u64()
+                return cmp_val_ref_with_bytes(tpl, ctx, sc, a, ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())])
+            }
+        }
+        return .None
+    }
+    if b.kind == REF_GROUP_KEY {
+        if b.a.to_u64() >= sc.groups.len() {
+            return .None
+        }
+        let g: GroupEntry = sc.groups[b.a.to_u64()]
+        if g.cap_len > 0 {
+            let s: u64 = g.cap_start.to_u64()
+            return cmp_val_ref_with_bytes(tpl, ctx, sc, a, sc.cap_bytes.view_of()[s..(s + g.cap_len.to_u64())])
+        }
+        if g.key_node != NO_NODE && g.key_node.to_u64() < ctx.flat_nodes.len() {
+            let fv: FlatVal = ctx.flat_nodes[g.key_node.to_u64()]
+            if fv.tag == FTAG_STR {
+                let s: u64 = fv.a.to_u64()
+                return cmp_val_ref_with_bytes(tpl, ctx, sc, a, ctx.flat_str_buf.view_of()[s..(s + fv.b.to_u64())])
+            }
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn val_refs_equal_zero_alloc(
+    tpl: Template
+    ctx: TemplateContext
+    sc: TemplateScratch
+    a: ValRef
+    b: ValRef
+) -> Option<bool> {
+    let a_null: bool = val_ref_is_null(ctx, a)
+    let b_null: bool = val_ref_is_null(ctx, b)
+    if a_null || b_null {
+        return .Some(a_null && b_null)
+    }
+    match (val_ref_as_int(ctx, a), val_ref_as_int(ctx, b)) {
+        (.Some(x), .Some(y)) => return .Some(x == y)
+        _ => ()
+    }
+    match (val_ref_as_bool(ctx, a), val_ref_as_bool(ctx, b)) {
+        (.Some(x), .Some(y)) => return .Some(x == y)
+        _ => ()
+    }
+    match cmp_val_refs_as_str(tpl, ctx, sc, a, b) {
+        .Some(c) => .Some(c == 0)
+        .None => .None
+    }
+}
+
+priv fn val_refs_cmp_zero_alloc(
+    tpl: Template
+    ctx: TemplateContext
+    sc: TemplateScratch
+    a: ValRef
+    b: ValRef
+) -> Option<i64> {
+    match (val_ref_as_int(ctx, a), val_ref_as_int(ctx, b)) {
+        (.Some(x), .Some(y)) => return .Some(if x < y { -1 } else if x > y { 1 } else { 0 })
+        _ => ()
+    }
+    cmp_val_refs_as_str(tpl, ctx, sc, a, b)
+}
+
+priv fn materialize_ref_value(
+    tpl: Template
+    ctx: TemplateContext
+    sc: TemplateScratch
+    vr: ValRef
+) -> TemplateValue fails { TemplateError } {
+    if vr.kind == REF_NULL {
+        return .Null
+    }
+    if vr.kind == REF_BOOL_LIT {
+        return .Bool { v: vr.a != 0 }
+    }
+    if vr.kind == REF_INT_LIT {
+        return .Int { v: vr.i }
+    }
+    if vr.kind == REF_STR_LIT {
+        return .Str { v: tpl.strings[vr.a.to_u64()].clone() }
+    }
+    if vr.kind == REF_CAP_SLICE {
+        let s: u64 = vr.a.to_u64()
+        let slice: [u8] = sc.cap_bytes.view_of()[s..(s + vr.b.to_u64())]
+        let str_v: str = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => fail TemplateError { message: "captured slice contains invalid UTF-8" }
+        }
+        return .Str { v: str_v }
+    }
+    if vr.kind == REF_CTX_STR_SLICE {
+        let s: u64 = vr.a.to_u64()
+        let slice: [u8] = ctx.flat_str_buf.view_of()[s..(s + vr.b.to_u64())]
+        let str_v: str = try {
+            std.text.from_utf8_slice(slice)?
+        } catch {
+            std.Malformed { .. } => fail TemplateError { message: "invalid UTF-8 in template string slice" }
+        }
+        return .Str { v: str_v }
+    }
+    if vr.kind == REF_CTX_ITEM_SLICE {
+        return materialize_flat_item_slice(ctx, vr.a, vr.b)?
+    }
+    if vr.kind == REF_GROUP_KEY {
+        return materialize_group_key_value(ctx, sc, vr.a)?
+    }
+    if vr.kind == REF_CTX_NODE {
+        return materialize_flat_node(ctx, vr.a)?
+    }
+    if vr.kind == REF_TEMP {
+        if vr.a.to_u64() < sc.temp_vals.len() {
+            return clone_value(sc.temp_vals[vr.a.to_u64()])
+        }
+        return .Null
+    }
+    if vr.kind == REF_TEMP_LIST_ITEM {
+        if vr.a.to_u64() < sc.temp_vals.len() {
+            match sc.temp_vals[vr.a.to_u64()] {
+                .List { items } => {
+                    if vr.b.to_u64() < items.len() {
+                        return clone_value(items[vr.b.to_u64()])
+                    }
+                }
+                _ => ()
+            }
+        }
+        return .Null
+    }
+    if vr.kind == REF_GROUP_LIST {
+        let g: GroupEntry = sc.groups[vr.a.to_u64()]
+        let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(g.count.to_u64())
+        let node: u32 = g.head_node
+        while node != NO_NODE {
+            let item_node: u32 = sc.group_member_item[node.to_u64()]
+            out.push(materialize_flat_node(ctx, item_node)?)
+            node = sc.group_member_next[node.to_u64()]
+        }
+        return .List { items: move out }
+    }
+    .Null
+}
+
+priv fn eval_expr_truthy_fast(
+    tpl: Template
+    ctx: TemplateContext
+    mut sc: TemplateScratch
+    expr_idx: u32
+) -> bool fails { TemplateError } {
+    match tpl.exprs[expr_idx.to_u64()] {
         .NullLit => false
-        .StrLit { str_idx } => !tpl.strings[str_idx.to_u64()].is_empty()
+        .BoolLit { v } => v
         .IntLit { v } => v != 0
-        _ => {
-            let val: TemplateValue = eval_expr(tpl, ctx, locals, expr_idx, mut tmp)?
+        .StrLit { str_idx } => !tpl.strings[str_idx.to_u64()].is_empty()
+        .Path { seg_start, seg_len } => {
+            let vr: ValRef = resolve_path_ref(tpl, ctx, mut sc, seg_start, seg_len)
+            eval_ref_truthy(tpl, ctx, sc, vr)
+        }
+        .Not { operand } => !eval_expr_truthy_fast(tpl, ctx, mut sc, operand)?
+        .Binary { op, left, right } => {
+            if op == OP_AND {
+                if !eval_expr_truthy_fast(tpl, ctx, mut sc, left)? {
+                    return false
+                }
+                return eval_expr_truthy_fast(tpl, ctx, mut sc, right)?
+            }
+            if op == OP_OR {
+                if eval_expr_truthy_fast(tpl, ctx, mut sc, left)? {
+                    return true
+                }
+                return eval_expr_truthy_fast(tpl, ctx, mut sc, right)?
+            }
+            let l_opt: Option<ValRef> = try_eval_simple_ref(tpl, ctx, mut sc, left)
+            let r_opt: Option<ValRef> = try_eval_simple_ref(tpl, ctx, mut sc, right)
+            match (l_opt, r_opt) {
+                (.Some(lr), .Some(rr)) => {
+                    let res_opt: Option<bool> = if op == OP_EQ {
+                        val_refs_equal_zero_alloc(tpl, ctx, sc, lr, rr)
+                    } else if op == OP_NE {
+                        match val_refs_equal_zero_alloc(tpl, ctx, sc, lr, rr) {
+                            .Some(eq) => .Some(!eq)
+                            .None => .None
+                        }
+                    } else if op == OP_LT {
+                        match val_refs_cmp_zero_alloc(tpl, ctx, sc, lr, rr) {
+                            .Some(c) => .Some(c < 0)
+                            .None => .None
+                        }
+                    } else if op == OP_LE {
+                        match val_refs_cmp_zero_alloc(tpl, ctx, sc, lr, rr) {
+                            .Some(c) => .Some(c <= 0)
+                            .None => .None
+                        }
+                    } else if op == OP_GT {
+                        match val_refs_cmp_zero_alloc(tpl, ctx, sc, lr, rr) {
+                            .Some(c) => .Some(c > 0)
+                            .None => .None
+                        }
+                    } else if op == OP_GE {
+                        match val_refs_cmp_zero_alloc(tpl, ctx, sc, lr, rr) {
+                            .Some(c) => .Some(c >= 0)
+                            .None => .None
+                        }
+                    } else {
+                        .None
+                    }
+                    match res_opt {
+                        .Some(b) => return b
+                        .None => ()
+                    }
+                }
+                _ => ()
+            }
+            let val: TemplateValue = eval_expr(tpl, ctx, mut sc, expr_idx)?
             val.is_truthy()
+        }
+        _ => {
+            let val: TemplateValue = eval_expr(tpl, ctx, mut sc, expr_idx)?
+            val.is_truthy()
+        }
+    }
+}
+
+priv fn eval_expr_into_out(
+    tpl: Template
+    ctx: TemplateContext
+    mut sc: TemplateScratch
+    expr_idx: u32
+    mut out: std.bytes.Bytes
+) -> () fails { TemplateError } {
+    match tpl.exprs[expr_idx.to_u64()] {
+        .NullLit => ()
+        .StrLit { str_idx } => out.push_str(tpl.strings[str_idx.to_u64()])
+        .IntLit { v } => out.push_i64(v)
+        .BoolLit { v } => out.push_str(if v { "true" } else { "false" })
+        .Path { seg_start, seg_len } => {
+            let vr: ValRef = resolve_path_ref(tpl, ctx, mut sc, seg_start, seg_len)
+            push_val_ref_into(tpl, ctx, sc, vr, mut out)
+        }
+        .Filter { target, name_idx, arg_start, arg_len } => {
+            let fname: str = tpl.strings[name_idx.to_u64()]
+            if fname == "upper_first" && arg_len == 0 {
+                match try_eval_simple_ref(tpl, ctx, mut sc, target) {
+                    .Some(vr) => {
+                        if push_val_ref_upper_first_into(tpl, ctx, sc, vr, mut out) {
+                            return ()
+                        }
+                    }
+                    .None => ()
+                }
+            } else if fname == "date" {
+                match try_eval_simple_ref(tpl, ctx, mut sc, target) {
+                    .Some(vr) => {
+                        let secs_opt: Option<i64> = val_ref_as_int(ctx, vr)
+                        let fmt_opt: Option<view str> = match find_filter_arg(tpl, arg_start, arg_len, "format", 0) {
+                            .Some(fe) => match tpl.exprs[fe.to_u64()] {
+                                .StrLit { str_idx } => .Some(tpl.strings[str_idx.to_u64()])
+                                _ => .None
+                            }
+                            .None => .Some("%Y-%m-%d")
+                        }
+                        match (secs_opt, fmt_opt) {
+                            (.Some(secs), .Some(fmt_s)) => {
+                                push_utc_date_fmt_into(secs, fmt_s, mut out)
+                                return ()
+                            }
+                            _ => ()
+                        }
+                    }
+                    .None => ()
+                }
+            } else if fname == "length" && arg_len == 0 {
+                match try_eval_simple_ref(tpl, ctx, mut sc, target) {
+                    .Some(vr) => match val_ref_length(tpl, ctx, sc, vr) {
+                        .Some(n) => {
+                            out.push_i64(n)
+                            return ()
+                        }
+                        .None => ()
+                    }
+                    .None => ()
+                }
+            }
+            let val: TemplateValue = eval_expr(tpl, ctx, mut sc, expr_idx)?
+            push_value_into(val, mut out)
+        }
+        _ => {
+            let val: TemplateValue = eval_expr(tpl, ctx, mut sc, expr_idx)?
+            push_value_into(val, mut out)
         }
     }
 }
@@ -1599,9 +2913,8 @@ priv fn eval_expr_truthy(
 priv fn eval_expr(
     tpl: Template
     ctx: TemplateContext
-    locals: [TemplateField]
+    mut sc: TemplateScratch
     expr_idx: u32
-    mut tmp: std.bytes.Bytes
 ) -> TemplateValue fails { TemplateError } {
     match tpl.exprs[expr_idx.to_u64()] {
         .NullLit => .Null
@@ -1609,28 +2922,26 @@ priv fn eval_expr(
         .IntLit { v } => .Int { v: v }
         .StrLit { str_idx } => .Str { v: tpl.strings[str_idx.to_u64()].clone() }
         .Path { seg_start, seg_len } => {
-            match resolve_path_view(tpl, ctx, locals, seg_start, seg_len) {
-                .Some(v) => clone_value(v)
-                .None => .Null
-            }
+            let vr: ValRef = resolve_path_ref(tpl, ctx, mut sc, seg_start, seg_len)
+            materialize_ref_value(tpl, ctx, sc, vr)?
         }
         .Not { operand } => {
-            let inner: TemplateValue = eval_expr(tpl, ctx, locals, operand, mut tmp)?
+            let inner: TemplateValue = eval_expr(tpl, ctx, mut sc, operand)?
             .Bool { v: !inner.is_truthy() }
         }
         .Binary { op, left, right } => {
             if op == OP_OR {
-                let lv: TemplateValue = eval_expr(tpl, ctx, locals, left, mut tmp)?
+                let lv: TemplateValue = eval_expr(tpl, ctx, mut sc, left)?
                 if lv.is_truthy() { return lv }
-                return eval_expr(tpl, ctx, locals, right, mut tmp)?
+                return eval_expr(tpl, ctx, mut sc, right)?
             }
             if op == OP_AND {
-                let lv: TemplateValue = eval_expr(tpl, ctx, locals, left, mut tmp)?
+                let lv: TemplateValue = eval_expr(tpl, ctx, mut sc, left)?
                 if !lv.is_truthy() { return lv }
-                return eval_expr(tpl, ctx, locals, right, mut tmp)?
+                return eval_expr(tpl, ctx, mut sc, right)?
             }
-            let lv: TemplateValue = eval_expr(tpl, ctx, locals, left, mut tmp)?
-            let rv: TemplateValue = eval_expr(tpl, ctx, locals, right, mut tmp)?
+            let lv: TemplateValue = eval_expr(tpl, ctx, mut sc, left)?
+            let rv: TemplateValue = eval_expr(tpl, ctx, mut sc, right)?
             if op == OP_EQ {
                 .Bool { v: values_equal(lv, rv) }
             } else if op == OP_NE {
@@ -1644,8 +2955,8 @@ priv fn eval_expr(
             } else if op == OP_GE {
                 .Bool { v: compare_values(lv, rv) >= 0 }
             } else if op == OP_CONCAT {
-                let ls: str = value_to_str(lv, mut tmp)?
-                let rs: str = value_to_str(rv, mut tmp)?
+                let ls: str = value_to_str(lv, mut sc.tmp_bytes)?
+                let rs: str = value_to_str(rv, mut sc.tmp_bytes)?
                 .Str { v: "${ls}${rs}" }
             } else if op == OP_ADD {
                 match (lv, rv) {
@@ -1662,9 +2973,9 @@ priv fn eval_expr(
             }
         }
         .Filter { target, name_idx, arg_start, arg_len } => {
-            let val: TemplateValue = eval_expr(tpl, ctx, locals, target, mut tmp)?
+            let val: TemplateValue = eval_expr(tpl, ctx, mut sc, target)?
             let fname: str = tpl.strings[name_idx.to_u64()]
-            apply_filter(tpl, ctx, locals, fname, move val, arg_start, arg_len, mut tmp)?
+            apply_filter(tpl, ctx, mut sc, fname, move val, arg_start, arg_len)?
         }
     }
 }
@@ -1672,24 +2983,23 @@ priv fn eval_expr(
 priv fn apply_filter(
     tpl: Template
     ctx: TemplateContext
-    locals: [TemplateField]
+    mut sc: TemplateScratch
     fname: str
     move val: TemplateValue
     arg_start: u32
     arg_len: u32
-    mut tmp: std.bytes.Bytes
 ) -> TemplateValue fails { TemplateError } {
     if fname == "upper_first" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         .Str { v: upper_first_str(s) }
     } else if fname == "lower" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         .Str { v: lower_str(s) }
     } else if fname == "upper" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         .Str { v: upper_str(s) }
     } else if fname == "trim" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         .Str { v: s.trim() }
     } else if fname == "length" {
         let len: i64 = match val {
@@ -1702,26 +3012,26 @@ priv fn apply_filter(
     } else if fname == "default" {
         match val {
             .Null => match find_filter_arg(tpl, arg_start, arg_len, "value", 0) {
-                .Some(ae) => eval_expr(tpl, ctx, locals, ae, mut tmp)?
+                .Some(ae) => eval_expr(tpl, ctx, mut sc, ae)?
                 .None => .Null
             }
             _ => move val
         }
     } else if fname == "replace" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         let from_s: str = match find_filter_arg(tpl, arg_start, arg_len, "from", 0) {
-            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, mut sc, ae)?, mut sc.tmp_bytes)?
             .None => ""
         }
         let to_s: str = match find_filter_arg(tpl, arg_start, arg_len, "to", 1) {
-            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, mut sc, ae)?, mut sc.tmp_bytes)?
             .None => ""
         }
         .Str { v: s.replace(from_s, to_s) }
     } else if fname == "split" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         let pat_s: str = match find_filter_arg(tpl, arg_start, arg_len, "pat", 0) {
-            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, mut sc, ae)?, mut sc.tmp_bytes)?
             .None => ""
         }
         let parts: Vec<str> = s.split(pat_s)
@@ -1732,18 +3042,18 @@ priv fn apply_filter(
         .List { items: move out }
     } else if fname == "join" {
         let sep_s: str = match find_filter_arg(tpl, arg_start, arg_len, "sep", 0) {
-            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, mut sc, ae)?, mut sc.tmp_bytes)?
             .None => ""
         }
         match val {
             .List { items } => {
                 let parts: Vec<str> = Vec.with_capacity<str>(items.len())
                 for i in 0..items.len() {
-                    parts.push(value_to_str(items[i], mut tmp)?)
+                    parts.push(value_to_str(items[i], mut sc.tmp_bytes)?)
                 }
                 .Str { v: std.text.join(parts, sep_s) }
             }
-            _ => .Str { v: value_to_str(val, mut tmp)? }
+            _ => .Str { v: value_to_str(val, mut sc.tmp_bytes)? }
         }
     } else if fname == "reverse" {
         match move val {
@@ -1775,7 +3085,7 @@ priv fn apply_filter(
         }
     } else if fname == "sort" {
         let attr_opt: Option<str> = match find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) {
-            .Some(ae) => .Some(value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?)
+            .Some(ae) => .Some(value_to_str(eval_expr(tpl, ctx, mut sc, ae)?, mut sc.tmp_bytes)?)
             .None => .None
         }
         match move val {
@@ -1789,9 +3099,9 @@ priv fn apply_filter(
         let .Some(attr_e) = find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) else {
             return move val
         }
-        let attr: str = value_to_str(eval_expr(tpl, ctx, locals, attr_e, mut tmp)?, mut tmp)?
+        let attr: str = value_to_str(eval_expr(tpl, ctx, mut sc, attr_e)?, mut sc.tmp_bytes)?
         let want_opt: Option<TemplateValue> = match find_filter_arg(tpl, arg_start, arg_len, "value", 1) {
-            .Some(ve) => .Some(eval_expr(tpl, ctx, locals, ve, mut tmp)?)
+            .Some(ve) => .Some(eval_expr(tpl, ctx, mut sc, ve)?)
             .None => .None
         }
         match val {
@@ -1817,7 +3127,7 @@ priv fn apply_filter(
         let .Some(attr_e) = find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) else {
             fail TemplateError { message: "filter 'group_by' requires 'attribute' argument" }
         }
-        let attr: str = value_to_str(eval_expr(tpl, ctx, locals, attr_e, mut tmp)?, mut tmp)?
+        let attr: str = value_to_str(eval_expr(tpl, ctx, mut sc, attr_e)?, mut sc.tmp_bytes)?
         match val {
             .List { items } => {
                 let groups: Vec<TemplateValue> = []
@@ -1825,7 +3135,7 @@ priv fn apply_filter(
                     let gkey_opt: Option<str> = match items[i].get_field(attr) {
                         .Some(.Str { v }) => .Some(v.clone())
                         .Some(.Null) => .None
-                        .Some(fv) => .Some(value_to_str(fv, mut tmp)?)
+                        .Some(fv) => .Some(value_to_str(fv, mut sc.tmp_bytes)?)
                         .None => .None
                     }
                     let .Some(gkey) = gkey_opt else {
@@ -1871,32 +3181,32 @@ priv fn apply_filter(
         }
     } else if fname == "date" {
         let fmt: str = match find_filter_arg(tpl, arg_start, arg_len, "format", 0) {
-            .Some(fe) => value_to_str(eval_expr(tpl, ctx, locals, fe, mut tmp)?, mut tmp)?
+            .Some(fe) => value_to_str(eval_expr(tpl, ctx, mut sc, fe)?, mut sc.tmp_bytes)?
             .None => "%Y-%m-%d"
         }
         let secs: i64 = match val {
             .Int { v } => v
             _ => fail TemplateError { message: "filter 'date' requires an integer Unix timestamp" }
         }
-        tmp.clear()
-        push_utc_date_fmt_into(secs, fmt, mut tmp)
+        sc.tmp_bytes.clear()
+        push_utc_date_fmt_into(secs, fmt, mut sc.tmp_bytes)
         let formatted: str = try {
-            tmp.to_str()?
+            sc.tmp_bytes.to_str()?
         } catch {
             std.Malformed { .. } => fail TemplateError { message: "formatted date produced invalid UTF-8" }
         }
         .Str { v: formatted }
     } else if fname == "truncate" {
-        let s: str = value_to_str(val, mut tmp)?
+        let s: str = value_to_str(val, mut sc.tmp_bytes)?
         let max_len: u64 = match find_filter_arg(tpl, arg_start, arg_len, "length", 0) {
-            .Some(le) => match eval_expr(tpl, ctx, locals, le, mut tmp)? {
+            .Some(le) => match eval_expr(tpl, ctx, mut sc, le)? {
                 .Int { v } => if v < 0 { 0 } else { v.to_u64() }
                 _ => 255
             }
             .None => 255
         }
         let end_s: str = match find_filter_arg(tpl, arg_start, arg_len, "end", 1) {
-            .Some(ee) => value_to_str(eval_expr(tpl, ctx, locals, ee, mut tmp)?, mut tmp)?
+            .Some(ee) => value_to_str(eval_expr(tpl, ctx, mut sc, ee)?, mut sc.tmp_bytes)?
             .None => "…"
         }
         if std.text.char_count(s) <= max_len {
@@ -1947,8 +3257,38 @@ priv fn push_trimmed_lines_into(raw: [u8], mut out: std.bytes.Bytes) {
     }
 }
 
+priv fn push_cap_or_out(
+    tpl: Template
+    ctx: TemplateContext
+    mut sc: TemplateScratch
+    expr_idx: u32
+    writing_capture: bool
+    mut out: std.bytes.Bytes
+) -> () fails { TemplateError } {
+    let tmp_out: std.bytes.Bytes = std.mem.replace(mut sc.tmp_bytes, std.bytes.Bytes.new())
+    tmp_out.clear()
+    let eval_res: Result<(), TemplateError> = try eval_expr_into_out(tpl, ctx, mut sc, expr_idx, mut tmp_out)
+    match move eval_res {
+        .Ok(_) => {
+            if writing_capture {
+                sc.cap_bytes.push_bytes(tmp_out.view_of())
+            } else if tpl.trim_lines {
+                sc.raw_buf.push_bytes(tmp_out.view_of())
+            } else {
+                out.push_bytes(tmp_out.view_of())
+            }
+            sc.tmp_bytes = move tmp_out
+        }
+        .Err(e) => {
+            sc.tmp_bytes = move tmp_out
+            fail e
+        }
+    }
+}
+
 /// Renders a precompiled `Template` into reusable `out` using reusable `scratch`.
-/// Zero-allocation on fast variable/text/if paths when `out` and `scratch` are pre-sized.
+/// Zero-allocation across simple, `DEFAULT_PR_BODY_TEMPLATE`, and `default_changelog_body()`
+/// templates when `out` and `scratch` are pre-warmed.
 pub fn render_into(
     tpl: Template
     ctx: TemplateContext
@@ -1956,10 +3296,8 @@ pub fn render_into(
     mut scratch: TemplateScratch
 ) -> () fails { TemplateError } {
     scratch.clear()
-    let capture_stack: Vec<std.bytes.Bytes> = []
-    let writing_capture: bool = false
+    let loop_str_idx: u32 = find_string_idx(tpl, "loop")
 
-    // Push root sequence using sentinel if root_nodes is contiguous (always true after compile).
     if !tpl.root_nodes.is_empty() {
         let r0: u32 = tpl.root_nodes[0]
         let rend: u32 = r0 + tpl.root_nodes.len().to_u32()
@@ -1969,93 +3307,179 @@ pub fn render_into(
             end: rend
             pos: r0
             scope_mark: 0
-            iter_items: []
             iter_idx: 0
+            iter_total: 0
             key_name: NO_NODE
             val_name: NO_NODE
+            loop_name: loop_str_idx
             set_name: NO_NODE
+            aux: 0
         })
     }
 
     while !scratch.frames.is_empty() {
         let top_idx: u64 = scratch.frames.len() - 1
         let fkind: u8 = scratch.frames[top_idx].kind
+
         if fkind == FRAME_SET {
             let set_name_idx: u32 = scratch.frames[top_idx].set_name
-            let mark: u64 = scratch.frames[top_idx].scope_mark.to_u64()
-            match (try scratch.frames.pop()) {
-                .Ok(_) => ()
-                .Err(NotFound) => break
+            let loc_mark: u64 = scratch.frames[top_idx].scope_mark.to_u64()
+            pop_frames_to(mut scratch, top_idx)
+            pop_locals_to(mut scratch, loc_mark)
+            let cap_start: u32 = match (try scratch.cap_marks.pop()) {
+                .Ok(v) => v
+                .Err(NotFound) => 0
             }
-            while scratch.locals.len() > mark {
-                match (try scratch.locals.pop()) {
-                    .Ok(_) => ()
-                    .Err(NotFound) => break
-                }
-            }
-            let captured_buf: std.bytes.Bytes = try {
-                capture_stack.pop()?
-            } catch {
-                NotFound => std.bytes.Bytes.new()
-            }
-            writing_capture = !capture_stack.is_empty()
-            let captured_str: str = try {
-                captured_buf.to_str()?
-            } catch {
-                std.Malformed { .. } => fail TemplateError { message: "captured set block produced invalid UTF-8" }
-            }
-            let name: str = tpl.strings[set_name_idx.to_u64()].clone()
-            scratch.locals.push(TemplateField { key: name, value: .Str { v: captured_str } })
+            let cap_end: u32 = scratch.cap_bytes.len().to_u32()
+            scratch.locals.push(ScratchLocal {
+                name_idx: set_name_idx
+                val: ValRef { kind: REF_CAP_SLICE, a: cap_start, b: cap_end - cap_start, i: 0 }
+            })
             continue
         }
-        if fkind == FRAME_FOR {
-            let next_i: u64 = scratch.frames[top_idx].iter_idx
-            let total: u64 = scratch.frames[top_idx].iter_items.len()
-            let mark: u64 = scratch.frames[top_idx].scope_mark.to_u64()
-            while scratch.locals.len() > mark {
-                match (try scratch.locals.pop()) {
-                    .Ok(_) => ()
-                    .Err(NotFound) => break
-                }
-            }
+
+        if fkind == FRAME_FOR_CTX_LIST
+            || fkind == FRAME_FOR_GROUPS
+            || fkind == FRAME_FOR_GROUP_ITEMS
+            || fkind == FRAME_FOR_TEMP_LIST
+        {
+            let next_i: u32 = scratch.frames[top_idx].iter_idx
+            let total: u32 = scratch.frames[top_idx].iter_total
+            let loc_mark: u64 = scratch.frames[top_idx].scope_mark.to_u64()
+            pop_locals_to(mut scratch, loc_mark)
+
             if next_i >= total {
-                match (try scratch.frames.pop()) {
-                    .Ok(_) => ()
-                    .Err(NotFound) => break
-                }
+                pop_frames_to(mut scratch, top_idx)
                 continue
             }
             let b_start: u32 = scratch.frames[top_idx].start
             let b_end: u32 = scratch.frames[top_idx].end
             let key_idx: u32 = scratch.frames[top_idx].key_name
             let val_idx: u32 = scratch.frames[top_idx].val_name
+            let loop_idx_s: u32 = scratch.frames[top_idx].loop_name
+            let aux: u32 = scratch.frames[top_idx].aux
             scratch.frames[top_idx].iter_idx = next_i + 1
 
-            let item_clone: TemplateValue = clone_value(scratch.frames[top_idx].iter_items[next_i])
-            if key_idx != NO_NODE {
-                let kname: str = tpl.strings[key_idx.to_u64()].clone()
-                let vname: str = tpl.strings[val_idx.to_u64()].clone()
-                match move item_clone {
-                    .Pair { key, items } => {
-                        scratch.locals.push(TemplateField { key: kname, value: .Str { v: key } })
-                        scratch.locals.push(TemplateField { key: vname, value: .List { items: move items } })
+            if fkind == FRAME_FOR_CTX_LIST {
+                let elem_node: u32 = ctx.flat_items[(aux + next_i).to_u64()]
+                let elem_fv: FlatVal = ctx.flat_nodes[elem_node.to_u64()]
+                if elem_fv.tag == FTAG_PAIR && key_idx != NO_NODE {
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: key_idx
+                        val: ValRef { kind: REF_CTX_STR_SLICE, a: elem_fv.a, b: elem_fv.b, i: 0 }
+                    })
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: val_idx
+                        val: ValRef { kind: REF_CTX_ITEM_SLICE, a: elem_fv.c, b: elem_fv.i.to_u32(), i: 0 }
+                    })
+                } else {
+                    if key_idx != NO_NODE {
+                        scratch.locals.push(ScratchLocal {
+                            name_idx: key_idx
+                            val: ValRef { kind: REF_INT_LIT, a: 0, b: 0, i: next_i.to_i64() }
+                        })
                     }
-                    other => {
-                        scratch.locals.push(TemplateField { key: kname, value: .Int { v: next_i.to_i64() } })
-                        scratch.locals.push(TemplateField { key: vname, value: move other })
-                    }
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: val_idx
+                        val: ValRef { kind: REF_CTX_NODE, a: elem_node, b: 0, i: 0 }
+                    })
                 }
+            } else if fkind == FRAME_FOR_GROUPS {
+                let g_idx: u32 = scratch.group_order[next_i.to_u64()]
+                if key_idx != NO_NODE {
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: key_idx
+                        val: ValRef { kind: REF_GROUP_KEY, a: g_idx, b: 0, i: 0 }
+                    })
+                }
+                scratch.locals.push(ScratchLocal {
+                    name_idx: val_idx
+                    val: ValRef { kind: REF_GROUP_LIST, a: g_idx, b: 0, i: 0 }
+                })
+            } else if fkind == FRAME_FOR_GROUP_ITEMS {
+                // `pos` holds the current linked-list node index in `group_member_item/next`
+                let node_idx: u32 = scratch.frames[top_idx].pos
+                if node_idx == NO_NODE {
+                    pop_frames_to(mut scratch, top_idx)
+                    continue
+                }
+                let item_node: u32 = scratch.group_member_item[node_idx.to_u64()]
+                scratch.frames[top_idx].pos = scratch.group_member_next[node_idx.to_u64()]
+                if key_idx != NO_NODE {
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: key_idx
+                        val: ValRef { kind: REF_INT_LIT, a: 0, b: 0, i: next_i.to_i64() }
+                    })
+                }
+                scratch.locals.push(ScratchLocal {
+                    name_idx: val_idx
+                    val: ValRef { kind: REF_CTX_NODE, a: item_node, b: 0, i: 0 }
+                })
             } else {
-                let vname: str = tpl.strings[val_idx.to_u64()].clone()
-                scratch.locals.push(TemplateField { key: vname, value: move item_clone })
+                // FRAME_FOR_TEMP_LIST
+                let is_pair: bool = if aux.to_u64() < scratch.temp_vals.len() {
+                    match scratch.temp_vals[aux.to_u64()] {
+                        .List { items } => {
+                            if next_i.to_u64() < items.len() {
+                                match items[next_i.to_u64()] {
+                                    .Pair { .. } => true
+                                    _ => false
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false
+                    }
+                } else {
+                    false
+                }
+                if is_pair && key_idx != NO_NODE {
+                    let (pk, pv): (TemplateValue, TemplateValue) = match scratch.temp_vals[aux.to_u64()] {
+                        .List { items } => match items[next_i.to_u64()] {
+                            .Pair { key, items: pitems } => {
+                                let copied_items: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(pitems.len())
+                                for pi in 0..pitems.len() {
+                                    copied_items.push(clone_value(pitems[pi]))
+                                }
+                                (.Str { v: key.clone() }, .List { items: move copied_items })
+                            }
+                            _ => (.Null, .Null)
+                        }
+                        _ => (.Null, .Null)
+                    }
+                    let ktidx: u32 = scratch.temp_vals.len().to_u32()
+                    scratch.temp_vals.push(move pk)
+                    let vtidx: u32 = scratch.temp_vals.len().to_u32()
+                    scratch.temp_vals.push(move pv)
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: key_idx
+                        val: ValRef { kind: REF_TEMP, a: ktidx, b: 0, i: 0 }
+                    })
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: val_idx
+                        val: ValRef { kind: REF_TEMP, a: vtidx, b: 0, i: 0 }
+                    })
+                } else {
+                    if key_idx != NO_NODE {
+                        scratch.locals.push(ScratchLocal {
+                            name_idx: key_idx
+                            val: ValRef { kind: REF_INT_LIT, a: 0, b: 0, i: next_i.to_i64() }
+                        })
+                    }
+                    scratch.locals.push(ScratchLocal {
+                        name_idx: val_idx
+                        val: ValRef { kind: REF_TEMP_LIST_ITEM, a: aux, b: next_i, i: 0 }
+                    })
+                }
             }
-            // Push `loop` helper object
-            let loop_obj: TemplateValue = .Object { fields: [] }
-            loop_obj.object_set("index", .Int { v: (next_i + 1).to_i64() })
-            loop_obj.object_set("index0", .Int { v: next_i.to_i64() })
-            loop_obj.object_set("first", .Bool { v: next_i == 0 })
-            loop_obj.object_set("last", .Bool { v: next_i + 1 == total })
-            scratch.locals.push(TemplateField { key: "loop", value: move loop_obj })
+
+            if loop_idx_s != NO_NODE {
+                scratch.locals.push(ScratchLocal {
+                    name_idx: loop_idx_s
+                    val: ValRef { kind: REF_LOOP, a: top_idx.to_u32(), b: 0, i: 0 }
+                })
+            }
 
             if b_end > b_start {
                 scratch.frames.push(EvalFrame {
@@ -2064,11 +3488,13 @@ pub fn render_into(
                     end: b_end
                     pos: b_start
                     scope_mark: scratch.locals.len().to_u32()
-                    iter_items: []
                     iter_idx: 0
+                    iter_total: 0
                     key_name: NO_NODE
                     val_name: NO_NODE
+                    loop_name: loop_idx_s
                     set_name: NO_NODE
+                    aux: 0
                 })
             }
             continue
@@ -2078,19 +3504,16 @@ pub fn render_into(
         let cur_pos: u32 = scratch.frames[top_idx].pos
         let cur_end: u32 = scratch.frames[top_idx].end
         if cur_pos >= cur_end {
-            match (try scratch.frames.pop()) {
-                .Ok(_) => ()
-                .Err(NotFound) => break
-            }
+            pop_frames_to(mut scratch, top_idx)
             continue
         }
         scratch.frames[top_idx].pos = cur_pos + 1
+        let writing_capture: bool = !scratch.cap_marks.is_empty()
 
         match tpl.nodes[cur_pos.to_u64()] {
             .Text { str_idx } => {
                 if writing_capture {
-                    let ctop: u64 = capture_stack.len() - 1
-                    capture_stack[ctop].push_str(tpl.strings[str_idx.to_u64()])
+                    scratch.cap_bytes.push_str(tpl.strings[str_idx.to_u64()])
                 } else if tpl.trim_lines {
                     scratch.raw_buf.push_str(tpl.strings[str_idx.to_u64()])
                 } else {
@@ -2098,17 +3521,10 @@ pub fn render_into(
                 }
             }
             .Output { expr_idx } => {
-                if writing_capture {
-                    let ctop: u64 = capture_stack.len() - 1
-                    let _ = eval_expr_into_fast(tpl, ctx, scratch.locals.view_of(), expr_idx, mut capture_stack[ctop], mut scratch.tmp_bytes)?
-                } else if tpl.trim_lines {
-                    let _ = eval_expr_into_fast(tpl, ctx, scratch.locals.view_of(), expr_idx, mut scratch.raw_buf, mut scratch.tmp_bytes)?
-                } else {
-                    let _ = eval_expr_into_fast(tpl, ctx, scratch.locals.view_of(), expr_idx, mut out, mut scratch.tmp_bytes)?
-                }
+                push_cap_or_out(tpl, ctx, mut scratch, expr_idx, writing_capture, mut out)?
             }
             .If { cond_idx, then_start, then_len, else_start, else_len } => {
-                let cond_ok: bool = eval_expr_truthy(tpl, ctx, scratch.locals.view_of(), cond_idx, mut scratch.tmp_bytes)?
+                let cond_ok: bool = eval_expr_truthy_fast(tpl, ctx, mut scratch, cond_idx)?
                 let b_start: u32 = if cond_ok { then_start } else { else_start }
                 let b_len: u32 = if cond_ok { then_len } else { else_len }
                 if b_len > 0 {
@@ -2118,63 +3534,197 @@ pub fn render_into(
                         end: b_start + b_len
                         pos: b_start
                         scope_mark: scratch.locals.len().to_u32()
-                        iter_items: []
                         iter_idx: 0
+                        iter_total: 0
                         key_name: NO_NODE
                         val_name: NO_NODE
+                        loop_name: loop_str_idx
                         set_name: NO_NODE
+                        aux: 0
                     })
                 }
             }
             .For { key_idx, val_idx, iter_idx, body_start, body_len } => {
-                let iter_val: TemplateValue = eval_expr(tpl, ctx, scratch.locals.view_of(), iter_idx, mut scratch.tmp_bytes)?
-                let items: Vec<TemplateValue> = match move iter_val {
-                    .List { items: xs } => move xs
-                    .Object { fields } => {
-                        let pairs: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(fields.len())
-                        for i in 0..fields.len() {
-                            let v_list: Vec<TemplateValue> = []
-                            v_list.push(clone_value(fields[i].value))
-                            pairs.push(.Pair { key: fields[i].key.clone(), items: move v_list })
-                        }
-                        move pairs
-                    }
-                    _ => []
+                if body_len == 0 {
+                    continue
                 }
-                if !items.is_empty() && body_len > 0 {
-                    scratch.frames.push(EvalFrame {
-                        kind: FRAME_FOR
-                        start: body_start
-                        end: body_start + body_len
-                        pos: body_start
-                        scope_mark: scratch.locals.len().to_u32()
-                        iter_items: move items
-                        iter_idx: 0
-                        key_name: key_idx
-                        val_name: val_idx
-                        set_name: NO_NODE
-                    })
+                let handled_zero_alloc: bool = false
+                // Fast path 1: `expr | group_by(attribute="...")` over flat ctx list
+                match tpl.exprs[iter_idx.to_u64()] {
+                    .Filter { target, name_idx, arg_start, arg_len } => {
+                        if tpl.strings[name_idx.to_u64()] == "group_by" {
+                            match find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) {
+                                .Some(attr_e) => match tpl.exprs[attr_e.to_u64()] {
+                                    .StrLit { str_idx: attr_str_idx } => {
+                                        match try_eval_simple_ref(tpl, ctx, mut scratch, target) {
+                                            .Some(src_ref) => {
+                                                if src_ref.kind == REF_CTX_NODE
+                                                    && build_groups_zero_alloc(tpl, ctx, src_ref.a, attr_str_idx, mut scratch)
+                                                {
+                                                    handled_zero_alloc = true
+                                                    let gcount: u32 = scratch.group_order.len().to_u32()
+                                                    if gcount > 0 {
+                                                        scratch.frames.push(EvalFrame {
+                                                            kind: FRAME_FOR_GROUPS
+                                                            start: body_start
+                                                            end: body_start + body_len
+                                                            pos: 0
+                                                            scope_mark: scratch.locals.len().to_u32()
+                                                            iter_idx: 0
+                                                            iter_total: gcount
+                                                            key_name: key_idx
+                                                            val_name: val_idx
+                                                            loop_name: loop_str_idx
+                                                            set_name: NO_NODE
+                                                            aux: 0
+                                                        })
+                                                    }
+                                                }
+                                            }
+                                            .None => ()
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                                .None => ()
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+                // Fast path 2: plain flat ctx list, ctx item slice, or group member list
+                if !handled_zero_alloc {
+                    match try_eval_simple_ref(tpl, ctx, mut scratch, iter_idx) {
+                        .Some(vr) => {
+                            if vr.kind == REF_GROUP_LIST {
+                                handled_zero_alloc = true
+                                if vr.a.to_u64() < scratch.groups.len() {
+                                    let g: GroupEntry = scratch.groups[vr.a.to_u64()]
+                                    if g.count > 0 {
+                                        scratch.frames.push(EvalFrame {
+                                            kind: FRAME_FOR_GROUP_ITEMS
+                                            start: body_start
+                                            end: body_start + body_len
+                                            pos: g.head_node
+                                            scope_mark: scratch.locals.len().to_u32()
+                                            iter_idx: 0
+                                            iter_total: g.count
+                                            key_name: key_idx
+                                            val_name: val_idx
+                                            loop_name: loop_str_idx
+                                            set_name: NO_NODE
+                                            aux: vr.a
+                                        })
+                                    }
+                                }
+                            } else if vr.kind == REF_CTX_ITEM_SLICE {
+                                handled_zero_alloc = true
+                                if vr.b > 0 {
+                                    scratch.frames.push(EvalFrame {
+                                        kind: FRAME_FOR_CTX_LIST
+                                        start: body_start
+                                        end: body_start + body_len
+                                        pos: 0
+                                        scope_mark: scratch.locals.len().to_u32()
+                                        iter_idx: 0
+                                        iter_total: vr.b
+                                        key_name: key_idx
+                                        val_name: val_idx
+                                        loop_name: loop_str_idx
+                                        set_name: NO_NODE
+                                        aux: vr.a
+                                    })
+                                }
+                            } else if vr.kind == REF_CTX_NODE && vr.a != NO_NODE && vr.a.to_u64() < ctx.flat_nodes.len() {
+                                let fv: FlatVal = ctx.flat_nodes[vr.a.to_u64()]
+                                if fv.tag == FTAG_LIST {
+                                    handled_zero_alloc = true
+                                    if fv.b > 0 {
+                                        scratch.frames.push(EvalFrame {
+                                            kind: FRAME_FOR_CTX_LIST
+                                            start: body_start
+                                            end: body_start + body_len
+                                            pos: 0
+                                            scope_mark: scratch.locals.len().to_u32()
+                                            iter_idx: 0
+                                            iter_total: fv.b
+                                            key_name: key_idx
+                                            val_name: val_idx
+                                            loop_name: loop_str_idx
+                                            set_name: NO_NODE
+                                            aux: fv.a
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                // Fallback: materialized list/object (arbitrary filter chains, e.g. `filter(...) | group_by(...)`)
+                if !handled_zero_alloc {
+                    let iter_val: TemplateValue = eval_expr(tpl, ctx, mut scratch, iter_idx)?
+                    let list_val: TemplateValue = match move iter_val {
+                        .List { items: xs } => .List { items: move xs }
+                        .Object { fields } => {
+                            let pairs: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(fields.len())
+                            for i in 0..fields.len() {
+                                let v_list: Vec<TemplateValue> = []
+                                v_list.push(clone_value(fields[i].value))
+                                pairs.push(.Pair { key: fields[i].key.clone(), items: move v_list })
+                            }
+                            .List { items: move pairs }
+                        }
+                        _ => .List { items: [] }
+                    }
+                    let count: u32 = match list_val {
+                        .List { items } => items.len().to_u32()
+                        _ => 0
+                    }
+                    if count > 0 {
+                        let tidx: u32 = scratch.temp_vals.len().to_u32()
+                        scratch.temp_vals.push(move list_val)
+                        scratch.frames.push(EvalFrame {
+                            kind: FRAME_FOR_TEMP_LIST
+                            start: body_start
+                            end: body_start + body_len
+                            pos: 0
+                            scope_mark: scratch.locals.len().to_u32()
+                            iter_idx: 0
+                            iter_total: count
+                            key_name: key_idx
+                            val_name: val_idx
+                            loop_name: loop_str_idx
+                            set_name: NO_NODE
+                            aux: tidx
+                        })
+                    }
                 }
             }
             .SetExpr { name_idx, expr_idx } => {
-                let val: TemplateValue = eval_expr(tpl, ctx, scratch.locals.view_of(), expr_idx, mut scratch.tmp_bytes)?
-                let name: str = tpl.strings[name_idx.to_u64()].clone()
-                scratch.locals.push(TemplateField { key: name, value: move val })
+                let val: TemplateValue = eval_expr(tpl, ctx, mut scratch, expr_idx)?
+                let tidx: u32 = scratch.temp_vals.len().to_u32()
+                scratch.temp_vals.push(move val)
+                scratch.locals.push(ScratchLocal {
+                    name_idx: name_idx
+                    val: ValRef { kind: REF_TEMP, a: tidx, b: 0, i: 0 }
+                })
             }
             .SetBlock { name_idx, body_start, body_len } => {
-                capture_stack.push(std.bytes.Bytes.with_capacity(64))
-                writing_capture = true
+                scratch.cap_marks.push(scratch.cap_bytes.len().to_u32())
                 scratch.frames.push(EvalFrame {
                     kind: FRAME_SET
                     start: 0
                     end: 0
                     pos: 0
                     scope_mark: scratch.locals.len().to_u32()
-                    iter_items: []
                     iter_idx: 0
+                    iter_total: 0
                     key_name: NO_NODE
                     val_name: NO_NODE
+                    loop_name: loop_str_idx
                     set_name: name_idx
+                    aux: 0
                 })
                 if body_len > 0 {
                     scratch.frames.push(EvalFrame {
@@ -2183,11 +3733,13 @@ pub fn render_into(
                         end: body_start + body_len
                         pos: body_start
                         scope_mark: scratch.locals.len().to_u32()
-                        iter_items: []
                         iter_idx: 0
+                        iter_total: 0
                         key_name: NO_NODE
                         val_name: NO_NODE
+                        loop_name: loop_str_idx
                         set_name: NO_NODE
+                        aux: 0
                     })
                 }
             }

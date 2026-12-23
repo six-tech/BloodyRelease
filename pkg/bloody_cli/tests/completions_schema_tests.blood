@@ -1,0 +1,171 @@
+// Tests for shell completions, JSON Schema generation, workspace metadata, and release-artifact URL rules.
+// Covers upstream completion_test.rs (1), generate_schema.rs (2), workspace_metadata.rs (1), download.rs (7), plus Blood schema/completion invariants.
+namespace bloody_cli_tests
+
+test "completions: 01 bash zsh and fish scripts include all 8 subcommands" {
+    let shells: Vec<cli.Shell> = [cli.Shell.Bash, cli.Shell.Zsh, cli.Shell.Fish]
+    let expected: Vec<str> = [
+        "update"
+        "release-pr"
+        "release"
+        "set-version"
+        "init"
+        "generate-completions"
+        "generate-schema"
+        "check-updates"
+    ]
+    for i in 0..shells.len() {
+        let script: str = bloody_cli.generate_completion_script(shells[i])
+        assert !script.is_empty()
+        assert script.contains("bloody-release")
+        for j in 0..expected.len() {
+            assert script.contains(expected[j])
+        }
+    }
+}
+
+test "completions: 02 parse_shell accepts valid names and rejects unknown" {
+    let b: cli.Shell = must_shell("bash")
+    let z: cli.Shell = must_shell("Zsh")
+    let f: cli.Shell = must_shell("fish")
+    assert b == cli.Shell.Bash
+    assert z == cli.Shell.Zsh
+    assert f == cli.Shell.Fish
+    let bad: Result<cli.Shell, bloody_core.cmd.CommandError> = try bloody_cli.parse_shell("powershell")
+    assert bad.is_err()
+}
+
+test "schema: 01 generated schema is valid JSON with draft 2020-12 and $id" {
+    let text: str = bloody_cli.generate_schema_json()
+    let id_val: str = must_json_str(text, "$$id")
+    let schema_val: str = must_json_str(text, "$$schema")
+    let title_val: str = must_json_str(text, "title")
+    assert id_val == bloody_cli.SCHEMA_ID
+    assert id_val.contains("six-tech/BloodyRelease")
+    assert schema_val.contains("2020-12")
+    assert title_val == "BloodyRelease Config"
+}
+
+test "schema: 02 schema documents Blood verify gates and all config sections" {
+    let text: str = bloody_cli.generate_schema_json()
+    assert text.contains("WorkspaceConfig")
+    assert text.contains("ChangelogConfig")
+    assert text.contains("PackageConfig")
+    assert text.contains("verify_check")
+    assert text.contains("verify_lint")
+    assert text.contains("verify_test")
+    assert text.contains("version_group")
+    assert text.contains("changelog_include")
+    assert text.contains("release_commits")
+    assert text.contains("custom_minor_increment_regex")
+    assert text.contains("custom_major_increment_regex")
+    assert text.contains("no_increment_regex")
+    assert !text.contains("semver_check")
+    assert !text.contains("cargo_publish")
+}
+
+test "schema: 03 write_schema_to_disk writes latest.json into Fs" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    let dest: Result<str, bloody_core.FsError> = provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+    } {
+        try bloody_cli.write_schema_to_disk(".schema", "latest.json")
+    }
+    match dest {
+        .Ok(path) => {
+            assert path == ".schema/latest.json"
+            let content: str = Shared.with_mutex(fs_data) { mut d =>
+                d.files.lookup(".schema/latest.json") ?? ""
+            }
+            assert content.contains(bloody_cli.SCHEMA_ID)
+        }
+        .Err(err) => assert false
+    }
+}
+
+test "schema: 04 schema matches fresh regeneration deterministically" {
+    let first: str = bloody_cli.generate_schema_json()
+    let second: str = bloody_cli.generate_schema_json()
+    assert first == second
+}
+
+test "workspace_metadata: 01 discovers repo workspace.blood and 5 capability-tiered packages" {
+    provide { std.sys.Host } {
+        let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+        let temp_root: str = std.sys.temp_dir()
+        let res: Result<bloody_core.WorkspaceGraph, bloody_core.BackendError> = provide {
+            bloody_core.Fs = bloody_host.Fs.SystemWithTemp(temp_root)
+            bloody_core.Clock = bloody_host.Clock.System
+            bloody_core.Process = bloody_host.Process.SystemWithEnv(move env_vars)
+            bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+        } {
+            provide { bloody_core.Git = bloody_host.Git.Hybrid } {
+                provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+                    try bloody_core.PackageBackend.discover("workspace.blood")
+                }
+            }
+        }
+        match move res {
+            .Ok(g) => {
+                assert g.len() == 5
+                assert g.find_id("bloody_core").is_some()
+                assert g.find_id("bloody_blood").is_some()
+                assert g.find_id("bloody_http").is_some()
+                assert g.find_id("bloody_host").is_some()
+                assert g.find_id("bloody_cli").is_some()
+                let order: Result<Vec<bloody_core.PackageId>, bloody_core.CycleError> = try bloody_core.compute_release_order(g)
+                assert order.is_ok()
+            }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "download_adapted: 01 single package release tag and link format" {
+    let url: bloody_core.RepoUrl = must_repo_url("https://github.com/six-tech/BloodyRelease")
+    assert url.git_release_link("v0.1.0", "v0.2.0") == "https://github.com/six-tech/BloodyRelease/compare/v0.1.0...v0.2.0"
+    assert url.git_release_link("v0.1.0", "v0.1.0") == "https://github.com/six-tech/BloodyRelease/releases/tag/v0.1.0"
+}
+
+test "download_adapted: 02 multi package tag name format" {
+    assert bloody_core.default_tag_name(true, "bloody_core", "0.2.0") == "bloody_core-v0.2.0"
+    assert bloody_core.default_tag_name(false, "bloody_core", "0.2.0") == "v0.2.0"
+}
+
+test "download_adapted: 03 extract_release_version handles bloody-release release-plz and v tags" {
+    assert bloody_cli.extract_release_version("bloody-release-v0.2.0") == .Some("0.2.0")
+    assert bloody_cli.extract_release_version("release-plz-v0.3.1") == .Some("0.3.1")
+    assert bloody_cli.extract_release_version("v1.0.0") == .Some("1.0.0")
+    assert bloody_cli.extract_release_version("nightly") == .None
+}
+
+test "download_adapted: 04 package discovery rejects nonexistent directory" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    let res: Result<bloody_core.WorkspaceGraph, bloody_core.BackendError> = provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+    } {
+        try bloody_blood.discover_workspace("does-not-exist")
+    }
+    assert res.is_err()
+}
+
+test "download_adapted: 05 git tag baseline lookup ignores unrelated package tags" {
+    let tags: Vec<str> = ["alpha-v1.0.0", "beta-v9.9.9", "alpha-v1.2.0", "not-a-tag"]
+    let latest: Option<(str, str)> = bloody_core.cmd.find_latest_version_tag(tags.view_of(), "alpha", true, .None)
+    assert latest == .Some(("alpha-v1.2.0", "1.2.0"))
+}
+
+test "download_adapted: 06 git tag baseline lookup honors custom tag template" {
+    let tags: Vec<str> = ["pkg/alpha/0.1.0", "pkg/alpha/0.3.0", "pkg/beta/9.0.0"]
+    let latest: Option<(str, str)> = bloody_core.cmd.find_latest_version_tag(tags.view_of(), "alpha", true, .Some("pkg/{{ package }}/{{ version }}"))
+    assert latest == .Some(("pkg/alpha/0.3.0", "0.3.0"))
+}
+
+test "download_adapted: 07 gitlab and gitea pr links use forge-specific paths" {
+    let gl: bloody_core.RepoUrl = must_repo_url("https://gitlab.com/org/proj")
+    let gt: bloody_core.RepoUrl = must_repo_url("https://gitea.example.com/org/proj")
+    assert gl.git_pr_link_for(.GitLab) == "https://gitlab.com/org/proj/-/merge_requests"
+    assert gt.git_pr_link_for(.Gitea) == "https://gitea.example.com/org/proj/pulls"
+}

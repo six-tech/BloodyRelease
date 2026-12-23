@@ -1,0 +1,266 @@
+// Zero-allocation steady-state @budget proofs for bloody_core hot paths (REQ-13).
+// Note: manifest_patch.plan_version_patch lives in bloody_blood (downstream of bloody_core)
+// and is proved @budget(max_heap_allocs: 0) in pkg/bloody_blood/tests/manifest_tests.blood
+// (zero_alloc_plan_version, zero_alloc_plan_git_dep).
+namespace bloody_core
+
+priv fn build_dag_edges(node_count: u64) -> Vec<DepEdge> {
+    let edges: Vec<DepEdge> = Vec.with_capacity<DepEdge>(node_count * 3)
+    for i in 1..node_count {
+        edges.push(DepEdge {
+            from: PackageId { raw: i.to_u32() }
+            to: PackageId { raw: (i - 1).to_u32() }
+            kind: .Workspace
+        })
+        if i >= 2 {
+            edges.push(DepEdge {
+                from: PackageId { raw: i.to_u32() }
+                to: PackageId { raw: (i / 2).to_u32() }
+                kind: .Workspace
+            })
+        }
+        if i >= 5 && i % 3 == 0 {
+            edges.push(DepEdge {
+                from: PackageId { raw: i.to_u32() }
+                to: PackageId { raw: (i - 5).to_u32() }
+                kind: .Path
+            })
+        }
+    }
+    edges
+}
+
+priv fn build_commit_obj(
+    group: str
+    scope: Option<str>
+    breaking: bool
+    message: str
+    include_link: bool
+) -> TemplateValue {
+    let obj: TemplateValue = .Object { fields: [] }
+    obj.object_set("group", .Str { v: group.clone() })
+    match scope {
+        .Some(s) => obj.object_set("scope", .Str { v: s.clone() })
+        .None => obj.object_set("scope", .Null)
+    }
+    obj.object_set("breaking", .Bool { v: breaking })
+    obj.object_set("message", .Str { v: message.clone() })
+    let links: Vec<TemplateValue> = []
+    if include_link {
+        let lobj: TemplateValue = .Object { fields: [] }
+        lobj.object_set("text", .Str { v: "#42" })
+        lobj.object_set("href", .Str { v: "https://github.com/six-tech/BloodyRelease/pull/42" })
+        links.push(move lobj)
+    }
+    obj.object_set("links", .List { items: move links })
+    obj
+}
+
+priv fn build_changelog_ctx() -> TemplateContext {
+    let commits: Vec<TemplateValue> = [
+        build_commit_obj("added", .Some("core"), false, "add zero-alloc span parser", true)
+        build_commit_obj("fixed", .None, false, "preserve CRLF endings in header", false)
+        build_commit_obj("changed", .Some("cli"), true, "rename config flag", true)
+    ]
+    let ctx: TemplateContext = TemplateContext.with_capacity(6)
+    ctx.insert_str("version", "0.2.0")
+    ctx.insert_str("package", "bloody_core")
+    ctx.insert_int("timestamp", 1766518410)
+    ctx.insert_str("release_link", "https://github.com/six-tech/BloodyRelease/compare/v0.1.0...v0.2.0")
+    ctx.insert("commits", .List { items: move commits })
+    ctx
+}
+
+priv fn build_pr_ctx() -> TemplateContext {
+    let info: ReleaseInfo = ReleaseInfo {
+        package: "bloody_core"
+        title: .Some("[0.2.0] - 2026-12-23")
+        changelog: .Some("### Added\n\n- *(core)* add zero-alloc span parser")
+        previous_version: .Some("0.1.0")
+        next_version: "0.2.0"
+        breaking_changes: .Some("renamed config flag")
+        semver_check: .Some("compatible")
+    }
+    let releases: Vec<TemplateValue> = [release_info_to_value(info)]
+    let ctx: TemplateContext = TemplateContext.with_capacity(2)
+    ctx.insert(RELEASES_VAR, .List { items: move releases })
+    ctx
+}
+
+// --- @budget(max_heap_allocs: 0) private test wrappers ---
+
+@budget(max_heap_allocs: 0)
+priv fn budget_parse_conventional(
+    feat_msg: [u8]
+    fix_msg: [u8]
+    breaking_msg: [u8]
+    footer_msg: [u8]
+) -> u64 {
+    let hits: u64 = 0u64
+    match parse_span(feat_msg) {
+        .Some(sp) => {
+            if sp.scope_span.is_some() && !sp.breaking && type_is_feat(feat_msg, sp) {
+                hits += 1
+            }
+        }
+        .None => ()
+    }
+    match parse_span(fix_msg) {
+        .Some(sp) => {
+            if sp.scope_span.is_none() && !sp.breaking {
+                hits += 1
+            }
+        }
+        .None => ()
+    }
+    match parse_span(breaking_msg) {
+        .Some(sp) => {
+            if sp.scope_span.is_some() && sp.breaking {
+                hits += 1
+            }
+        }
+        .None => ()
+    }
+    match parse_span(footer_msg) {
+        .Some(sp) => {
+            if sp.scope_span.is_some() && sp.breaking {
+                hits += 1
+            }
+        }
+        .None => ()
+    }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_compute_next(
+    current: semver.Version
+    commits: [str]
+    updater: VersionUpdater
+) -> semver.Version {
+    compute_next(current, commits, updater)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_changelog_scan(lf_doc: [u8], crlf_doc: [u8]) -> u64 {
+    let hits: u64 = 0u64
+    if parse_header_span(lf_doc).is_some() {
+        hits += 1
+    }
+    if last_release_span(lf_doc).is_some() {
+        hits += 1
+    }
+    if parse_header_span(crlf_doc).is_some() {
+        hits += 1
+    }
+    if last_release_span(crlf_doc).is_some() {
+        hits += 1
+    }
+    hits
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_topo_sort_50(
+    node_count: u64
+    edges: [DepEdge]
+    mut scratch: TopoScratch
+    mut out: Vec<PackageId>
+) -> u64 fails { CycleError } {
+    topo_sort_into(node_count, edges, mut scratch, mut out)?
+    out.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_render_into(
+    tpl: Template
+    ctx: TemplateContext
+    mut out: std.bytes.Bytes
+    mut scratch: TemplateScratch
+) -> u64 fails { TemplateError } {
+    out.clear()
+    render_into(tpl, ctx, mut out, mut scratch)?
+    out.len()
+}
+
+// --- Release tests enforcing 0 steady-state heap allocations ---
+
+test "budget: conventional.parse_span allocates zero heap bytes" {
+    let feat_msg: str = "feat(parser): support scoped commits"
+    let fix_msg: str = "fix: preserve trailing newline"
+    let breaking_msg: str = "feat(api)!: switch to indexed graph"
+    let footer_msg: str = "refactor(core): drop legacy map\r\n\r\nDetails here.\r\n\r\nBREAKING CHANGE: API signature updated"
+    let hits: u64 = budget_parse_conventional(feat_msg, fix_msg, breaking_msg, footer_msg)
+    assert hits == 4
+}
+
+test "budget: next_version.compute_next normal bump allocates zero heap bytes" {
+    let v: semver.Version = semver.Version { major: 1, minor: 2, patch: 3 }
+    let commits: Vec<str> = ["chore: tidy", "fix(core): edge case", "feat(cli): add flag"]
+    let u: VersionUpdater = VersionUpdater.new()
+    let next_v: semver.Version = budget_compute_next(v, commits.view_of(), u)
+    assert next_v == semver.Version { major: 1, minor: 3, patch: 0 }
+}
+
+test "budget: next_version.compute_next 0.x bump allocates zero heap bytes" {
+    let v: semver.Version = semver.Version { major: 0, minor: 2, patch: 3 }
+    let commits: Vec<str> = ["chore: tidy", "feat(core): add scanner", "feat(cli)!: tighten config"]
+    let u: VersionUpdater = VersionUpdater.new()
+    let next_v: semver.Version = budget_compute_next(v, commits.view_of(), u)
+    assert next_v == semver.Version { major: 0, minor: 3, patch: 0 }
+}
+
+test "budget: next_version.compute_next prerelease bump allocates zero heap bytes" {
+    let v: semver.Version = semver.Version.parse("1.0.0-alpha.2")?
+    let commits: Vec<str> = ["fix: correct typo", "feat!: change behavior"]
+    let u: VersionUpdater = VersionUpdater.new()
+    let next_v: semver.Version = budget_compute_next(v, commits.view_of(), u)
+    assert next_v == semver.Version.parse("1.0.0-alpha.3")?
+}
+
+test "budget: changelog_parser spans allocate zero heap bytes on LF and CRLF" {
+    let lf_doc: str = "# Changelog\n\nAll notable changes.\n\n## [Unreleased]\n\n## [0.2.0] - 2026-12-23\n\n### Added\n- fast scan\n\n## [0.1.0] - 2026-11-01\n\n### Added\n- initial\n"
+    let crlf_doc: str = "# Changelog\r\n\r\nAll notable changes.\r\n\r\n## [Unreleased]\r\n\r\n## [0.2.0] - 2026-12-23\r\n\r\n### Added\r\n- fast scan\r\n\r\n## [0.1.0] - 2026-11-01\r\n\r\n### Added\r\n- initial\r\n"
+    let hits: u64 = budget_changelog_scan(lf_doc, crlf_doc)
+    assert hits == 4
+}
+
+test "budget: release_order.topo_sort_into 50-package DAG allocates zero heap bytes" {
+    let node_count: u64 = 50
+    let edges: Vec<DepEdge> = build_dag_edges(node_count)
+    let scratch: TopoScratch = TopoScratch.with_capacity(node_count, edges.len())
+    let out: Vec<PackageId> = Vec.with_capacity<PackageId>(node_count)
+    // Pre-warm scratch buffers outside the budgeted call.
+    topo_sort_into(node_count, edges.view_of(), mut scratch, mut out)?
+    let sorted_len: u64 = budget_topo_sort_50(node_count, edges.view_of(), mut scratch, mut out)?
+    assert sorted_len == 50
+}
+
+test "budget: template.render_into simple fast path allocates zero heap bytes" {
+    let tpl: Template = Template.compile("{{ package }}-v{{ version }}", false)?
+    let ctx: TemplateContext = tera_context("bloody_core", "0.2.0")
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let sc: TemplateScratch = TemplateScratch.new()
+    render_into(tpl, ctx, mut out, mut sc)?
+    let len: u64 = budget_render_into(tpl, ctx, mut out, mut sc)?
+    assert len == 18
+}
+
+test "budget: template.render_into compiled changelog template allocates zero heap bytes" {
+    let tpl: Template = Template.compile(default_changelog_body(), true)?
+    let ctx: TemplateContext = build_changelog_ctx()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let sc: TemplateScratch = TemplateScratch.new()
+    render_into(tpl, ctx, mut out, mut sc)?
+    let len: u64 = budget_render_into(tpl, ctx, mut out, mut sc)?
+    assert len > 0
+}
+
+test "budget: template.render_into compiled PR template allocates zero heap bytes" {
+    let tpl: Template = Template.compile(DEFAULT_PR_BODY_TEMPLATE, false)?
+    let ctx: TemplateContext = build_pr_ctx()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let sc: TemplateScratch = TemplateScratch.new()
+    render_into(tpl, ctx, mut out, mut sc)?
+    let len: u64 = budget_render_into(tpl, ctx, mut out, mut sc)?
+    assert len > 0
+}

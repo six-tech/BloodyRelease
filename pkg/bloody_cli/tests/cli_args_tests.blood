@@ -1,0 +1,295 @@
+// CLI argument parsing, logging, update checker, init workflow, and TOML config tests.
+// Covers upstream args/* (14), update_checker.rs (1), init/mod.rs (4), config.rs (16), changelog_config.rs (2), config_path.rs (6).
+namespace bloody_cli_tests
+
+priv fn parse_cli(argv: Vec<str>) -> Result<bloody_cli.CliArgs, cli.Usage> {
+    try cli.parse<bloody_cli.CliArgs>(argv)
+}
+
+test "cli_args: 01 parse update subcommand with flags" {
+    let res: Result<bloody_cli.CliArgs, cli.Usage> = parse_cli(["-vv", "update", "--manifest-path", "ws/workspace.blood", "--dry-run", "-o", "json", "-p", "alpha", "--forge", "gitlab"])
+    match move res {
+        .Ok(parsed) => {
+            assert parsed.verbose == 2
+            match parsed.command {
+                .Update { args } => {
+                    assert args.manifest_path == "ws/workspace.blood"
+                    assert args.dry_run
+                    assert args.output == "json"
+                    assert args.package == .Some("alpha")
+                    assert args.forge == "gitlab"
+                }
+                _ => assert false
+            }
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "cli_args: 02 parse release-pr subcommand with draft and token" {
+    let res: Result<bloody_cli.CliArgs, cli.Usage> = parse_cli(["release-pr", "--git-token", "tok123", "--draft", "--base-branch", "main", "--pr-branch-prefix", "rel-"])
+    match move res {
+        .Ok(parsed) => match parsed.command {
+            .ReleasePr { args } => {
+                assert args.git_token == .Some("tok123")
+                assert args.draft
+                assert args.base_branch == .Some("main")
+                assert args.pr_branch_prefix == .Some("rel-")
+            }
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "cli_args: 03 parse release subcommand with no-verify and release-on-pr-merge" {
+    let res: Result<bloody_cli.CliArgs, cli.Usage> = parse_cli(["release", "--dry-run", "--no-verify", "--allow-dirty", "--release-on-pr-merge", "--forge", "gitea"])
+    match move res {
+        .Ok(parsed) => match parsed.command {
+            .Release { args } => {
+                assert args.dry_run
+                assert args.no_verify
+                assert args.allow_dirty
+                assert args.release_on_pr_merge
+                assert args.forge == "gitea"
+            }
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "cli_args: 04 parse set-version multiple specs" {
+    let res: Result<bloody_cli.CliArgs, cli.Usage> = parse_cli(["set-version", "one@1.2.3", "two@2.0.0", "--manifest-path", "workspace.blood"])
+    match move res {
+        .Ok(parsed) => match parsed.command {
+            .SetVersion { args } => {
+                assert args.specs.len() == 2
+                assert args.specs[0] == "one@1.2.3"
+                assert args.specs[1] == "two@2.0.0"
+                assert args.manifest_path == "workspace.blood"
+            }
+            _ => assert false
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "cli_args: 05 parse init generate-completions generate-schema check-updates" {
+    assert parse_cli(["init", "--no-manifest-check", "--persist-credentials"]).is_ok()
+    assert parse_cli(["generate-completions", "zsh"]).is_ok()
+    assert parse_cli(["generate-schema"]).is_ok()
+    assert parse_cli(["check-updates"]).is_ok()
+}
+
+test "cli_args: 06 reject unknown subcommand and flag" {
+    assert parse_cli(["nope"]).is_err()
+    assert parse_cli(["update", "--bogus-flag"]).is_err()
+}
+
+test "cli_args: 07 verbosity levels and BLOODY_RELEASE_LOG" {
+    assert (try bloody_cli.resolve_log_level(0, .None)) == .Ok(.Info)
+    assert (try bloody_cli.resolve_log_level(1, .None)) == .Ok(.Info)
+    assert (try bloody_cli.resolve_log_level(2, .None)) == .Ok(.Debug)
+    assert (try bloody_cli.resolve_log_level(3, .None)) == .Ok(.Trace)
+    assert (try bloody_cli.resolve_log_level(4, .None)).is_err()
+    assert (try bloody_cli.resolve_log_level(0, .Some("WARN"))) == .Ok(.Warn)
+    assert (try bloody_cli.resolve_log_level(0, .Some("debug"))) == .Ok(.Debug)
+    assert (try bloody_cli.resolve_log_level(0, .Some("BOGUS"))).is_err()
+}
+
+test "cli_args: 08 parse_forge_kind and parse_output_format" {
+    assert (try bloody_cli.parse_forge_kind("github")) == .Ok(.GitHub)
+    assert (try bloody_cli.parse_forge_kind("GitLab")) == .Ok(.GitLab)
+    assert (try bloody_cli.parse_forge_kind("gitea")) == .Ok(.Gitea)
+    assert (try bloody_cli.parse_forge_kind("bitbucket")).is_err()
+    assert (try bloody_cli.parse_output_format("text")) == .Ok(.Text)
+    assert (try bloody_cli.parse_output_format("json")) == .Ok(.Json)
+    assert (try bloody_cli.parse_output_format("yaml")).is_err()
+}
+
+test "update_checker: 01 extracts version and formats up-to-date and newer messages" {
+    assert bloody_cli.extract_release_version("bloody-release-v0.1.0") == .Some("0.1.0")
+    assert bloody_cli.format_update_message("0.1.0", "0.1.0").contains("up to date")
+    assert bloody_cli.format_update_message("0.1.0", "0.2.0").contains("0.2.0")
+}
+
+test "update_checker: 02 check_for_updates queries Http mock and parses tag_name" {
+    let http_state: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move http_state)
+    Shared.with_mutex(http_state) { mut st =>
+        st.push_response(200, "{\"tag_name\":\"bloody-release-v0.5.0\"}")
+    }
+    let res: Result<str, bloody_core.cmd.CommandError> = provide {
+        bloody_core.Http = TestMockHttp(move http_state.share())
+    } {
+        try bloody_cli.check_for_updates()
+    }
+    match res {
+        .Ok(msg) => assert msg.contains("0.5.0")
+        .Err(_) => assert false
+    }
+    let req_url: str = Shared.with_mutex(http_state) { mut st =>
+        if st.requests.is_empty() { "" } else { st.requests[0].url.clone() }
+    }
+    assert req_url == bloody_cli.LATEST_RELEASE_URL
+}
+
+test "update_checker: 03 check_for_updates surfaces HTTP error status" {
+    let http_state: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move http_state)
+    Shared.with_mutex(http_state) { mut st =>
+        st.push_response(503, "down")
+    }
+    let res: Result<str, bloody_core.cmd.CommandError> = provide {
+        bloody_core.Http = TestMockHttp(move http_state.share())
+    } {
+        try bloody_cli.check_for_updates()
+    }
+    assert res.is_err()
+}
+
+test "init_workflow: 01 generates Blood-native workflow yaml without Cargo" {
+    let yaml: str = bloody_core.cmd.generate_workflow_yaml(bloody_core.cmd.InitWorkflowOptions.default())
+    assert yaml.contains("bloody-release release-pr")
+    assert yaml.contains("bloody-release release")
+    assert yaml.contains("persist-credentials: false")
+    assert yaml.contains("$${{ secrets.GITHUB_TOKEN }}")
+    assert !yaml.contains("cargo")
+    assert !yaml.contains("release-plz")
+}
+
+test "init_workflow: 02 supports persist_credentials and custom token secret" {
+    let opts: bloody_core.cmd.InitWorkflowOptions = bloody_core.cmd.InitWorkflowOptions {
+        persist_credentials: true
+        token_secret_name: "BLOODY_TOKEN"
+        verify_check: false
+        verify_lint: false
+        verify_test: false
+    }
+    let yaml: str = bloody_core.cmd.generate_workflow_yaml(opts)
+    assert yaml.contains("persist-credentials: true")
+    assert yaml.contains("BLOODY_TOKEN")
+    assert yaml.contains("--no-verify")
+}
+
+test "init_workflow: 03 run_init_workflow writes workflow via Fs and validates graph" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+    }
+    let res: Result<str, bloody_core.cmd.CommandError> = provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+        bloody_core.Git = TestFakeGit(Shared.new_mutex(FakeGitData.new("main")))
+        bloody_core.Process = TestNoopProcess
+        bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+    } {
+        provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+            try bloody_core.cmd.run_init_workflow("repo", "repo/package.blood", bloody_core.cmd.InitWorkflowOptions.default(), true)
+        }
+    }
+    match res {
+        .Ok(dest) => {
+            assert dest == "repo/.github/workflows/bloody-release.yml"
+            let written: str = Shared.with_mutex(fs_data) { mut d =>
+                d.files.lookup(dest) ?? ""
+            }
+            assert written.contains("name: BloodyRelease")
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "init_workflow: 04 validate_blood_manifest_for_init warns on empty graph" {
+    let warns: Vec<str> = bloody_core.cmd.validate_blood_manifest_for_init(bloody_core.WorkspaceGraph.new(".", "workspace.blood", .None, [], []))
+    assert !warns.is_empty()
+}
+
+test "config_cli: 01 default config paths prioritize bloody-release then release-plz fallback" {
+    let paths: Vec<str> = bloody_core.default_config_paths()
+    assert paths.len() == 6
+    assert paths[0] == "bloody-release.toml"
+    assert paths[1] == ".bloody-release.toml"
+    assert paths[2] == ".config/bloody-release.toml"
+    assert paths[3] == "release-plz.toml"
+    assert paths[4] == ".release-plz.toml"
+    assert paths[5] == ".config/release-plz.toml"
+}
+
+test "config_cli: 02 loads explicit and fallback config files from Fs" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("proj/release-plz.toml", "[workspace]\npr_draft = true\nrelease_commits = \"^feat:\"\n")
+        d.put("custom.toml", "[workspace]\npr_draft = false\nallow_dirty = true\n")
+    }
+    let fb: Result<bloody_core.Config, bloody_core.ConfigError> = provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+    } {
+        try bloody_core.load_config(.None, "proj")
+    }
+    let ex: Result<bloody_core.Config, bloody_core.ConfigError> = provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+    } {
+        try bloody_core.load_config(.Some("custom.toml"), "proj")
+    }
+    match (fb, ex) {
+        (.Ok(c1), .Ok(c2)) => {
+            assert c1.workspace.pr_draft
+            assert c1.workspace.release_commits == .Some("^feat:")
+            assert !c2.workspace.pr_draft
+            assert c2.workspace.allow_dirty == .Some(true)
+        }
+        _ => assert false
+    }
+}
+
+test "config_cli: 03 rejects missing explicit config path" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    let res: Result<bloody_core.Config, bloody_core.ConfigError> = provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+    } {
+        try bloody_core.load_config(.Some("missing.toml"), ".")
+    }
+    assert res.is_err()
+}
+
+test "config_cli: 04 parse_duration_secs handles s m h bare seconds and invalid inputs" {
+    assert (try bloody_core.parse_duration_secs("30s")) == .Ok(30)
+    assert (try bloody_core.parse_duration_secs("5m")) == .Ok(300)
+    assert (try bloody_core.parse_duration_secs("1h")) == .Ok(3600)
+    assert (try bloody_core.parse_duration_secs("60")) == .Ok(60)
+    assert (try bloody_core.parse_duration_secs("")).is_err()
+    assert (try bloody_core.parse_duration_secs("30x")).is_err()
+    assert (try bloody_core.parse_duration_secs("-30s")).is_err()
+}
+
+test "config_cli: 05 rejects unknown sections fields duplicate packages and conflicting changelog" {
+    assert (try bloody_core.Config.parse_toml("[unknown]\n")).is_err()
+    assert (try bloody_core.Config.parse_toml("[workspace]\nunknown = false\n")).is_err()
+    assert (try bloody_core.Config.parse_toml("[changelog]\nunknown = false\n")).is_err()
+    assert (try bloody_core.Config.parse_toml("[[package]]\nname = \"a\"\nunknown = false\n")).is_err()
+    assert (try bloody_core.Config.parse_toml("[[package]]\nname = \"a\"\n[[package]]\nname = \"a\"\n")).is_err()
+    assert (try bloody_core.Config.parse_toml("[workspace]\nchangelog_config = \"cliff.toml\"\n[changelog]\ntrim = true\n")).is_err()
+}
+
+test "config_cli: 06 supports custom regexes version_group changelog_include and Blood verify flags" {
+    let toml_text: str = "[workspace]\ncustom_minor_increment_regex = \"minor|enh\"\ncustom_major_increment_regex = \"breaking\"\nno_increment_regex = \"skip-ver\"\nverify_check = true\nverify_lint = true\nverify_test = false\n[[package]]\nname = \"alpha\"\nversion_group = \"core\"\nchangelog_include = [\"beta\"]\n"
+    let cfg: Result<bloody_core.Config, bloody_core.ConfigError> = try bloody_core.Config.parse_toml(toml_text)
+    match cfg {
+        .Ok(c) => {
+            let eff: bloody_core.EffectivePackageConfig = c.effective_package("alpha")
+            assert eff.custom_minor_increment_regex == .Some("minor|enh")
+            assert eff.custom_major_increment_regex == .Some("breaking")
+            assert eff.no_increment_regex == .Some("skip-ver")
+            assert eff.version_group == .Some("core")
+            assert eff.changelog_include.len() == 1
+            assert eff.verify_check
+            assert eff.verify_lint
+            assert !eff.verify_test
+        }
+        .Err(_) => assert false
+    }
+}

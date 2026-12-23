@@ -1,0 +1,17 @@
+// CLI handler for `bloody-release init`.
+namespace bloody_cli
+
+pub fn run_init_cli(
+    args: InitArgs
+) -> str needs { bloody_core.Fs, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { bloody_core.cmd.CommandError } {
+    let repo_dir: str = bloody_core.cmd.dirname_cmd(args.manifest_path)
+    let opts: bloody_core.cmd.InitWorkflowOptions = bloody_core.cmd.InitWorkflowOptions {
+        workflow_path: ".github/workflows/bloody-release.yml"
+        persist_credentials: args.persist_credentials
+        token_secret_name: "GITHUB_TOKEN"
+        verify_check: true
+        verify_lint: true
+        verify_test: true
+    }
+    bloody_core.cmd.run_init_workflow(repo_dir, args.manifest_path, opts, !args.no_manifest_check)?
+}

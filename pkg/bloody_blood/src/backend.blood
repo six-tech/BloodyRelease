@@ -11,6 +11,47 @@ priv fn backend_read_version(manifest_path: str) -> str needs { bloody_core.Fs }
     parsed.version_or_default()
 }
 
+priv fn starts_with_workspace_root(text: str) -> bool {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let pos: u64 = loop (i: u64 = 0) {
+        if i >= n {
+            break i
+        }
+        let b: u8 = bytes[i]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            let eol: u64 = loop (j: u64 = i + 2) {
+                if j >= n || bytes[j] == '\n' {
+                    break j
+                }
+                continue(j + 1)
+            }
+            if eol < n {
+                continue(eol + 1)
+            }
+            break eol
+        }
+        break i
+    }
+    let target: [u8] = "Workspace"
+    if n - pos < target.len() {
+        return false
+    }
+    for i in 0..target.len() {
+        if bytes[pos + i] != target[i] {
+            return false
+        }
+    }
+    if pos + target.len() >= n {
+        return true
+    }
+    let next: u8 = bytes[pos + target.len()]
+    !((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') || next == '_')
+}
+
 priv fn backend_patch_version(
     manifest_path: str
     new_version: str
@@ -18,11 +59,21 @@ priv fn backend_patch_version(
     let text: str = bloody_core.Fs.read_text(manifest_path) catch {
         err => fail .Io { message: "failed to read '${manifest_path}': $err" }
     }
-    let plan: VersionPatchPlan = plan_version_patch(text, new_version) catch {
-        err => fail .Patch { path: manifest_path.clone(), message: err.message }
-    }
-    let patched: str = apply_version_patch(text, plan, new_version) catch {
-        err => fail .Patch { path: manifest_path.clone(), message: err.message }
+    let is_workspace: bool = path_file_name(manifest_path) == "workspace.blood" || starts_with_workspace_root(text)
+    let patched: str = if is_workspace {
+        let plan: VersionPatchPlan = plan_workspace_version_patch(text, new_version) catch {
+            err => fail .Patch { path: manifest_path.clone(), message: err.message }
+        }
+        apply_workspace_version_patch(text, plan, new_version) catch {
+            err => fail .Patch { path: manifest_path.clone(), message: err.message }
+        }
+    } else {
+        let plan: VersionPatchPlan = plan_version_patch(text, new_version) catch {
+            err => fail .Patch { path: manifest_path.clone(), message: err.message }
+        }
+        apply_version_patch(text, plan, new_version) catch {
+            err => fail .Patch { path: manifest_path.clone(), message: err.message }
+        }
     }
     bloody_core.Fs.write_text(manifest_path, patched) catch {
         err => fail .Io { message: "failed to write '${manifest_path}': $err" }

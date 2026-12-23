@@ -1,0 +1,45 @@
+// -O3 benchmark for lossless Blood manifest version span patching across 100 package.blood files.
+namespace bloody_blood
+
+priv fn build_manifest_corpus(count: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        let mode: u64 = i % 5
+        if mode == 0 {
+            let m: str = "/// Package ${i}\nPackage {\n    name: \"pkg_${i}\"\n    version: \"0.1.0\"\n    caps: []\n}\n"
+            out.push(m)
+        } else if mode == 1 {
+            let m: str = "/// Header comment\nPackage {\n    name: \"pkg_${i}\", // was version \"0.1.0\"\n    version: \"0.1.0\", // bump target\n    src: \"v0.1.0\",\n    deps: [\n        // Do not patch dep version \"0.1.0\"\n        Dep { name: \"core\", source: .Git { url: \"https://ex.test/c\", version: \"0.1.0\", tag: \"v0.1.0\" } },\n    ],\n}\n"
+            out.push(m)
+        } else if mode == 2 {
+            let m: str = "/// CRLF package\r\nPackage {\r\n\tname: \"pkg_${i}\"\r\n\tversion: \"0.1.0\"\r\n\tcaps: [.Fs]\r\n}\r\n"
+            out.push(m)
+        } else if mode == 3 {
+            let m: str = "Package {\n    name: \"pkg_${i}\"\n    caps: []\n}\n"
+            out.push(m)
+        } else {
+            let m: str = "Package { name: \"pkg_${i}\", version: \"0.1.0\", caps: [] }"
+            out.push(m)
+        }
+    }
+    out
+}
+
+pub fn bench_manifest_patch_100(mut b: std.perf.Bencher) -> u64 {
+    let corpus: Vec<str> = build_manifest_corpus(100)
+    let acc: u64 = 0u64
+    while b.step() {
+        for i in 0..corpus.len() {
+            let src: str = corpus[i]
+            let patched_len: u64 = try {
+                let plan: VersionPatchPlan = plan_version_patch(src, "1.2.3")?
+                let patched: str = apply_version_patch(src, plan, "1.2.3")?
+                patched.len()
+            } catch {
+                PatchError { .. } => 0u64
+            }
+            acc = acc.wrapping_add(patched_len)
+        }
+    }
+    acc
+}

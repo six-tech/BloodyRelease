@@ -1,0 +1,193 @@
+// Integration tests for changelog generation end-to-end (matching upstream crates/release_plz/tests/all/changelog.rs: 8 scenarios).
+namespace bloody_cli_tests
+
+test "changelog_it: 01 single package generates Keep-a-Changelog entry on update" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("v0.1.0", "base-sha")
+        g.add_commit("c2", "feat: add parser")
+        g.add_commit("c1", "fix: handle empty line")
+        g.changed_files.push("src/lib.blood")
+    }
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/package.blood", bloody_core.Config.default())
+    match move res {
+        .Ok(r) => {
+            assert r.plan.len() == 1
+            assert r.plan.updates[0].next_version == "0.1.1"
+            let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("repo/CHANGELOG.md") ?? "" }
+            assert cl.contains("0.1.1")
+            assert cl.contains("add parser")
+            assert cl.contains("handle empty line")
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "changelog_it: 02 shared changelog across two workspace packages preserves both entries" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: \"0.2.0\"\n    caps: []\n}\n")
+        d.put("repo/CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("one-v0.1.0", "base-sha")
+        g.tags.insert("two-v0.2.0", "base-sha")
+        g.add_commit("c2", "feat: shared improvement")
+        g.changed_files.push("pkg/one/src/lib.blood")
+    }
+    let cfg: bloody_core.Config = must_cfg("[workspace]\nchangelog_path = \"CHANGELOG.md\"\n")
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/workspace.blood", cfg)
+    match move res {
+        .Ok(r) => {
+            assert r.plan.len() == 2
+            let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("repo/CHANGELOG.md") ?? "" }
+            assert cl.contains("0.1.1")
+            assert cl.contains("0.2.1")
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "changelog_it: 03 preserves CRLF line endings through full update" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/CHANGELOG.md", "# Changelog\r\n\r\n## [Unreleased]\r\n\r\n## [1.0.0] - 2024-01-01\r\n\r\n- initial\r\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("v1.0.0", "base-sha")
+        g.add_commit("c2", "fix: crlf test")
+        g.changed_files.push("src/lib.blood")
+    }
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/package.blood", bloody_core.Config.default())
+    assert res.is_ok()
+    let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("repo/CHANGELOG.md") ?? "" }
+    assert cl.contains("\r\n")
+    assert cl.contains("1.0.1")
+}
+
+test "changelog_it: 04 external changelog_config TOML file is loaded and applied" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/cliff.toml", "[changelog]\nheader = \"# Custom Log\\n\"\nbody = \"## v{{ version }}\\n{% for c in commits %}- {{ c.message }}\\n{% endfor %}\"\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("v1.0.0", "base-sha")
+        g.add_commit("c2", "feat: custom template item")
+        g.changed_files.push("src/lib.blood")
+    }
+    let cfg: bloody_core.Config = must_cfg("[workspace]\nchangelog_config = \"cliff.toml\"\n")
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/package.blood", cfg)
+    assert res.is_ok()
+    let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("repo/CHANGELOG.md") ?? "" }
+    assert cl.contains("# Custom Log")
+    assert cl.contains("## v1.1.0")
+    assert cl.contains("custom template item")
+}
+
+test "changelog_it: 05 sort_commits oldest reverses commit ordering" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("v1.0.0", "base-sha")
+        g.add_commit("c2", "fix: newer fix")
+        g.add_commit("c1", "fix: older fix")
+        g.changed_files.push("src/lib.blood")
+    }
+    let cfg: bloody_core.Config = must_cfg("[changelog]\nsort_commits = \"oldest\"\n")
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/package.blood", cfg)
+    assert res.is_ok()
+    let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("repo/CHANGELOG.md") ?? "" }
+    let i_old: u64 = (try cl.find("older fix")).ok() ?? 999999
+    let i_new: u64 = (try cl.find("newer fix")).ok() ?? 0
+    assert i_old < i_new
+}
+
+test "changelog_it: 06 changelog_update false skips creating CHANGELOG.md" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("v1.0.0", "base-sha")
+        g.add_commit("c2", "feat: silent")
+        g.changed_files.push("src/lib.blood")
+    }
+    let cfg: bloody_core.Config = must_cfg("[workspace]\nchangelog_update = false\n")
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/package.blood", cfg)
+    assert res.is_ok()
+    let exists: bool = Shared.with_mutex(fs_data) { mut d => d.files.contains("repo/CHANGELOG.md") }
+    assert !exists
+}
+
+test "changelog_it: 07 changelog_include pulls commits from another workspace member" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_data)
+    defer Shared.release_mutex(move git_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/app/package.blood", "Package {\n    name: \"app\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/lib/package.blood", "Package {\n    name: \"lib\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_data) { mut g =>
+        g.tags.insert("app-v1.0.0", "base-sha")
+        g.tags.insert("lib-v1.0.0", "base-sha")
+        g.add_commit("c2", "feat: cross package change")
+        g.changed_files.push("pkg/lib/src/lib.blood")
+    }
+    let cfg: bloody_core.Config = must_cfg("[[package]]\nname = \"app\"\nchangelog_include = [\"lib\"]\n")
+    let res: Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> = run_update_in_mem(move fs_data.share(), move git_data.share(), "repo/workspace.blood", cfg)
+    assert res.is_ok()
+    let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("repo/pkg/app/CHANGELOG.md") ?? "" }
+    assert cl.contains("cross package change")
+}
+
+test "changelog_it: 08 fill_commits_with_forge enriches author login and caches lookups" {
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_data: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move git_data)
+    defer Shared.release_mutex(move forge_data)
+    Shared.with_mutex(forge_data) { mut f =>
+        f.commit_authors.insert("sha-1", "octocat")
+    }
+    let commits: Vec<bloody_core.CommitInfo> = [bloody_core.CommitInfo.new("sha-1", "feat: auth")]
+    let req: bloody_core.RequiredCommitInfo = bloody_core.get_required_commit_info("{{ commit.author.name }} {{ commit.remote.username }}")
+    let cache: Map<str, bloody_core.CommitInfo> = Map.new()
+    let res: Result<(), bloody_core.ChangelogError> = provide {
+        bloody_core.Git = TestFakeGit(move git_data.share())
+        bloody_core.Forge = TestInMemForge(move forge_data.share())
+    } {
+        try bloody_core.fill_commits_with_forge(mut commits, req, "repo", mut cache)
+    }
+    assert res.is_ok()
+    assert commits[0].author_name == "Alice"
+    assert commits[0].remote_username == .Some("octocat")
+    assert cache.contains("sha-1")
+}

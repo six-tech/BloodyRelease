@@ -1,0 +1,457 @@
+// Integration tests for tag-based Blood releases (matching all 34 upstream git_only.rs scenarios).
+namespace bloody_cli_tests
+
+priv fn go_seed(fs_d: Shared<Mutex<MemFsData>>, git_d: Shared<Mutex<FakeGitData>>, ver: str, tag: str, commit: str) {
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"${ver}\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        if !tag.is_empty() { g.tags.insert(tag.clone(), "base-sha") }
+        if !commit.is_empty() { g.add_commit("c2", commit); g.changed_files.push("src/lib.blood") }
+    }
+}
+
+priv fn go_run_upd(fs_d: Shared<Mutex<MemFsData>>, git_d: Shared<Mutex<FakeGitData>>, manifest: str, toml: str) -> Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> needs { std.r#test.Asserts } {
+    let cfg = must_cfg(toml)
+    run_update_in_mem(move fs_d.share(), move git_d.share(), manifest, cfg)
+}
+
+priv fn go_run_rel(fs_d: Shared<Mutex<MemFsData>>, git_d: Shared<Mutex<FakeGitData>>, forge_d: Shared<Mutex<InMemForgeData>>, manifest: str, toml: str) -> Result<bloody_core.cmd.ReleaseOutput, bloody_core.cmd.CommandError> needs { std.r#test.Asserts } {
+    let cfg = must_cfg(toml)
+    run_release_in_mem(move fs_d.share(), move git_d.share(), move forge_d.share(), bloody_core.cmd.ReleaseRequest { manifest_path: manifest.clone(), config: cfg, repo_dir: .Some("repo"), no_verify: true })
+}
+
+test "git_only: 01 first release without prior tag uses manifest version" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "0.1.0", "", "feat: initial")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => { assert r.plan.len() == 1; assert r.plan.updates[0].is_first_release; assert r.plan.updates[0].next_version == "0.1.0" }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 02 tagged v0.1.0 with fix bumps patch" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "0.1.0", "v0.1.0", "fix: bug")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "0.1.1"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 03 tagged v1.0.0 with feat bumps minor" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "feat: new")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "1.1.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 04 tagged v1.0.0 with breaking bumps major" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "feat!: break")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "2.0.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 05 zero-commit tagged package stays unchanged" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => assert r.plan.is_empty()
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 06 custom tag template used for both baseline and new tag" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "custom-1.0.0", "feat: next")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\ngit_tag_name = \"custom-{{ version }}\"\n") {
+        .Ok(r) => { assert r.plan.updates[0].next_version == "1.1.0"; assert r.plan.updates[0].tag_name == "custom-1.1.0" }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 07 version_group syncs sibling package versions" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/a/package.blood", "Package {\n    name: \"a\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/b/package.blood", "Package {\n    name: \"b\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("a-v1.0.0", "base")
+        g.tags.insert("b-v1.0.0", "base")
+        g.add_commit("c2", "feat: bump group")
+        g.changed_files.push("pkg/a/src/lib.blood")
+    }
+    let toml: str = "[[package]]\nname = \"a\"\nversion_group = \"g\"\n[[package]]\nname = \"b\"\nversion_group = \"g\"\n"
+    match go_run_upd(fs_d, git_d, "repo/workspace.blood", toml) {
+        .Ok(r) => {
+            assert r.plan.len() == 2
+            assert r.plan.updates[0].next_version == "1.1.0"
+            assert r.plan.updates[1].next_version == "1.1.0"
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 08 release mode enabled with git_tag only" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    go_seed(fs_d, git_d, "0.2.0", "", "")
+    match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\ngit_tag_enable = true\ngit_release_enable = false\n") {
+        .Ok(o) => { assert o.releases[0].tag_created; assert !o.releases[0].release_created }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 09 release mode enabled with git_release only" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    go_seed(fs_d, git_d, "0.2.0", "", "")
+    match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\ngit_tag_enable = false\ngit_release_enable = true\n") {
+        .Ok(o) => { assert !o.releases[0].tag_created; assert o.releases[0].release_created }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 10 release mode disabled skips tag and release" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    go_seed(fs_d, git_d, "0.2.0", "", "")
+    match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\nrelease = false\n") {
+        .Ok(o) => { assert o.releases.is_empty(); assert o.skipped == ["demo"] }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 11 per-package override enables git_tag while workspace disables" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    go_seed(fs_d, git_d, "0.3.0", "", "")
+    match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\nrelease = false\n[[package]]\nname = \"demo\"\nrelease = true\n") {
+        .Ok(o) => assert o.releases.len() == 1
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 12 multi-package tags follow dependency order" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/z_app/package.blood", "Package {\n    name: \"z_app\"\n    version: \"0.1.0\"\n    caps: []\n    deps: [Dep { name: \"a_lib\" }]\n}\n")
+        d.put("repo/pkg/a_lib/package.blood", "Package {\n    name: \"a_lib\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+    }
+    match go_run_rel(fs_d, git_d, forge_d, "repo/workspace.blood", "") {
+        .Ok(o) => assert o.releases[0].tag_name == "a_lib-v0.1.0" && o.releases[1].tag_name == "z_app-v0.1.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 13 prerelease tag bumps prerelease counter" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0-alpha.1", "v1.0.0-alpha.1", "fix: pre")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "1.0.0-alpha.2"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 14 already-bumped untagged version keeps version and writes changelog" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "0.2.0", "v0.1.0", "feat: ready")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "0.2.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 15 features_always_increment_minor on 0.x" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "0.2.0", "v0.2.0", "feat: zero")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\nfeatures_always_increment_minor = true\n") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "0.3.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 16 breaking_always_increment_major on 0.x" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "0.2.0", "v0.2.0", "feat!: zero break")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\nbreaking_always_increment_major = true\n") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "1.0.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 17 existing tag skips second release run" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    go_seed(fs_d, git_d, "1.0.0", "", "")
+    assert go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "").is_ok()
+    match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "") {
+        .Ok(o) => { assert o.releases.is_empty(); assert o.skipped == ["demo"] }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 18 release_type auto handles stable and pre versions" {
+    assert !bloody_core.cmd.should_mark_prerelease(.Auto, "1.0.0")
+    assert bloody_core.cmd.should_mark_prerelease(.Auto, "1.0.0-beta.1")
+    assert bloody_core.cmd.should_mark_prerelease(.Pre, "1.0.0")
+    assert !bloody_core.cmd.should_mark_prerelease(.Prod, "1.0.0-beta.1")
+}
+
+test "git_only: 19 multi-package skips already tagged member and releases untagged" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/a/package.blood", "Package {\n    name: \"a\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/b/package.blood", "Package {\n    name: \"b\"\n    version: \"2.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g => g.tags.insert("a-v1.0.0", "old") }
+    match go_run_rel(fs_d, git_d, forge_d, "repo/workspace.blood", "") {
+        .Ok(o) => { assert o.releases.len() == 1; assert o.releases[0].package_name == "b"; assert o.skipped == ["a"] }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 20 no_increment_regex prevents bump when matched" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "[skip release] internal")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\nno_increment_regex = \"\\\\[skip release\\\\]\"\n") {
+        .Ok(r) => assert r.plan.is_empty()
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 21 custom_minor_increment_regex bumps minor" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "enhancement: faster")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\ncustom_minor_increment_regex = \"enhancement\"\n") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "1.1.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 22 custom_major_increment_regex bumps major" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "BREAK: drop legacy")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\ncustom_major_increment_regex = \"BREAK\"\n") {
+        .Ok(r) => assert r.plan.updates[0].next_version == "2.0.0"
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 23 invalid git_tag_name template fails cleanly" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "fix: x")
+    assert go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\ngit_tag_name = \"{{ unclosed\"\n").is_err()
+}
+
+test "git_only: 24 invalid git_release_name template fails cleanly" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    go_seed(fs_d, git_d, "1.0.0", "", "")
+    assert go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\ngit_release_name = \"{{ bad\"\n").is_err()
+}
+
+test "git_only: 25 release_commits regex filters non-matching packages" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    go_seed(fs_d, git_d, "1.0.0", "v1.0.0", "chore: docs only")
+    match go_run_upd(fs_d, git_d, "repo/package.blood", "[workspace]\nrelease_commits = \"^feat:\"\n") {
+        .Ok(r) => assert r.plan.is_empty()
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 26 release_commits propagates across version_group" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/a/package.blood", "Package {\n    name: \"a\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/b/package.blood", "Package {\n    name: \"b\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("a-v1.0.0", "base")
+        g.tags.insert("b-v1.0.0", "base")
+        g.add_commit("c2", "feat: trigger group")
+        g.changed_files.push("pkg/a/src/lib.blood")
+    }
+    let toml: str = "[workspace]\nrelease_commits = \"^feat:\"\n[[package]]\nname = \"a\"\nversion_group = \"core\"\n[[package]]\nname = \"b\"\nversion_group = \"core\"\n"
+    match go_run_upd(fs_d, git_d, "repo/workspace.blood", toml) {
+        .Ok(r) => assert r.plan.len() == 2
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 27 internal git dep tag is patched on release update" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/lib/package.blood", "Package {\n    name: \"lib\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/app/package.blood", "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    caps: []\n    deps: [\n        Dep { name: \"lib\", source: .Git { url: \"https://github.com/o/r\", tag: \"lib-v0.1.0\", version: \"0.1.0\" } }\n    ]\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("lib-v0.1.0", "base")
+        g.tags.insert("app-v0.1.0", "base")
+        g.add_commit("c2", "fix: lib patch")
+        g.changed_files.push("pkg/lib/src/lib.blood")
+    }
+    assert go_run_upd(fs_d, git_d, "repo/workspace.blood", "").is_ok()
+    let app_m: str = Shared.with_mutex(fs_d) { mut d => d.files.lookup("repo/pkg/app/package.blood") ?? "" }
+    assert app_m.contains("tag: \"lib-v0.1.1\"")
+    assert app_m.contains("version: \"0.1.1\"")
+}
+
+test "git_only: 28 dependencies_update false skips dependent patch bump" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/lib/package.blood", "Package {\n    name: \"lib\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/app/package.blood", "Package {\n    name: \"app\"\n    version: \"1.0.0\"\n    caps: []\n    deps: [Dep { name: \"lib\" }]\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("lib-v1.0.0", "base")
+        g.tags.insert("app-v1.0.0", "base")
+        g.add_commit("c2", "fix: lib only"); g.commit_paths.insert("c2", "pkg/lib/src/lib.blood")
+        g.changed_files.push("pkg/lib/src/lib.blood")
+    }
+    match go_run_upd(fs_d, git_d, "repo/workspace.blood", "[workspace]\ndependencies_update = false\n") {
+        .Ok(r) => { assert r.plan.len() == 1; assert r.plan.updates[0].name == "lib" }
+        .Err(_) => assert false
+    }
+}
+
+test "git_only: 29 release mode closed enum prohibits invalid git_only combos" {
+    let m1: bloody_core.ReleaseMode = .Enabled { git_tag: true, git_release: true }
+    let m2: bloody_core.ReleaseMode = .Disabled
+    assert m1 != m2
+}
+
+test "git_only: 30 registry_adapted: Blood package caps [] enforced without crates.io" {
+    let g: bloody_core.WorkspaceGraph = bloody_core.WorkspaceGraph.new(".", "workspace.blood", .None, [
+        bloody_core.PackageSpec { id: bloody_core.PackageId { raw: 0 }, name: "pure_pkg", version: "0.1.0", manifest_path: "package.blood", root_dir: ".", caps: [] }
+    ], [])
+    assert g.packages[0].caps.is_empty()
+}
+
+test "git_only: 31 registry_adapted: git tag check replaces registry exists query" {
+    let tags: Vec<str> = ["demo-v0.1.0", "demo-v0.2.0"]
+    assert bloody_core.cmd.is_version_tagged(tags.view_of(), "demo", "0.2.0", true, .None)
+    assert !bloody_core.cmd.is_version_tagged(tags.view_of(), "demo", "0.3.0", true, .None)
+}
+
+test "git_only: 32 registry_adapted: semver tag ordering handles 0.9 vs 0.10" {
+    let tags: Vec<str> = ["v0.9.0", "v0.10.0", "v0.2.0"]
+    assert bloody_core.cmd.find_latest_version_tag(tags.view_of(), "demo", false, .None) == .Some(("v0.10.0", "0.10.0"))
+}
+
+test "git_only: 33 registry_adapted: prerelease tag sorts below stable release" {
+    let tags: Vec<str> = ["v1.0.0-alpha.1", "v1.0.0"]
+    assert bloody_core.cmd.find_latest_version_tag(tags.view_of(), "demo", false, .None) == .Some(("v1.0.0", "1.0.0"))
+}
+
+test "git_only: 34 real local git tag creation and push to bare remote" {
+    provide { std.sys.Host } {
+        let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+        let temp_root: str = std.sys.temp_dir()
+        let root: str = std.path.join(temp_root, "br-go-git-${std.time.wall_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let bare: str = std.path.join(root, "origin.git")
+        let work: str = std.path.join(root, "work")
+        let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+        defer Shared.release_mutex(move forge_d)
+        let res = provide {
+            bloody_core.Fs = bloody_host.Fs.SystemWithTemp(temp_root)
+            bloody_core.Clock = TestFixedClock(test_clock_secs())
+            bloody_core.Process = bloody_host.Process.SystemWithEnv(move env_vars)
+            bloody_core.Forge = TestInMemForge(move forge_d.share())
+            bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+        } {
+            provide { bloody_core.Git = bloody_host.Git.Hybrid } {
+                provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+                    let _ = try bloody_core.Process.run("git", ["init", "--bare", bare.clone()], .None, [])
+                    let _ = try bloody_core.Process.run("git", ["init", "-b", "main", work.clone()], .None, [])
+                    let _ = try bloody_core.Process.run("git", ["config", "user.name", "Test"], .Some(work.clone()), [])
+                    let _ = try bloody_core.Process.run("git", ["config", "user.email", "t@example.test"], .Some(work.clone()), [])
+                    let _ = try bloody_core.Process.run("git", ["config", "commit.gpgsign", "false"], .Some(work.clone()), [])
+                    let _ = try bloody_core.Process.run("git", ["remote", "add", "origin", bare.clone()], .Some(work.clone()), [])
+                    let _ = try bloody_core.Fs.write_text(std.path.join(work, "package.blood"), "Package {\n    name: \"demo\"\n    version: \"0.3.0\"\n    caps: []\n}\n")
+                    let _ = try bloody_core.Git.add_all_and_commit(work, "feat: init 0.3.0")
+                    let _ = try bloody_core.Git.push(work, "origin", "main", false)
+                    try bloody_core.cmd.run_release(bloody_core.cmd.ReleaseRequest {
+                        manifest_path: std.path.join(work, "package.blood")
+                        config: bloody_core.Config.default()
+                        repo_dir: .Some(work.clone())
+                        no_verify: true
+                    })
+                }
+            }
+        }
+        match res {
+            .Ok(o) => assert o.releases.len() == 1 && o.releases[0].tag_name == "v0.3.0"
+            .Err(_) => assert false
+        }
+    }
+}

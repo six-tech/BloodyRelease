@@ -1,0 +1,377 @@
+// Pure history graph traversal, tag-baseline resolution, and merge-parent pruning (caps: []).
+// Mirrors release-plz command/update/updater/history.rs without Cargo or subprocesses.
+namespace bloody_core.cmd
+
+/// A node in the simplified parent graph returned by Git commit queries.
+@derive(Eq, Show)
+pub struct HistoryNode {
+    pub id: str
+    pub parents: Vec<str>
+}
+
+/// Converts RawCommit entries into HistoryNode entries preserving parent ordering.
+pub fn history_nodes_from_raw(commits: [bloody_core.RawCommit]) -> Vec<HistoryNode> {
+    let out: Vec<HistoryNode> = Vec.with_capacity<HistoryNode>(commits.len())
+    for i in 0..commits.len() {
+        out.push(HistoryNode {
+            id: commits[i].id.clone()
+            parents: commits[i].parent_ids.clone()
+        })
+    }
+    out
+}
+
+/// Collects all commits reachable from `start_id` following `all_nodes` parent edges.
+pub fn collect_full_ancestors(all_nodes: [HistoryNode], start_id: str) -> Set<str> {
+    let parents_by_id: Map<str, Vec<str>> = Map.new()
+    for i in 0..all_nodes.len() {
+        parents_by_id.insert(all_nodes[i].id.clone(), all_nodes[i].parents.clone())
+    }
+    let visited: Set<str> = Set.new()
+    let stack: Vec<str> = [start_id.clone()]
+    loop () {
+        let cur_opt: Option<str> = (try stack.pop()).ok()
+        let .Some(cur) = cur_opt else { break }
+        if !visited.insert(cur.clone()) {
+            continue
+        }
+        match parents_by_id.get_view(cur) {
+            .Some(ps) => {
+                for i in 0..ps.len() {
+                    if !visited.contains(ps[i]) {
+                        stack.push(ps[i].clone())
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    visited
+}
+
+/// Refines equality-based ancestry pruning using simplified lineage reachability
+/// and full-history release boundaries (mirroring upstream `RetainedChanges`).
+pub struct RetainedChanges {
+    pub head: str
+    pub pkg_rel_path: str
+    pub readme_rel_path: Option<str>
+    pub released_boundary: Option<str>
+    pub parents: Map<str, Vec<str>>
+    pub root: Option<str>
+    pub reachable: Set<str>
+    pub released_ancestors: Set<str>
+    pub package_files: Option<Set<str>>
+}
+
+pub fn RetainedChanges.new(
+    head: str
+    graph: [HistoryNode]
+    pkg_rel_path: str
+    readme_rel_path: Option<str>
+) -> RetainedChanges {
+    let parents: Map<str, Vec<str>> = Map.new()
+    for i in 0..graph.len() {
+        parents.insert(graph[i].id.clone(), graph[i].parents.clone())
+    }
+    let root: Option<str> = if graph.is_empty() { .None } else { .Some(graph[0].id.clone()) }
+    RetainedChanges {
+        head: head.clone()
+        pkg_rel_path: norm_cmd_path(pkg_rel_path)
+        readme_rel_path: match readme_rel_path {
+            .Some(rp) => .Some(norm_cmd_path(rp))
+            .None => .None
+        }
+        released_boundary: .None
+        parents: move parents
+        root: root
+        reachable: Set.new()
+        released_ancestors: Set.new()
+        package_files: .None
+    }
+}
+
+/// Records an equal-snapshot release boundary and its full-history ancestors.
+/// Removes the boundary node from the simplified parent map so traversal stops there.
+pub fn RetainedChanges.add_boundary(
+    mut rc: RetainedChanges
+    boundary_id: str
+    full_ancestors: Set<str>
+    pkg_files: Option<[str]>
+) {
+    if rc.released_boundary.is_none() {
+        rc.released_boundary = .Some(boundary_id.clone())
+    }
+    let _ = rc.parents.remove(boundary_id)
+    let keys: [str] = full_ancestors.items_view()
+    for i in 0..keys.len() {
+        let _ = rc.released_ancestors.insert(keys[i].clone())
+    }
+    match pkg_files {
+        .Some(files) => {
+            let set: Set<str> = match std.mem.replace(mut rc.package_files, .None) {
+                .Some(existing) => existing
+                .None => Set.new()
+            }
+            for i in 0..files.len() {
+                let _ = set.insert(join_cmd_path(rc.pkg_rel_path, files[i]))
+            }
+            rc.package_files = .Some(move set)
+        }
+        .None => ()
+    }
+}
+
+/// Computes lineage-reachable commits from `rc.root` stopping at removed boundaries.
+pub fn RetainedChanges.compute_reachable(mut rc: RetainedChanges) {
+    let seen: Set<str> = Set.new()
+    let .Some(root_id) = rc.root else {
+        rc.reachable = move seen
+        return ()
+    }
+    let stack: Vec<str> = [root_id.clone()]
+    loop () {
+        let cur_opt: Option<str> = (try stack.pop()).ok()
+        let .Some(cur) = cur_opt else { break }
+        if !rc.parents.contains(cur) {
+            continue
+        }
+        if !seen.insert(cur.clone()) {
+            continue
+        }
+        match rc.parents.get_view(cur) {
+            .Some(ps) => {
+                for i in 0..ps.len() {
+                    if rc.parents.contains(ps[i]) && !seen.contains(ps[i]) {
+                        stack.push(ps[i].clone())
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    rc.reachable = move seen
+}
+
+/// Returns true if `commit_id` should be retained after boundary pruning.
+pub fn RetainedChanges.is_retained(rc: RetainedChanges, commit_id: str) -> bool {
+    if rc.released_boundary.is_none() {
+        return true
+    }
+    if !rc.released_ancestors.contains(commit_id) {
+        return true
+    }
+    rc.reachable.contains(commit_id)
+}
+
+/// Filters `commits`, keeping those not discarded by an equal-snapshot boundary.
+pub fn RetainedChanges.filter_commits(mut rc: RetainedChanges, commits: [bloody_core.CommitInfo]) -> Vec<bloody_core.CommitInfo> {
+    rc.compute_reachable()
+    let out: Vec<bloody_core.CommitInfo> = []
+    for i in 0..commits.len() {
+        if rc.is_retained(commits[i].id) {
+            out.push(commits[i].clone())
+        }
+    }
+    out
+}
+
+/// Returns commits NOT reachable from any boundary in `boundary_ids`, stopping walks at boundaries.
+pub fn prune_merge_parents(commits: [bloody_core.RawCommit], boundary_ids: [str]) -> Vec<bloody_core.RawCommit> {
+    let nodes: Vec<HistoryNode> = history_nodes_from_raw(commits)
+    let excluded: Set<str> = Set.new()
+    for i in 0..boundary_ids.len() {
+        let anc: Set<str> = collect_full_ancestors(nodes.view_of(), boundary_ids[i])
+        let items: [str] = anc.items_view()
+        for j in 0..items.len() {
+            let _ = excluded.insert(items[j].clone())
+        }
+    }
+    let out: Vec<bloody_core.RawCommit> = []
+    for i in 0..commits.len() {
+        if !excluded.contains(commits[i].id) {
+            out.push(commits[i].clone())
+        }
+    }
+    out
+}
+
+/// Converts a RawCommit into a CommitInfo for changelog generation.
+pub fn raw_to_commit_info(c: view bloody_core.RawCommit) -> bloody_core.CommitInfo {
+    bloody_core.CommitInfo {
+        id: c.id.clone()
+        message: c.message.clone()
+        author_name: c.author_name.clone()
+        author_email: c.author_email.clone()
+        timestamp_secs: c.timestamp_secs
+        committer_name: c.committer_name.clone()
+        committer_email: c.committer_email.clone()
+    }
+}
+
+/// Extracts a package's tag prefix before `{{ version }}` (or default `v` / `<pkg>-v`).
+pub fn tag_prefix_for_package(
+    pkg_name: str
+    is_multi_package: bool
+    tag_template: Option<str>
+) -> str {
+    let sentinel: str = "0.0.0-BLOODY-SENTINEL"
+    let rendered: str = match tag_template {
+        .Some(tpl) => {
+            let ctx: bloody_core.TemplateContext = bloody_core.tera_context(pkg_name, sentinel)
+            let res: Result<str, bloody_core.TemplateError> = try bloody_core.render_template(tpl, ctx)
+            match res {
+                .Ok(r) => r
+                .Err(_) => bloody_core.default_tag_name(is_multi_package, pkg_name, sentinel)
+            }
+        }
+        .None => bloody_core.default_tag_name(is_multi_package, pkg_name, sentinel)
+    }
+    let idx_opt: Option<u64> = (try rendered.find(sentinel)).ok()
+    match idx_opt {
+        .Some(idx) => rendered[0..idx].clone()
+        .None => if is_multi_package { "${pkg_name}-v" } else { "v" }
+    }
+}
+
+/// Extracts the matching SemVer string if `tag` matches the package's tag template.
+pub fn parse_tag_version(
+    tag: str
+    pkg_name: str
+    is_multi_package: bool
+    tag_template: Option<str>
+) -> Option<str> {
+    let sentinel: str = "0.0.0-BLOODY-SENTINEL"
+    let rendered: str = match tag_template {
+        .Some(tpl) => {
+            let ctx: bloody_core.TemplateContext = bloody_core.tera_context(pkg_name, sentinel)
+            let res: Result<str, bloody_core.TemplateError> = try bloody_core.render_template(tpl, ctx)
+            match res {
+                .Ok(r) => r
+                .Err(_) => bloody_core.default_tag_name(is_multi_package, pkg_name, sentinel)
+            }
+        }
+        .None => bloody_core.default_tag_name(is_multi_package, pkg_name, sentinel)
+    }
+    let idx_opt: Option<u64> = (try rendered.find(sentinel)).ok()
+    let .Some(idx) = idx_opt else { return .None }
+    let prefix: view str = rendered[0..idx]
+    let suffix: view str = rendered[(idx + sentinel.len())..rendered.len()]
+    if !tag.starts_with(prefix) || !tag.ends_with(suffix) {
+        return .None
+    }
+    if tag.len() <= prefix.len() + suffix.len() {
+        return .None
+    }
+    let ver_str: str = tag[prefix.len()..(tag.len() - suffix.len())].clone()
+    let parsed: Result<semver.Version, semver.Error> = try semver.Version.parse(ver_str)
+    match parsed {
+        .Ok(_) => .Some(ver_str)
+        .Err(_) => .None
+    }
+}
+
+/// Finds the highest SemVer tag matching `pkg_name` from `tags`, returning `(tag, version)`.
+pub fn find_latest_version_tag(
+    tags: [str]
+    pkg_name: str
+    is_multi_package: bool
+    tag_template: Option<str>
+) -> Option<(str, str)> {
+    let best_tag: Option<str> = .None
+    let best_ver: Option<semver.Version> = .None
+    let best_ver_str: str = ""
+    for i in 0..tags.len() {
+        let t: str = tags[i]
+        let .Some(vstr) = parse_tag_version(t, pkg_name, is_multi_package, tag_template) else {
+            continue
+        }
+        let parsed: Result<semver.Version, semver.Error> = try semver.Version.parse(vstr)
+        let .Ok(v) = parsed else { continue }
+        let replace: bool = match best_ver {
+            .None => true
+            .Some(cur) => semver_gt(v, cur)
+        }
+        if replace {
+            best_tag = .Some(t.clone())
+            best_ver = .Some(v)
+            best_ver_str = vstr
+        }
+    }
+    match best_tag {
+        .Some(t) => .Some((t, best_ver_str))
+        .None => .None
+    }
+}
+
+/// Returns the matching tag name for an exact `version` if present in `tags`.
+pub fn find_baseline_tag_for_version(
+    tags: [str]
+    pkg_name: str
+    version: str
+    is_multi_package: bool
+    tag_template: Option<str>
+) -> Option<str> {
+    let expected: str = match tag_template {
+        .Some(tpl) => {
+            let ctx: bloody_core.TemplateContext = bloody_core.tera_context(pkg_name, version)
+            let res: Result<str, bloody_core.TemplateError> = try bloody_core.render_template(tpl, ctx)
+            match res {
+                .Ok(r) => r
+                .Err(_) => bloody_core.default_tag_name(is_multi_package, pkg_name, version)
+            }
+        }
+        .None => bloody_core.default_tag_name(is_multi_package, pkg_name, version)
+    }
+    for i in 0..tags.len() {
+        if tags[i] == expected {
+            return .Some(tags[i].clone())
+        }
+    }
+    .None
+}
+
+/// Returns true if `version` has a corresponding tag in `tags`.
+pub fn is_version_tagged(
+    tags: [str]
+    pkg_name: str
+    version: str
+    is_multi_package: bool
+    tag_template: Option<str>
+) -> bool {
+    find_baseline_tag_for_version(tags, pkg_name, version, is_multi_package, tag_template).is_some()
+}
+
+/// Collects path-scoped commits for a package since `baseline_ref`, honoring `max_count`.
+pub fn collect_package_commits(
+    repo: str
+    pkg_root: str
+    baseline_ref: Option<str>
+    head_ref: str
+    max_count: u64
+) -> Vec<bloody_core.CommitInfo> needs { bloody_core.Git } fails { CommandError } {
+    let rel: str = rel_to_root(repo, pkg_root)
+    let paths: Vec<str> = if rel == "." || rel.is_empty() { [] } else { [rel] }
+    let raw: Vec<bloody_core.RawCommit> = try {
+        bloody_core.Git.commits_range(repo, baseline_ref, head_ref, paths.view_of(), max_count)?
+    } catch {
+        err => fail CommandError { message: "failed to collect git commits: $err" }
+    }
+    let out: Vec<bloody_core.CommitInfo> = Vec.with_capacity<bloody_core.CommitInfo>(raw.len())
+    for i in 0..raw.len() {
+        out.push(raw_to_commit_info(raw[i]))
+    }
+    out
+}
+
+/// Checks whether a path belongs under a package directory or matches its README.
+pub fn path_touches_package(rel_file: str, pkg_rel: str, readme_rel: Option<str>) -> bool {
+    let nf: str = norm_cmd_path(rel_file)
+    let np: str = norm_cmd_path(pkg_rel)
+    if np == "." || nf == np || nf.starts_with("${np}/") {
+        return true
+    }
+    match readme_rel {
+        .Some(rr) => nf == norm_cmd_path(rr)
+        .None => false
+    }
+}

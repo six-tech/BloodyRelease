@@ -1,0 +1,130 @@
+// JSON Schema generator for bloody-release.toml configuration files.
+namespace bloody_cli
+
+pub const SCHEMA_FOLDER: str = ".schema"
+pub const SCHEMA_FILE: str = "latest.json"
+pub const SCHEMA_ID: str = "https://raw.githubusercontent.com/six-tech/BloodyRelease/main/.schema/latest.json"
+
+/// Generates JSON Schema Draft 2020-12 describing `bloody-release.toml`.
+pub fn generate_schema_json() -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\n")
+    out.push_str("  \"$$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n")
+    out.push_str("  \"$$id\": \"${SCHEMA_ID}\",\n")
+    out.push_str("  \"title\": \"BloodyRelease Config\",\n")
+    out.push_str("  \"type\": \"object\",\n")
+    out.push_str("  \"additionalProperties\": false,\n")
+    out.push_str("  \"properties\": {\n")
+    out.push_str("    \"workspace\": { \"$$ref\": \"#/$$defs/WorkspaceConfig\" },\n")
+    out.push_str("    \"changelog\": { \"$$ref\": \"#/$$defs/ChangelogConfig\" },\n")
+    out.push_str("    \"package\": {\n")
+    out.push_str("      \"type\": \"array\",\n")
+    out.push_str("      \"items\": { \"$$ref\": \"#/$$defs/PackageConfig\" }\n")
+    out.push_str("    }\n")
+    out.push_str("  },\n")
+    out.push_str("  \"$$defs\": {\n")
+    out.push_str("    \"WorkspaceConfig\": {\n")
+    out.push_str("      \"type\": \"object\",\n")
+    out.push_str("      \"additionalProperties\": false,\n")
+    out.push_str("      \"properties\": {\n")
+    out.push_str("        \"allow_dirty\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"changelog_config\": { \"type\": \"string\" },\n")
+    out.push_str("        \"changelog_path\": { \"type\": \"string\" },\n")
+    out.push_str("        \"changelog_update\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"dependencies_update\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"features_always_increment_minor\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"breaking_always_increment_major\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"custom_minor_increment_regex\": { \"type\": \"string\" },\n")
+    out.push_str("        \"custom_major_increment_regex\": { \"type\": \"string\" },\n")
+    out.push_str("        \"no_increment_regex\": { \"type\": \"string\" },\n")
+    out.push_str("        \"git_release_enable\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_release_body\": { \"type\": \"string\" },\n")
+    out.push_str("        \"git_release_type\": { \"type\": \"string\", \"enum\": [\"prod\", \"pre\", \"auto\"] },\n")
+    out.push_str("        \"git_release_draft\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_release_latest\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_release_name\": { \"type\": \"string\" },\n")
+    out.push_str("        \"git_release_generate_notes\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_tag_enable\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_tag_name\": { \"type\": \"string\" },\n")
+    out.push_str("        \"pr_name\": { \"type\": \"string\" },\n")
+    out.push_str("        \"pr_body\": { \"type\": \"string\" },\n")
+    out.push_str("        \"pr_draft\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"pr_labels\": { \"type\": \"array\", \"items\": { \"type\": \"string\" } },\n")
+    out.push_str("        \"pr_branch_prefix\": { \"type\": \"string\" },\n")
+    out.push_str("        \"publish_timeout\": { \"type\": \"string\" },\n")
+    out.push_str("        \"repo_url\": { \"type\": \"string\" },\n")
+    out.push_str("        \"release\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"release_commits\": { \"type\": \"string\" },\n")
+    out.push_str("        \"release_always\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"max_analyze_commits\": { \"type\": \"integer\", \"minimum\": 1 },\n")
+    out.push_str("        \"verify_check\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"verify_lint\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"verify_test\": { \"type\": \"boolean\" }\n")
+    out.push_str("      }\n")
+    out.push_str("    },\n")
+    out.push_str("    \"ChangelogConfig\": {\n")
+    out.push_str("      \"type\": \"object\",\n")
+    out.push_str("      \"additionalProperties\": false,\n")
+    out.push_str("      \"properties\": {\n")
+    out.push_str("        \"header\": { \"type\": \"string\" },\n")
+    out.push_str("        \"body\": { \"type\": \"string\" },\n")
+    out.push_str("        \"trim\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"commit_preprocessors\": { \"type\": \"array\" },\n")
+    out.push_str("        \"postprocessors\": { \"type\": \"array\" },\n")
+    out.push_str("        \"sort_commits\": { \"type\": \"string\", \"enum\": [\"oldest\", \"newest\"] },\n")
+    out.push_str("        \"link_parsers\": { \"type\": \"array\" },\n")
+    out.push_str("        \"commit_parsers\": { \"type\": \"array\" },\n")
+    out.push_str("        \"protect_breaking_commits\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"tag_pattern\": { \"type\": \"string\" }\n")
+    out.push_str("      }\n")
+    out.push_str("    },\n")
+    out.push_str("    \"PackageConfig\": {\n")
+    out.push_str("      \"type\": \"object\",\n")
+    out.push_str("      \"required\": [\"name\"],\n")
+    out.push_str("      \"additionalProperties\": false,\n")
+    out.push_str("      \"properties\": {\n")
+    out.push_str("        \"name\": { \"type\": \"string\" },\n")
+    out.push_str("        \"changelog_path\": { \"type\": \"string\" },\n")
+    out.push_str("        \"changelog_update\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"changelog_include\": { \"type\": \"array\", \"items\": { \"type\": \"string\" } },\n")
+    out.push_str("        \"version_group\": { \"type\": \"string\" },\n")
+    out.push_str("        \"features_always_increment_minor\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"breaking_always_increment_major\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"custom_minor_increment_regex\": { \"type\": \"string\" },\n")
+    out.push_str("        \"custom_major_increment_regex\": { \"type\": \"string\" },\n")
+    out.push_str("        \"no_increment_regex\": { \"type\": \"string\" },\n")
+    out.push_str("        \"git_release_enable\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_release_body\": { \"type\": \"string\" },\n")
+    out.push_str("        \"git_release_type\": { \"type\": \"string\", \"enum\": [\"prod\", \"pre\", \"auto\"] },\n")
+    out.push_str("        \"git_release_draft\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_release_latest\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_release_name\": { \"type\": \"string\" },\n")
+    out.push_str("        \"git_release_generate_notes\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_tag_enable\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"git_tag_name\": { \"type\": \"string\" },\n")
+    out.push_str("        \"release\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"verify_check\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"verify_lint\": { \"type\": \"boolean\" },\n")
+    out.push_str("        \"verify_test\": { \"type\": \"boolean\" }\n")
+    out.push_str("      }\n")
+    out.push_str("    }\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+
+/// Writes `.schema/latest.json` via `bloody_core.Fs` and returns the destination path.
+pub fn write_schema_to_disk(
+    folder: str
+    file_name: str
+) -> str needs { bloody_core.Fs } fails { bloody_core.FsError } {
+    let dest: str = bloody_core.cmd.join_cmd_path(folder, file_name)
+    let json: str = generate_schema_json()
+    bloody_core.Fs.make_dir_all(folder)?
+    bloody_core.Fs.write_text(dest, json)?
+    dest
+}

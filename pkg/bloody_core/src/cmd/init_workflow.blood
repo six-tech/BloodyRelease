@@ -1,0 +1,116 @@
+// GitHub Actions workflow generator and Blood manifest check for `bloody-release init` (caps: []).
+namespace bloody_core.cmd
+
+@derive(Eq, Show)
+pub struct InitWorkflowOptions {
+    pub workflow_path: str = ".github/workflows/bloody-release.yml"
+    pub persist_credentials: bool = false
+    pub token_secret_name: str = "GITHUB_TOKEN"
+    pub verify_check: bool = true
+    pub verify_lint: bool = true
+    pub verify_test: bool = true
+}
+
+pub fn InitWorkflowOptions.default() -> InitWorkflowOptions {
+    InitWorkflowOptions {}
+}
+
+/// Validates Blood workspace manifests for init readiness, returning warning strings.
+pub fn validate_blood_manifest_for_init(graph: bloody_core.WorkspaceGraph) -> Vec<str> {
+    let warnings: Vec<str> = []
+    if graph.is_empty() {
+        warnings.push("no Blood packages discovered in workspace")
+        return warnings
+    }
+    for i in 0..graph.packages.len() {
+        let pkg: view bloody_core.PackageSpec = graph.packages[i]
+        if pkg.name.is_empty() {
+            warnings.push("package at '${pkg.manifest_path}' has an empty name")
+        }
+        if pkg.version.is_empty() {
+            warnings.push("package '${pkg.name}' has no version configured")
+        }
+    }
+    warnings
+}
+
+/// Generates a Blood-native GitHub Actions workflow for `bloody-release`.
+pub fn generate_workflow_yaml(options: InitWorkflowOptions) -> str {
+    let persist_line: str = if options.persist_credentials { "true" } else { "false" }
+    let token_expr: str = "$${{ secrets.${options.token_secret_name} }}"
+    let verify_flag: str = if !options.verify_check && !options.verify_lint && !options.verify_test {
+        " --no-verify"
+    } else {
+        ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("name: BloodyRelease\n\n")
+    out.push_str("on:\n")
+    out.push_str("  push:\n")
+    out.push_str("    branches:\n")
+    out.push_str("      - main\n\n")
+    out.push_str("permissions:\n")
+    out.push_str("  contents: write\n")
+    out.push_str("  pull-requests: write\n\n")
+    out.push_str("jobs:\n")
+    out.push_str("  release-pr:\n")
+    out.push_str("    name: BloodyRelease PR\n")
+    out.push_str("    runs-on: ubuntu-24.04\n")
+    out.push_str("    steps:\n")
+    out.push_str("      - uses: actions/checkout@v4\n")
+    out.push_str("        with:\n")
+    out.push_str("          fetch-depth: 0\n")
+    out.push_str("          persist-credentials: ${persist_line}\n")
+    out.push_str("      - name: Run bloody-release release-pr\n")
+    out.push_str("        run: bloody-release release-pr --git-token ${token_expr}\n")
+    out.push_str("        env:\n")
+    out.push_str("          GIT_TOKEN: ${token_expr}\n\n")
+    out.push_str("  release:\n")
+    out.push_str("    name: BloodyRelease Publish Tag & Release\n")
+    out.push_str("    runs-on: ubuntu-24.04\n")
+    out.push_str("    steps:\n")
+    out.push_str("      - uses: actions/checkout@v4\n")
+    out.push_str("        with:\n")
+    out.push_str("          fetch-depth: 0\n")
+    out.push_str("          persist-credentials: ${persist_line}\n")
+    out.push_str("      - name: Run bloody-release release\n")
+    out.push_str("        run: bloody-release release --git-token ${token_expr}${verify_flag}\n")
+    out.push_str("        env:\n")
+    out.push_str("          GIT_TOKEN: ${token_expr}\n")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "# error: invalid UTF-8 in workflow template\n"
+    }
+}
+
+/// Discovers the Blood workspace, optionally validates manifests, and writes the workflow file.
+pub fn run_init_workflow(
+    repo_dir: str
+    manifest_path: str
+    options: InitWorkflowOptions
+    check_manifests: bool
+) -> str needs { bloody_core.Fs, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { CommandError } {
+    let graph: bloody_core.WorkspaceGraph = try {
+        bloody_core.PackageBackend.discover(manifest_path)?
+    } catch {
+        err => fail CommandError { message: "failed to discover workspace '${manifest_path}': $err" }
+    }
+    if check_manifests {
+        let warns: Vec<str> = validate_blood_manifest_for_init(graph)
+        for i in 0..warns.len() {
+            bloody_core.Diagnostics.emit(.Warn, warns[i])
+        }
+    }
+    let yaml: str = generate_workflow_yaml(options)
+    let dest: str = join_cmd_path(repo_dir, options.workflow_path)
+    let parent: str = dirname_cmd(dest)
+    try {
+        bloody_core.Fs.make_dir_all(parent)?
+        bloody_core.Fs.write_text(dest, yaml)?
+    } catch {
+        err => fail CommandError { message: "failed to write workflow '${dest}': $err" }
+    }
+    bloody_core.Diagnostics.emit(.Info, "wrote BloodyRelease workflow to ${dest}")
+    dest
+}

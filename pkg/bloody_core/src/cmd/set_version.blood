@@ -1,0 +1,235 @@
+// Explicit version-setting command supporting single packages, workspaces, inheritance, and shared changelogs (caps: []).
+namespace bloody_core.cmd
+
+@derive(Eq, Show)
+pub enum SetVersionSpec {
+    Single { version: str }
+    Workspace { versions: Vec<(str, str)> }
+}
+
+pub struct SetVersionRequest {
+    pub manifest_path: str
+    pub spec: SetVersionSpec
+    pub config: bloody_core.Config
+}
+
+/// Parses `<pkg>@<ver>` or bare `<ver>` into `(Option<pkg_name>, version)`.
+pub fn parse_version_change_arg(arg: str) -> (Option<str>, str) fails { CommandError } {
+    let trimmed: str = arg.trim()
+    if trimmed.is_empty() {
+        fail CommandError { message: "version specification cannot be empty" }
+    }
+    let parts: Vec<str> = trimmed.split("@")
+    if parts.len() == 1 {
+        let _ = parse_semver_cmd(parts[0])?
+        (.None, parts[0].clone())
+    } else if parts.len() == 2 {
+        let name: str = parts[0].trim()
+        let ver: str = parts[1].trim()
+        if name.is_empty() {
+            fail CommandError { message: "package name cannot be empty in '${arg}'" }
+        }
+        let _ = parse_semver_cmd(ver)?
+        (.Some(name), ver)
+    } else {
+        fail CommandError { message: "invalid version spec '${arg}': expected '<version>' or '<package>@<version>'" }
+    }
+}
+
+/// Parses one or more CLI version arguments into a SetVersionSpec.
+pub fn parse_set_version_args(args: [str]) -> SetVersionSpec fails { CommandError } {
+    if args.is_empty() {
+        fail CommandError { message: "please specify at least one version" }
+    }
+    if args.len() == 1 {
+        let (pkg_opt, ver) = parse_version_change_arg(args[0])?
+        match pkg_opt {
+            .None => return .Single { version: ver }
+            .Some(name) => return .Workspace { versions: [(name, ver)] }
+        }
+    }
+    let pairs: Vec<(str, str)> = []
+    for i in 0..args.len() {
+        let (pkg_opt, ver) = parse_version_change_arg(args[i])?
+        let .Some(name) = pkg_opt else {
+            fail CommandError { message: "when setting multiple versions, specify '<package>@<version>' (got '${args[i]}')" }
+        }
+        pairs.push((name, ver))
+    }
+    .Workspace { versions: move pairs }
+}
+
+priv fn replace_first_once(haystack: str, needle: str, replacement: str) -> str {
+    let idx_opt: Option<u64> = (try haystack.find(needle)).ok()
+    let .Some(idx) = idx_opt else {
+        return haystack.clone()
+    }
+    let prefix: view str = haystack[0..idx]
+    let suffix: view str = haystack[(idx + needle.len())..haystack.len()]
+    "${prefix}${replacement}${suffix}"
+}
+
+priv fn update_changelog_version(
+    changelog_path: str
+    old_version: str
+    new_version: str
+) -> Option<str> needs { bloody_core.Fs } fails { CommandError } {
+    if !bloody_core.Fs.exists(changelog_path) {
+        return .None
+    }
+    let content: str = try {
+        bloody_core.Fs.read_text(changelog_path)?
+    } catch {
+        err => fail CommandError { message: "failed to read changelog '${changelog_path}': $err" }
+    }
+    let .Some(last_rel) = bloody_core.last_release_from_str(content) else {
+        fail CommandError { message: "no release found in changelog '${changelog_path}'" }
+    }
+    let old_title: str = last_rel.title
+    let new_title: str = old_title.replace(old_version, new_version)
+    let updated: str = replace_first_once(content, old_title, new_title)
+    try {
+        bloody_core.Fs.write_text(changelog_path, updated)?
+    } catch {
+        err => fail CommandError { message: "failed to write changelog '${changelog_path}': $err" }
+    }
+    .Some(updated)
+}
+
+/// Applies explicit version changes to Blood manifests, internal `.Git` deps, and changelogs.
+/// Returns the immutable ReleasePlan reflecting every updated package.
+pub fn run_set_version(
+    req: SetVersionRequest
+) -> bloody_core.ReleasePlan needs { bloody_core.Fs, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { CommandError } {
+    let graph: bloody_core.WorkspaceGraph = try {
+        bloody_core.PackageBackend.discover(req.manifest_path)?
+    } catch {
+        err => fail CommandError { message: "failed to discover workspace '${req.manifest_path}': $err" }
+    }
+    let updating_workspace: bool = match req.spec {
+        .Single { .. } => graph.workspace_version.is_some()
+        .Workspace { .. } => false
+    }
+    let targets: Vec<(bloody_core.PackageId, str)> = []
+    match req.spec {
+        .Single { version } => {
+            let _ = parse_semver_cmd(version)?
+            if updating_workspace {
+                for i in 0..graph.packages.len() {
+                    if graph.packages[i].version_inherited {
+                        targets.push((graph.packages[i].id, version.clone()))
+                    }
+                }
+            } else {
+                if graph.packages.len() != 1 {
+                    fail CommandError { message: "Your workspace contains multiple packages and no workspace version. Please specify which package you want to update." }
+                }
+                targets.push((graph.packages[0].id, version.clone()))
+            }
+        }
+        .Workspace { versions } => {
+            for i in 0..versions.len() {
+                let (name, ver): (str, str) = versions[i]
+                let _ = parse_semver_cmd(ver)?
+                let .Some(id) = graph.find_id(name) else {
+                    fail CommandError { message: "package ${name} not found" }
+                }
+                targets.push((id, ver.clone()))
+            }
+        }
+    }
+
+    if updating_workspace {
+        match req.spec {
+            .Single { version } => {
+                try {
+                    bloody_core.PackageBackend.patch_version(graph.manifest_path, version)?
+                } catch {
+                    err => fail CommandError { message: "can't update workspace version: $err" }
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let is_multi: bool = graph.packages.len() > 1
+    let updated_changelogs: Set<str> = Set.new()
+    let updated_map: Map<str, (str, str)> = Map.new()
+    let planned_updates: Vec<bloody_core.PlannedPackageUpdate> = []
+    let release_ids: Vec<bloody_core.PackageId> = []
+
+    for i in 0..targets.len() {
+        let (id, new_ver): (bloody_core.PackageId, str) = targets[i]
+        let .Some(pkg) = graph.package_view(id) else { continue }
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        let tag_name: str = resolve_tag_name(eff, pkg.name, new_ver, is_multi)?
+        updated_map.insert(pkg.name.clone(), (tag_name.clone(), new_ver.clone()))
+        if !updating_workspace {
+            try {
+                bloody_core.PackageBackend.patch_version(pkg.manifest_path, new_ver)?
+            } catch {
+                err => fail CommandError { message: "failed to update version in '${pkg.manifest_path}': $err" }
+            }
+        }
+        let cl_path_opt: Option<str> = if eff.changelog_update {
+            let cp: str = norm_cmd_path(bloody_core.default_changelog_path(pkg.root_dir, graph.root_dir, eff.changelog_path))
+            if updated_changelogs.insert(cp.clone()) {
+                .Some(cp)
+            } else {
+                .None
+            }
+        } else {
+            .None
+        }
+        let cl_entry: Option<str> = match cl_path_opt {
+            .Some(cp) => update_changelog_version(cp, pkg.version, new_ver)?
+            .None => .None
+        }
+        planned_updates.push(bloody_core.PlannedPackageUpdate {
+            id: id
+            name: pkg.name.clone()
+            manifest_path: pkg.manifest_path.clone()
+            previous_version: pkg.version.clone()
+            next_version: new_ver.clone()
+            tag_name: tag_name
+            changelog_path: cl_path_opt
+            changelog_entry: cl_entry
+            breaking_changes: .None
+            mode: eff.mode
+            is_first_release: false
+        })
+        release_ids.push(id)
+    }
+
+    // Patch any internal `.Git` dependency edges pointing to updated workspace packages.
+    for i in 0..graph.edges.len() {
+        let e: bloody_core.DepEdge = graph.edges[i]
+        if e.kind == .Git {
+            match (graph.package_view(e.from), graph.package_view(e.to)) {
+                (.Some(from_pkg), .Some(to_pkg)) => {
+                    let from_manifest: str = from_pkg.manifest_path.clone()
+                    let to_name: str = to_pkg.name.clone()
+                    match updated_map.lookup(to_name) {
+                        .Some((new_tag, new_ver)) => {
+                            try {
+                                bloody_core.PackageBackend.patch_git_dep_version(
+                                    from_manifest, to_name, new_tag, new_ver
+                                )?
+                            } catch {
+                                err => fail CommandError { message: "failed to update git dep '${to_name}' in '${from_manifest}': $err" }
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+
+    bloody_core.Diagnostics.emit(.Info, "set version for ${planned_updates.len()} package(s)")
+    bloody_core.ReleasePlan {
+        updates: move planned_updates
+        release_order: move release_ids
+    }
+}

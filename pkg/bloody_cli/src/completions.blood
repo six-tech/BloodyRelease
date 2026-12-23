@@ -1,0 +1,21 @@
+// Shell completion script generator powered by Blood std `cli.complete`.
+namespace bloody_cli
+
+/// Parses a shell name (`bash`, `zsh`, `fish`) into `cli.Shell`.
+pub fn parse_shell(name: str) -> cli.Shell fails { bloody_core.cmd.CommandError } {
+    let t: str = name.trim()
+    if t == "bash" || t == "Bash" {
+        cli.Shell.Bash
+    } else if t == "zsh" || t == "Zsh" {
+        cli.Shell.Zsh
+    } else if t == "fish" || t == "Fish" {
+        cli.Shell.Fish
+    } else {
+        fail bloody_core.cmd.CommandError { message: "unsupported shell '${name}'. Expected bash, zsh, or fish." }
+    }
+}
+
+/// Generates completion script text for the given shell from `build_cli_spec()`.
+pub fn generate_completion_script(shell: cli.Shell) -> str {
+    cli.complete(build_cli_spec(), shell)
+}

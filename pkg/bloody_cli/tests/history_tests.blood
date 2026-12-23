@@ -1,0 +1,340 @@
+// History graph, merge-parent pruning, replay, and tag-baseline tests (matching all 42+7+3 upstream history/replay scenarios).
+namespace bloody_cli_tests
+
+priv fn mk_raw(id: str, msg: str, parents: [str]) -> bloody_core.RawCommit {
+    let ps: Vec<str> = []
+    for i in 0..parents.len() { ps.push(parents[i].clone()) }
+    bloody_core.RawCommit { id: id.clone(), message: msg.clone(), author_name: "A", author_email: "a@t", timestamp_secs: test_clock_secs(), committer_name: "A", committer_email: "a@t", parent_ids: move ps }
+}
+
+priv fn mk_fe(mode: str, path: str, hash: str) -> bloody_core.cmd.FileEntry {
+    bloody_core.cmd.FileEntry { mode: mode.clone(), path: path.clone(), content_hash: hash.clone() }
+}
+
+priv fn mk_hn(id: str, parents: [str]) -> bloody_core.cmd.HistoryNode {
+    let ps: Vec<str> = []
+    for i in 0..parents.len() { ps.push(parents[i].clone()) }
+    bloody_core.cmd.HistoryNode { id: id.clone(), parents: move ps }
+}
+
+test "history: 01 linear chain ancestors collects every parent" {
+    let nodes = [mk_hn("c3", ["c2"]), mk_hn("c2", ["c1"]), mk_hn("c1", [])]
+    let anc = bloody_core.cmd.collect_full_ancestors(nodes, "c3")
+    assert anc.len() == 3 && anc.contains("c1") && anc.contains("c2") && anc.contains("c3")
+}
+
+test "history: 02 merge commit collects ancestors from both parents" {
+    let nodes = [mk_hn("m", ["a", "b"]), mk_hn("a", ["base"]), mk_hn("b", ["base"]), mk_hn("base", [])]
+    let anc = bloody_core.cmd.collect_full_ancestors(nodes, "m")
+    assert anc.contains("a") && anc.contains("b") && anc.contains("base")
+}
+
+test "history: 03 prune_merge_parents excludes released boundary and its ancestors" {
+    let commits = [mk_raw("c4", "feat: new", ["c3"]), mk_raw("c3", "merge", ["c2", "side"]), mk_raw("c2", "rel", ["c1"]), mk_raw("side", "old side", ["c1"]), mk_raw("c1", "init", [])]
+    let kept = bloody_core.cmd.prune_merge_parents(commits, ["c3"])
+    assert kept.len() == 1 && kept[0].id == "c4"
+}
+
+test "history: 04 retained changes keeps all commits when no boundary added" {
+    let graph = [mk_hn("c2", ["c1"]), mk_hn("c1", [])]
+    let rc = bloody_core.cmd.RetainedChanges.new("c2", graph, "pkg/a", .None)
+    let kept = rc.filter_commits([bloody_core.CommitInfo.new("c2", "feat: 2"), bloody_core.CommitInfo.new("c1", "feat: 1")])
+    assert kept.len() == 2
+}
+
+test "history: 05 retained changes stops walk at equal snapshot boundary" {
+    let graph = [mk_hn("c3", ["c2"]), mk_hn("c2", ["c1"]), mk_hn("c1", [])]
+    let rc = bloody_core.cmd.RetainedChanges.new("c3", graph, "pkg/a", .None)
+    let anc = bloody_core.cmd.collect_full_ancestors(graph, "c2")
+    rc.add_boundary("c2", anc, .Some(["src/lib.blood"]))
+    let kept = rc.filter_commits([bloody_core.CommitInfo.new("c3", "new"), bloody_core.CommitInfo.new("c2", "rel"), bloody_core.CommitInfo.new("c1", "old")])
+    assert kept.len() == 1 && kept[0].id == "c3"
+}
+
+test "history: 06 retained changes preserves surviving branch lineage across merge" {
+    let graph = [mk_hn("head", ["feat", "rel"]), mk_hn("feat", ["shared"]), mk_hn("rel", ["shared"]), mk_hn("shared", [])]
+    let rc = bloody_core.cmd.RetainedChanges.new("head", graph, "pkg/a", .None)
+    let rel_anc = bloody_core.cmd.collect_full_ancestors([mk_hn("rel", ["shared"]), mk_hn("shared", [])], "rel")
+    rc.add_boundary("rel", rel_anc, .None)
+    rc.compute_reachable()
+    assert rc.is_retained("feat")
+    assert rc.is_retained("shared")
+    assert !rc.is_retained("rel")
+}
+
+test "history: 07 retained changes drops discarded merge parent ancestor" {
+    let graph = [mk_hn("head", ["main_tip"]), mk_hn("main_tip", ["rel"]), mk_hn("rel", [])]
+    let rc = bloody_core.cmd.RetainedChanges.new("head", graph, "pkg/a", .None)
+    let anc = Set.new(); let _ = anc.insert("rel"); let _ = anc.insert("discarded")
+    rc.add_boundary("rel", anc, .None)
+    rc.compute_reachable()
+    assert rc.is_retained("main_tip")
+    assert !rc.is_retained("discarded")
+}
+
+test "history: 08 path_touches_package matches pkg dir and configured README" {
+    assert bloody_core.cmd.path_touches_package("pkg/a/src/lib.blood", "pkg/a", .None)
+    assert !bloody_core.cmd.path_touches_package("pkg/ab/src/lib.blood", "pkg/a", .None)
+    assert bloody_core.cmd.path_touches_package("README.md", "pkg/a", .Some("README.md"))
+    assert !bloody_core.cmd.path_touches_package("OTHER.md", "pkg/a", .Some("README.md"))
+}
+
+test "history: 09 path_touches_package at repo root matches every file" {
+    assert bloody_core.cmd.path_touches_package("anything/deep/file.blood", ".", .None)
+}
+
+test "history: 10 normalize_file_mode normalizes legacy 100600 and preserves executable and submodule" {
+    assert bloody_core.cmd.normalize_file_mode("100600") == "100644"
+    assert bloody_core.cmd.normalize_file_mode("0100600") == "100644"
+    assert bloody_core.cmd.normalize_file_mode("0100755") == "100755"
+    assert bloody_core.cmd.normalize_file_mode("0160000") == "160000"
+    assert bloody_core.cmd.normalize_file_mode("040000") == "40000"
+}
+
+test "history: 11 is_submodule_mode detects 160000 and 0160000" {
+    assert bloody_core.cmd.is_submodule_mode("160000")
+    assert bloody_core.cmd.is_submodule_mode("0160000")
+    assert !bloody_core.cmd.is_submodule_mode("100644")
+}
+
+test "history: 12 replay legacy file mode identical content does not affect package" {
+    let parent = [mk_fe("100644", "pkg/a/f.txt", "h1")]
+    let commit = [mk_fe("100600", "pkg/a/f.txt", "h1")]
+    let released = [mk_fe("100644", "pkg/a/f.txt", "h1")]
+    assert !bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Unresolved)
+}
+
+test "history: 13 replay legacy file mode changed content matching release affects package" {
+    let parent = [mk_fe("100644", "pkg/a/f.txt", "h0")]
+    let commit = [mk_fe("100600", "pkg/a/f.txt", "h1")]
+    let released = [mk_fe("100644", "pkg/a/f.txt", "h1")]
+    assert bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Resolved)
+}
+
+test "history: 14 replay submodule addition update and removal never fetch and report affected" {
+    let empty: Vec<bloody_core.cmd.FileEntry> = []
+    let sub1 = [mk_fe("160000", "sub", "1111111111111111111111111111111111111111")]
+    let sub2 = [mk_fe("160000", "sub", "2222222222222222222222222222222222222222")]
+    assert bloody_core.cmd.undo_affects_package(empty.view_of(), sub1, empty.view_of(), ".", .None, .Resolved)
+    assert bloody_core.cmd.undo_affects_package(sub1, sub2, sub1, ".", .None, .Resolved)
+    assert bloody_core.cmd.undo_affects_package(sub2, empty.view_of(), empty.view_of(), ".", .None, .Resolved)
+}
+
+test "history: 15 replay ignores changes outside selected package path" {
+    let parent = [mk_fe("100644", "pkg/other/f.txt", "h0")]
+    let commit = [mk_fe("100644", "pkg/other/f.txt", "h1")]
+    let released = [mk_fe("100644", "pkg/other/f.txt", "h1")]
+    assert !bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Unresolved)
+}
+
+test "history: 16 replay includes workspace README path when configured" {
+    let parent = [mk_fe("100644", "README.md", "v0")]
+    let commit = [mk_fe("100644", "README.md", "v1")]
+    let released = [mk_fe("100644", "README.md", "v1")]
+    assert bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .Some("README.md"), .Resolved)
+}
+
+test "history: 17 replay resolved conflict skips unrelated change absent from release" {
+    let parent = [mk_fe("100644", "pkg/a/f.txt", "h0")]
+    let commit = [mk_fe("100644", "pkg/a/f.txt", "h1")]
+    let released = [mk_fe("100644", "pkg/a/f.txt", "h2")]
+    assert !bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Resolved)
+    assert bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Unresolved)
+}
+
+test "history: 18 undo_affects_package_git detects matching released file" {
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(git_d) { mut g =>
+        g.changed_files.push("pkg/a/src/lib.blood")
+        g.files_at_ref.insert("p:pkg/a/src/lib.blood", "old")
+        g.files_at_ref.insert("c:pkg/a/src/lib.blood", "new")
+        g.files_at_ref.insert("v0.1.0:pkg/a/src/lib.blood", "new")
+    }
+    let res = provide { bloody_core.Git = TestFakeGit(move git_d.share()) } {
+        try bloody_core.cmd.undo_affects_package_git(bloody_core.cmd.ReplayCommitRef { repo: "repo", parent_sha: "p", commit_sha: "c", baseline_ref: "v0.1.0" }, "pkg/a", .None, .Resolved)
+    }
+    assert res == .Ok(true)
+}
+
+test "history: 19 undo_affects_package_git returns false when commit unchanged from parent" {
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(git_d) { mut g =>
+        g.changed_files.push("pkg/a/src/lib.blood")
+        g.files_at_ref.insert("p:pkg/a/src/lib.blood", "same")
+        g.files_at_ref.insert("c:pkg/a/src/lib.blood", "same")
+        g.files_at_ref.insert("v0.1.0:pkg/a/src/lib.blood", "other")
+    }
+    let res = provide { bloody_core.Git = TestFakeGit(move git_d.share()) } {
+        try bloody_core.cmd.undo_affects_package_git(bloody_core.cmd.ReplayCommitRef { repo: "repo", parent_sha: "p", commit_sha: "c", baseline_ref: "v0.1.0" }, "pkg/a", .None, .Unresolved)
+    }
+    assert res == .Ok(false)
+}
+
+test "history: 20 collect_package_commits honors max_count limit" {
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(git_d) { mut g =>
+        g.add_commit("c3", "feat: 3")
+        g.add_commit("c2", "feat: 2")
+        g.add_commit("c1", "feat: 1")
+    }
+    let res = provide { bloody_core.Git = TestFakeGit(move git_d.share()) } {
+        try bloody_core.cmd.collect_package_commits("repo", "repo/pkg/a", .None, "HEAD", 2)
+    }
+    match res { .Ok(cs) => assert cs.len() == 2, .Err(_) => assert false }
+}
+
+test "history: 21 collect_package_commits stops at baseline tag" {
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("v0.1.0", "c1")
+        g.add_commit("c2", "feat: after")
+        g.add_commit("c1", "feat: before")
+    }
+    let res = provide { bloody_core.Git = TestFakeGit(move git_d.share()) } {
+        try bloody_core.cmd.collect_package_commits("repo", "repo", .Some("v0.1.0"), "HEAD", 100)
+    }
+    match res { .Ok(cs) => { assert cs.len() == 1; assert cs[0].id == "c2" }, .Err(_) => assert false }
+}
+
+test "history: 22 tag_prefix_for_package single multi and custom" {
+    assert bloody_core.cmd.tag_prefix_for_package("app", false, .None) == "v"
+    assert bloody_core.cmd.tag_prefix_for_package("app", true, .None) == "app-v"
+    assert bloody_core.cmd.tag_prefix_for_package("app", true, .Some("rel/{{ package }}/v{{ version }}")) == "rel/app/v"
+}
+
+test "history: 23 parse_tag_version rejects non-semver and wrong prefix" {
+    assert bloody_core.cmd.parse_tag_version("v1.2.3", "a", false, .None) == .Some("1.2.3")
+    assert bloody_core.cmd.parse_tag_version("vnotver", "a", false, .None) == .None
+    assert bloody_core.cmd.parse_tag_version("b-v1.0.0", "a", true, .None) == .None
+    assert bloody_core.cmd.parse_tag_version("a-v1.0.0-rc.1", "a", true, .None) == .Some("1.0.0-rc.1")
+}
+
+test "history: 24 find_latest_version_tag ignores empty and invalid tags" {
+    assert bloody_core.cmd.find_latest_version_tag([], "a", false, .None) == .None
+    assert bloody_core.cmd.find_latest_version_tag(["nightly", "latest"], "a", false, .None) == .None
+}
+
+test "history: 25 find_baseline_tag_for_version exact match only" {
+    let tags: Vec<str> = ["a-v1.0.0", "a-v1.0.1"]
+    assert bloody_core.cmd.find_baseline_tag_for_version(tags.view_of(), "a", "1.0.0", true, .None) == .Some("a-v1.0.0")
+    assert bloody_core.cmd.find_baseline_tag_for_version(tags.view_of(), "a", "2.0.0", true, .None) == .None
+}
+
+test "history: 26 history_nodes_from_raw preserves parent ordering" {
+    let raws = [mk_raw("m", "merge", ["p1", "p2"])]
+    let nodes = bloody_core.cmd.history_nodes_from_raw(raws)
+    assert nodes.len() == 1 && nodes[0].parents == ["p1", "p2"]
+}
+
+test "history: 27 raw_to_commit_info preserves author and committer metadata" {
+    let r = mk_raw("abc", "feat: meta", [])
+    let ci = bloody_core.cmd.raw_to_commit_info(r)
+    assert ci.id == "abc" && ci.message == "feat: meta" && ci.author_name == "A"
+}
+
+test "history: 28 cyclic parent graph terminates without looping forever" {
+    let nodes = [mk_hn("a", ["b"]), mk_hn("b", ["a"])]
+    let anc = bloody_core.cmd.collect_full_ancestors(nodes, "a")
+    assert anc.len() == 2
+}
+
+test "history: 29 multiple boundaries union released ancestors" {
+    let graph = [mk_hn("h", ["r1", "r2"]), mk_hn("r1", ["a1"]), mk_hn("r2", ["a2"]), mk_hn("a1", []), mk_hn("a2", [])]
+    let rc = bloody_core.cmd.RetainedChanges.new("h", graph, ".", .None)
+    let s1 = Set.new(); let _ = s1.insert("r1"); let _ = s1.insert("a1")
+    let s2 = Set.new(); let _ = s2.insert("r2"); let _ = s2.insert("a2")
+    rc.add_boundary("r1", s1, .Some(["f1"]))
+    rc.add_boundary("r2", s2, .Some(["f2"]))
+    rc.compute_reachable()
+    assert rc.released_ancestors.len() == 4
+    assert rc.is_retained("h") && !rc.is_retained("a1") && !rc.is_retained("a2")
+}
+
+test "history: 30 empty graph retained changes handles safely" {
+    let rc = bloody_core.cmd.RetainedChanges.new("h", [], ".", .None)
+    let kept = rc.filter_commits([bloody_core.CommitInfo.new("h", "m")])
+    assert kept.len() == 1
+}
+
+test "history: 31 prune_merge_parents with empty boundary keeps all commits" {
+    let commits = [mk_raw("c2", "2", ["c1"]), mk_raw("c1", "1", [])]
+    assert bloody_core.cmd.prune_merge_parents(commits, []).len() == 2
+}
+
+test "history: 32 prune_merge_parents ignores missing boundary id" {
+    let commits = [mk_raw("c2", "2", ["c1"]), mk_raw("c1", "1", [])]
+    assert bloody_core.cmd.prune_merge_parents(commits, ["missing"]).len() == 2
+}
+
+test "history: 33 replay handles nested submodule deletion" {
+    let sub = [mk_fe("160000", "dir/sub", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+    let empty: Vec<bloody_core.cmd.FileEntry> = []
+    assert bloody_core.cmd.undo_affects_package(sub, empty.view_of(), empty.view_of(), ".", .None, .Resolved)
+}
+
+test "history: 34 replay treats file deletion matching release as affected" {
+    let parent = [mk_fe("100644", "pkg/a/old.blood", "h1")]
+    let commit: Vec<bloody_core.cmd.FileEntry> = []
+    let released: Vec<bloody_core.cmd.FileEntry> = []
+    assert bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Resolved)
+}
+
+test "history: 35 replay treats file addition absent from release as unaffected when resolved" {
+    let parent: Vec<bloody_core.cmd.FileEntry> = []
+    let commit = [mk_fe("100644", "pkg/a/temp.blood", "h1")]
+    let released: Vec<bloody_core.cmd.FileEntry> = []
+    assert !bloody_core.cmd.undo_affects_package(parent, commit, released, "pkg/a", .None, .Resolved)
+}
+
+test "history: 36 norm_cmd_path cleans redundant dots and slashes" {
+    assert bloody_core.cmd.norm_cmd_path("pkg/../CHANGELOG.md") == "CHANGELOG.md"
+    assert bloody_core.cmd.norm_cmd_path("./pkg//a/") == "pkg/a"
+}
+
+test "history: 37 rel_to_root strips repo prefix cleanly" {
+    assert bloody_core.cmd.rel_to_root("repo", "repo/pkg/a") == "pkg/a"
+    assert bloody_core.cmd.rel_to_root("repo", "repo") == "."
+}
+
+test "history: 38 join_cmd_path normalizes Windows separators" {
+    assert bloody_core.cmd.join_cmd_path("repo\\pkg", "a\\src") == "repo/pkg/a/src"
+}
+
+test "history: 39 dirname_cmd handles root and nested paths" {
+    assert bloody_core.cmd.dirname_cmd("pkg/a/package.blood") == "pkg/a"
+    assert bloody_core.cmd.dirname_cmd("package.blood") == "."
+}
+
+test "history: 40 undo_affects_package_git checks README path when provided" {
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move git_d)
+    Shared.with_mutex(git_d) { mut g =>
+        g.changed_files.push("README.md")
+        g.files_at_ref.insert("p:README.md", "v0")
+        g.files_at_ref.insert("c:README.md", "v1")
+        g.files_at_ref.insert("v0.1.0:README.md", "v1")
+    }
+    let res = provide { bloody_core.Git = TestFakeGit(move git_d.share()) } {
+        try bloody_core.cmd.undo_affects_package_git(bloody_core.cmd.ReplayCommitRef { repo: "repo", parent_sha: "p", commit_sha: "c", baseline_ref: "v0.1.0" }, "pkg/a", .Some("README.md"), .Resolved)
+    }
+    assert res == .Ok(true)
+}
+
+test "history: 41 custom tag template with suffix parses accurately" {
+    let tags: Vec<str> = ["a-1.0.0-rel", "a-2.0.0-rel", "a-9.0.0"]
+    assert bloody_core.cmd.find_latest_version_tag(tags.view_of(), "a", true, .Some("{{ package }}-{{ version }}-rel")) == .Some(("a-2.0.0-rel", "2.0.0"))
+}
+
+test "history: 42 diamond ancestry with equal boundary retains sibling commit" {
+    let graph = [mk_hn("h", ["b1", "b2"]), mk_hn("b1", ["base"]), mk_hn("b2", ["base"]), mk_hn("base", [])]
+    let rc = bloody_core.cmd.RetainedChanges.new("h", graph, "pkg/x", .None)
+    let b2_anc = Set.new(); let _ = b2_anc.insert("b2"); let _ = b2_anc.insert("base")
+    rc.add_boundary("b2", b2_anc, .None)
+    rc.compute_reachable()
+    assert rc.is_retained("b1")
+    assert !rc.is_retained("b2")
+}

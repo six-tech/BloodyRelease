@@ -1,0 +1,233 @@
+// -O3 benchmarks for bloody_core hot paths (REQ-13).
+namespace bloody_core
+
+priv fn build_commit_messages(count: u64, include_breaking: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    for i in 0..count {
+        let m: u64 = i % 6
+        if include_breaking && m == 5 {
+            out.push("feat(api)!: change contract item ${i}")
+        } else if include_breaking && m == 4 {
+            out.push("refactor(core): internal cleanup ${i}\n\nBREAKING CHANGE: dropped old field ${i}")
+        } else if m == 0 {
+            out.push("feat(parser): add rule ${i}")
+        } else if m == 1 {
+            out.push("fix(changelog): preserve CRLF line ${i}")
+        } else if m == 2 {
+            out.push("chore(deps): update ref ${i}")
+        } else if m == 3 {
+            out.push("docs: clarify usage ${i}")
+        } else if m == 4 {
+            out.push("fix: handle edge case ${i}")
+        } else {
+            out.push("merge branch feature-${i} into main")
+        }
+    }
+    out
+}
+
+priv fn build_next_version_commits(count: u64) -> Vec<str> {
+    // Keep non-terminating fix/chore/docs entries across the slice and place feat at the end
+    // so compute_next scans all 1,000 commits instead of short-circuiting on index 0.
+    let out: Vec<str> = Vec.with_capacity<str>(count)
+    if count == 0 {
+        return out
+    }
+    for i in 0..(count - 1) {
+        let m: u64 = i % 3
+        if m == 0 {
+            out.push("fix(core): resolve issue ${i}")
+        } else if m == 1 {
+            out.push("chore(ci): tune step ${i}")
+        } else {
+            out.push("docs: polish section ${i}")
+        }
+    }
+    out.push("feat(release): publish bundle")
+    out
+}
+
+priv fn build_bench_dag_edges(node_count: u64) -> Vec<DepEdge> {
+    let edges: Vec<DepEdge> = Vec.with_capacity<DepEdge>(node_count * 3)
+    for i in 1..node_count {
+        edges.push(DepEdge {
+            from: PackageId { raw: i.to_u32() }
+            to: PackageId { raw: (i - 1).to_u32() }
+            kind: .Workspace
+        })
+        if i >= 2 {
+            edges.push(DepEdge {
+                from: PackageId { raw: i.to_u32() }
+                to: PackageId { raw: (i / 2).to_u32() }
+                kind: .Workspace
+            })
+        }
+        if i >= 7 && i % 4 == 0 {
+            edges.push(DepEdge {
+                from: PackageId { raw: i.to_u32() }
+                to: PackageId { raw: (i - 7).to_u32() }
+                kind: .Path
+            })
+        }
+    }
+    edges
+}
+
+priv fn build_render_commits_ctx(count: u64) -> TemplateContext {
+    let items: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(count)
+    for i in 0..count {
+        let obj: TemplateValue = .Object { fields: [] }
+        let mod4: u64 = i % 4
+        let grp: str = if mod4 == 0 {
+            "added"
+        } else if mod4 == 1 {
+            "fixed"
+        } else if mod4 == 2 {
+            "changed"
+        } else {
+            "documentation"
+        }
+        obj.object_set("group", .Str { v: grp })
+        if i % 2 == 0 {
+            obj.object_set("scope", .Str { v: "core" })
+        } else {
+            obj.object_set("scope", .Null)
+        }
+        obj.object_set("breaking", .Bool { v: i % 17 == 0 })
+        obj.object_set("message", .Str { v: "commit message entry #${i} with realistic text" })
+        let links: Vec<TemplateValue> = []
+        if i % 3 == 0 {
+            let lobj: TemplateValue = .Object { fields: [] }
+            lobj.object_set("text", .Str { v: "#${100 + i}" })
+            lobj.object_set("href", .Str { v: "https://github.com/six-tech/BloodyRelease/pull/${100 + i}" })
+            links.push(move lobj)
+        }
+        obj.object_set("links", .List { items: move links })
+        items.push(move obj)
+    }
+    let ctx: TemplateContext = TemplateContext.with_capacity(6)
+    ctx.insert_str("version", "1.4.0")
+    ctx.insert_str("package", "bloody_core")
+    ctx.insert_int("timestamp", 1766518410)
+    ctx.insert_str("release_link", "https://github.com/six-tech/BloodyRelease/compare/v1.3.0...v1.4.0")
+    ctx.insert("commits", .List { items: move items })
+    ctx
+}
+
+priv fn build_large_changelog(release_count: u64, entries_per_release: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(release_count * entries_per_release * 64 + 512)
+    b.push_str(CHANGELOG_HEADER)
+    b.push_byte('\n')
+    for r in 0..release_count {
+        let ver_num: u64 = release_count - r
+        b.push_str("## [1.")
+        b.push_u64(ver_num)
+        b.push_str(".0](https://github.com/six-tech/BloodyRelease/releases/tag/v1.")
+        b.push_u64(ver_num)
+        b.push_str(".0) - 2026-12-23\n\n### Added\n\n")
+        for e in 0..entries_per_release {
+            b.push_str("- *(core)* implement changelog scanner step ")
+            b.push_u64(r)
+            b.push_byte('.')
+            b.push_u64(e)
+            b.push_str(" (#")
+            b.push_u64(1000 + r * entries_per_release + e)
+            b.push_str(")\n")
+        }
+        b.push_byte('\n')
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => CHANGELOG_HEADER
+    }
+}
+
+pub fn bench_conventional_1k(mut b: std.perf.Bencher) -> u64 {
+    let msgs: Vec<str> = build_commit_messages(1000, true)
+    let acc: u64 = 0u64
+    while b.step() {
+        for i in 0..msgs.len() {
+            match parse_span(msgs[i]) {
+                .Some(sp) => {
+                    acc = acc.wrapping_add(sp.desc_span.end)
+                    if sp.breaking {
+                        acc = acc.wrapping_add(1u64)
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    acc
+}
+
+pub fn bench_next_version_1k(mut b: std.perf.Bencher) -> u64 {
+    let commits: Vec<str> = build_next_version_commits(1000)
+    let current: semver.Version = semver.Version { major: 1, minor: 2, patch: 3 }
+    let updater: VersionUpdater = VersionUpdater.new()
+    let acc: u64 = 0u64
+    while b.step() {
+        let next_v: semver.Version = compute_next(current, commits.view_of(), updater)
+        acc = acc.wrapping_add(next_v.major).wrapping_add(next_v.minor).wrapping_add(next_v.patch)
+    }
+    acc
+}
+
+pub fn bench_topo_sort_100(mut b: std.perf.Bencher) -> u64 {
+    let node_count: u64 = 100
+    let edges: Vec<DepEdge> = build_bench_dag_edges(node_count)
+    let scratch: TopoScratch = TopoScratch.with_capacity(node_count, edges.len())
+    let out: Vec<PackageId> = Vec.with_capacity<PackageId>(node_count)
+    let acc: u64 = 0u64
+    while b.step() {
+        let count: u64 = try {
+            topo_sort_into(node_count, edges.view_of(), mut scratch, mut out)?
+            out.len().wrapping_add(out[out.len() - 1].raw.to_u64())
+        } catch {
+            CycleError { .. } => 0u64
+        }
+        acc = acc.wrapping_add(count)
+    }
+    acc
+}
+
+pub fn bench_changelog_render_200(mut b: std.perf.Bencher) -> u64 {
+    let tpl_res: std.Result<Template, TemplateError> = try Template.compile(default_changelog_body(), true)
+    let .Ok(tpl) = tpl_res else {
+        return 0u64
+    }
+    let ctx: TemplateContext = build_render_commits_ctx(200)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32768)
+    let sc: TemplateScratch = TemplateScratch.new()
+    // Warm up reusable buffers before steady-state measurement.
+    let _warm: std.Result<(), TemplateError> = try render_into(tpl, ctx, mut out, mut sc)
+    let acc: u64 = 0u64
+    while b.step() {
+        out.clear()
+        let rendered_len: u64 = try {
+            render_into(tpl, ctx, mut out, mut sc)?
+            out.len()
+        } catch {
+            TemplateError { .. } => 0u64
+        }
+        acc = acc.wrapping_add(rendered_len)
+    }
+    acc
+}
+
+pub fn bench_changelog_parse_large(mut b: std.perf.Bencher) -> u64 {
+    let doc: str = build_large_changelog(60, 20)
+    let acc: u64 = 0u64
+    while b.step() {
+        match parse_header_span(doc) {
+            .Some(sp) => acc = acc.wrapping_add(sp.end)
+            .None => ()
+        }
+        match last_release_span(doc) {
+            .Some(rel) => acc = acc.wrapping_add(rel.notes.end)
+            .None => ()
+        }
+    }
+    acc
+}

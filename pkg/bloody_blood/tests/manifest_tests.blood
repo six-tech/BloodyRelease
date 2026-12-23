@@ -221,3 +221,190 @@ test "zero_alloc_manifest_patch_planning" {
     assert gp.version_edit.is_some()
     assert backend_version() == "0.1.0"
 }
+
+priv struct MtFsState {
+    pub files: Map<str, str>
+}
+
+priv fn mt_fs_read_text(state: view Shared<Mutex<MtFsState>>, path: str) -> str fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let opt: Option<str> = Shared.with_mutex(state) { mut st =>
+        st.files.lookup(norm)
+    }
+    match opt {
+        .Some(txt) => txt
+        .None => fail .NotFound { path: path.clone() }
+    }
+}
+
+priv fn mt_fs_write_text(state: view Shared<Mutex<MtFsState>>, path: str, content: str) {
+    let norm: str = norm_rel_path(path)
+    Shared.with_mutex(state) { mut st =>
+        st.files.insert(norm, content.clone())
+    }
+}
+
+priv layer MtFs(move state: Shared<Mutex<MtFsState>>): bloody_core.Fs {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } { mt_fs_read_text(state, path)? }
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } {
+        std.bytes.of_str(mt_fs_read_text(state, path)?)
+    }
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } { mt_fs_write_text(state, path, content) }
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } {
+        let txt: str = std.text.from_utf8_slice(content) catch {
+            std.Malformed { .. } => fail .Io { message: "invalid utf8" }
+        }
+        mt_fs_write_text(state, path, txt)
+    }
+    fn exists(path: str) -> bool {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => st.files.contains(norm) }
+    }
+    fn is_dir(path: str) -> bool {
+        let _ = path
+        false
+    }
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } {
+        let _ = path
+        []
+    }
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+    }
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+    }
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+    }
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } {
+        prefix.clone()
+    }
+}
+
+priv layer MtGit: bloody_core.Git {
+    fn repo_root(path: str) -> str fails { bloody_core.GitError } { path.clone() }
+    fn current_branch(repo: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        .Some("main")
+    }
+    fn is_clean(repo: str) -> bool fails { bloody_core.GitError } {
+        let _ = repo
+        true
+    }
+    fn head_commit(repo: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        "head"
+    }
+    fn remote_url(repo: str, remote: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = remote
+        ""
+    }
+    fn list_tags(repo: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo
+        []
+    }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = tag
+        .None
+    }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<bloody_core.RawCommit> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = from_ref
+        let _ = to_ref
+        let _ = paths
+        let _ = max_count
+        []
+    }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = shas
+        Map.new()
+    }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = git_ref
+        let _ = rel_path
+        .None
+    }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = base_ref
+        let _ = head_ref
+        let _ = prefix
+        []
+    }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = branch
+        let _ = create
+    }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = message
+        "sha"
+    }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = tag
+        let _ = message
+    }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = remote
+        let _ = refspec
+        let _ = force
+    }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = dir
+        let _ = git_ref
+    }
+    fn remove_worktree(repo: str, dir: str) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = dir
+    }
+}
+
+priv layer MtProc: bloody_core.Process {
+    fn run(program: str, args: [str], cwd: Option<str>, env: [bloody_core.HttpHeader]) -> bloody_core.ProcessOutput fails { bloody_core.ProcessError } {
+        let _ = program
+        let _ = args
+        let _ = cwd
+        let _ = env
+        bloody_core.ProcessOutput { exit_code: 0, stdout: [], stderr: [] }
+    }
+}
+
+test "backend_patch_version_dispatches_workspace_and_package" {
+    let st: MtFsState = MtFsState { files: Map.new() }
+    st.files.insert("ws/workspace.blood", "/// Root\r\nWorkspace {\r\n    version: \"0.1.0\",\r\n    members: [\"pkg/*\"],\r\n}\r\n")
+    st.files.insert("ws_omit/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+    st.files.insert("alt/custom.blood", "// comment\nWorkspace {\n    version: \"0.2.0\"\n    members: [\"a\"]\n}\n")
+    st.files.insert("pkg/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n}\n")
+    let sh: Shared<Mutex<MtFsState>> = Shared.new(Mutex.new(move st))
+    let sh_read: Shared<Mutex<MtFsState>> = sh.share()
+    defer Shared.release_mutex(move sh_read)
+    provide {
+        MtFs(move sh)
+        MtGit
+        MtProc
+        bloody_core.Diagnostics.Noop
+        BloodBackend
+    } {
+        bloody_core.PackageBackend.patch_version("ws/workspace.blood", "1.2.3")?
+        bloody_core.PackageBackend.patch_version("ws_omit/workspace.blood", "2.0.0")?
+        bloody_core.PackageBackend.patch_version("alt/custom.blood", "0.3.0")?
+        bloody_core.PackageBackend.patch_version("pkg/package.blood", "0.4.0")?
+    }
+    let ws_out: Option<str> = Shared.with_mutex(sh_read) { mut s => s.files.lookup("ws/workspace.blood") }
+    assert ws_out == .Some("/// Root\r\nWorkspace {\r\n    version: \"1.2.3\",\r\n    members: [\"pkg/*\"],\r\n}\r\n")
+    let omit_out: Option<str> = Shared.with_mutex(sh_read) { mut s => s.files.lookup("ws_omit/workspace.blood") }
+    assert omit_out == .Some("Workspace {\n    members: [\"pkg/*\"]\n    version: \"2.0.0\"\n}\n")
+    let alt_out: Option<str> = Shared.with_mutex(sh_read) { mut s => s.files.lookup("alt/custom.blood") }
+    assert alt_out == .Some("// comment\nWorkspace {\n    version: \"0.3.0\"\n    members: [\"a\"]\n}\n")
+    let pkg_out: Option<str> = Shared.with_mutex(sh_read) { mut s => s.files.lookup("pkg/package.blood") }
+    assert pkg_out == .Some("Package {\n    name: \"demo\"\n    version: \"0.4.0\"\n}\n")
+}

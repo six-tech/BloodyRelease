@@ -1,0 +1,782 @@
+// Release planning and package update command producing the immutable ReleasePlan SSOT (caps: []).
+namespace bloody_core.cmd
+
+pub struct UpdateRequest {
+    pub manifest_path: str
+    pub config: bloody_core.Config
+    pub repo_dir: Option<str> = .None
+    pub release_date_secs: Option<i64> = .None
+    pub dry_run: bool = false
+    pub write_changes: bool = true
+    pub single_package: Option<str> = .None
+    pub remote_name: str = "origin"
+    pub forge_kind: Option<bloody_core.ForgeKind> = .None
+    pub allow_dirty: bool = false
+}
+
+pub fn UpdateRequest.new(manifest_path: str, move config: bloody_core.Config) -> UpdateRequest {
+    UpdateRequest {
+        manifest_path: manifest_path.clone()
+        config: move config
+    }
+}
+
+pub struct UpdateResult {
+    pub plan: bloody_core.ReleasePlan
+    pub graph: bloody_core.WorkspaceGraph
+    pub workspace_version: Option<str>
+    pub updated_files: Vec<str>
+    pub summary_text: str
+    pub json_summary: str
+}
+
+priv struct PlannedDraft {
+    pub pkg_idx: u64
+    pub diff: bloody_core.PackageDiff
+    pub prev_version: str
+    pub next_version: str
+    pub is_first_release: bool
+    pub baseline_tag: Option<str>
+    pub changelog_path: Option<str>
+}
+
+priv fn build_remote_info(repo_url: Option<bloody_core.RepoUrl>) -> Option<bloody_core.Remote> {
+    match repo_url {
+        .Some(url) => .Some(bloody_core.Remote {
+            owner: url.owner.clone()
+            repo: url.name.clone()
+            link: url.full_host()
+            contributors: []
+        })
+        .None => .None
+    }
+}
+
+priv fn format_release_commits_regex(pattern: Option<str>) -> Option<regex.Matcher> fails { CommandError } {
+    match pattern {
+        .Some(pat) => {
+            let m: regex.Matcher = try {
+                regex.Matcher.compile(pat, regex.CompileOptions {})?
+            } catch {
+                err => fail CommandError { message: "invalid release_commits regex '${pat}': $err" }
+            }
+            .Some(move m)
+        }
+        .None => .None
+    }
+}
+
+priv fn extract_breaking_summary(changelog_entry: Option<str>) -> Option<str> {
+    let .Some(entry) = changelog_entry else { return .None }
+    let lines: Vec<str> = entry.lines()
+    let found: Vec<str> = []
+    for i in 0..lines.len() {
+        let ln: view str = lines[i]
+        if ln.contains("BREAKING CHANGE") || ln.contains("[**breaking**]") {
+            found.push(ln.to_owned())
+        }
+    }
+    if found.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(found, "\n"))
+    }
+}
+
+priv fn max_version_str(a: str, b: str) -> str fails { CommandError } {
+    let va: semver.Version = parse_semver_cmd(a)?
+    let vb: semver.Version = parse_semver_cmd(b)?
+    if semver_gt(vb, va) { b.clone() } else { a.clone() }
+}
+
+priv fn find_draft_idx(drafts: [PlannedDraft], pkg_idx: u64) -> Option<u64> {
+    for i in 0..drafts.len() {
+        if drafts[i].pkg_idx == pkg_idx {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_included_commits(
+    eff: bloody_core.EffectivePackageConfig
+    graph: bloody_core.WorkspaceGraph
+    diffs: [bloody_core.PackageDiff]
+    mut target: bloody_core.PackageDiff
+) {
+    for i in 0..eff.changelog_include.len() {
+        let inc_name: str = eff.changelog_include[i]
+        let .Some(inc_id) = graph.find_id(inc_name) else { continue }
+        let inc_idx: u64 = inc_id.raw.to_u64()
+        if inc_idx < diffs.len() {
+            target.include_commits(diffs[inc_idx].commits.view_of())
+        }
+    }
+}
+
+priv fn gather_all_commits(diff: view bloody_core.PackageDiff) -> Vec<bloody_core.CommitInfo> {
+    let out: Vec<bloody_core.CommitInfo> = Vec.with_capacity<bloody_core.CommitInfo>(
+        diff.commits.len() + diff.included_commits.len()
+    )
+    for i in 0..diff.commits.len() {
+        out.push(diff.commits[i].clone())
+    }
+    for i in 0..diff.included_commits.len() {
+        out.push(diff.included_commits[i].clone())
+    }
+    out
+}
+
+priv fn commit_messages(commits: [bloody_core.CommitInfo]) -> Vec<str> {
+    let msgs: Vec<str> = Vec.with_capacity<str>(commits.len())
+    for i in 0..commits.len() {
+        msgs.push(commits[i].message.clone())
+    }
+    msgs
+}
+
+priv fn clone_diff(d: view bloody_core.PackageDiff) -> bloody_core.PackageDiff {
+    bloody_core.PackageDiff {
+        commits: d.commits.clone()
+        included_commits: d.included_commits.clone()
+        files_changed: d.files_changed
+        deps_changed: d.deps_changed
+        latest_tag: d.latest_tag.clone()
+        is_version_tagged: d.is_version_tagged
+        last_released_version: d.last_released_version.clone()
+    }
+}
+
+priv fn package_diff_for_node(
+    repo: str
+    pkg: view bloody_core.PackageSpec
+    eff: bloody_core.EffectivePackageConfig
+    tags: [str]
+    is_multi: bool
+    max_analyze: u64
+) -> (bloody_core.PackageDiff, Option<str>) needs { bloody_core.Git, bloody_core.PackageBackend } fails { CommandError } {
+    let latest_tag_opt: Option<(str, str)> = find_latest_version_tag(
+        tags, pkg.name, is_multi, eff.git_tag_name
+    )
+    let baseline_tag: Option<str> = match latest_tag_opt {
+        .Some((tag, _)) => .Some(tag.clone())
+        .None => .None
+    }
+    let backend_diff: bloody_core.PackageDiff = try {
+        bloody_core.PackageBackend.diff_package(repo, pkg.clone(), baseline_tag)?
+    } catch {
+        err => fail CommandError { message: "failed to diff package '${pkg.name}': $err" }
+    }
+    let commits: Vec<bloody_core.CommitInfo> = if !backend_diff.commits.is_empty() {
+        backend_diff.commits.clone()
+    } else {
+        collect_package_commits(repo, pkg.root_dir, baseline_tag, "HEAD", max_analyze)?
+    }
+    let ver_tagged: bool = is_version_tagged(tags, pkg.name, pkg.version, is_multi, eff.git_tag_name)
+    let last_ver: Option<str> = match latest_tag_opt {
+        .Some((_, v)) => .Some(v)
+        .None => backend_diff.last_released_version.clone()
+    }
+    let merged: bloody_core.PackageDiff = bloody_core.PackageDiff {
+        commits: move commits
+        included_commits: backend_diff.included_commits.clone()
+        files_changed: backend_diff.files_changed || !backend_diff.commits.is_empty()
+        deps_changed: backend_diff.deps_changed
+        latest_tag: baseline_tag.clone()
+        is_version_tagged: ver_tagged
+        last_released_version: last_ver
+    }
+    (move merged, baseline_tag)
+}
+
+/// Formats a human-readable Markdown summary matching release-plz `PackagesUpdate::summary()`.
+pub fn update_summary(plan: bloody_core.ReleasePlan) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    for i in 0..plan.updates.len() {
+        let u: view bloody_core.PlannedPackageUpdate = plan.updates[i]
+        if u.previous_version == u.next_version {
+            out.push_str("\n* `")
+            out.push_str(u.name)
+            out.push_str("`: ")
+            out.push_str(u.next_version)
+        } else {
+            out.push_str("\n* `")
+            out.push_str(u.name)
+            out.push_str("`: ")
+            out.push_str(u.previous_version)
+            out.push_str(" -> ")
+            out.push_str(u.next_version)
+        }
+    }
+    out.push_byte('\n')
+    for i in 0..plan.updates.len() {
+        let u: view bloody_core.PlannedPackageUpdate = plan.updates[i]
+        match u.breaking_changes {
+            .Some(bc) => {
+                out.push_str("\n### Breaking changes in `")
+                out.push_str(u.name)
+                out.push_str("`\n\n```text\n")
+                out.push_str(bc)
+                out.push_str("\n```\n")
+            }
+            .None => ()
+        }
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "error: invalid UTF-8 in update summary"
+    }
+}
+
+/// Encodes the ReleasePlan summary as JSON for `-o json`.
+pub fn update_json(plan: bloody_core.ReleasePlan, workspace_version: Option<str>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let need_comma: bool = false
+    match workspace_version {
+        .Some(wv) => {
+            bloody_core.json_push_str_field(mut out, "workspace_version", wv, false)
+            need_comma = true
+        }
+        .None => ()
+    }
+    if need_comma {
+        out.push_byte(',')
+    }
+    out.push_str("\"updates\":[")
+    for i in 0..plan.updates.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let u: view bloody_core.PlannedPackageUpdate = plan.updates[i]
+        out.push_byte('{')
+        bloody_core.json_push_str_field(mut out, "name", u.name, false)
+        bloody_core.json_push_str_field(mut out, "previous_version", u.previous_version, true)
+        bloody_core.json_push_str_field(mut out, "next_version", u.next_version, true)
+        bloody_core.json_push_str_field(mut out, "tag_name", u.tag_name, true)
+        bloody_core.json_push_bool_field(mut out, "is_first_release", u.is_first_release, .Next)
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{}"
+    }
+}
+/// Computes the single immutable ReleasePlan SSOT without mutating manifests or changelogs.
+pub fn plan_release(
+    req: UpdateRequest
+) -> UpdateResult needs { bloody_core.Fs, bloody_core.Git, bloody_core.Clock, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { CommandError } {
+    let graph: bloody_core.WorkspaceGraph = try {
+        bloody_core.PackageBackend.discover(req.manifest_path)?
+    } catch {
+        err => fail CommandError { message: "failed to discover workspace '${req.manifest_path}': $err" }
+    }
+    let order: Vec<bloody_core.PackageId> = try {
+        bloody_core.compute_release_order(graph)?
+    } catch {
+        err => fail CommandError { message: "dependency cycle detected: $err" }
+    }
+    let repo: str = match req.repo_dir {
+        .Some(d) => norm_cmd_path(d)
+        .None => {
+            let start_dir: str = if graph.root_dir.is_empty() { "." } else { graph.root_dir }
+            try {
+                bloody_core.Git.repo_root(start_dir)?
+            } catch {
+                err => fail CommandError { message: "failed to locate git repository root: $err" }
+            }
+        }
+    }
+    let tags: Vec<str> = try {
+        bloody_core.Git.list_tags(repo)?
+    } catch {
+        err => fail CommandError { message: "failed to list git tags: $err" }
+    }
+    let repo_url: Option<bloody_core.RepoUrl> = resolve_repo_url(repo, req.config.workspace.repo_url)
+    let forge_kind: bloody_core.ForgeKind = match req.forge_kind {
+        .Some(fk) => fk
+        .None => match repo_url {
+            .Some(u) => if u.is_on_github() { .GitHub } else if u.host.contains("gitlab") { .GitLab } else { .Gitea }
+            .None => .GitHub
+        }
+    }
+    let cl_section: bloody_core.ChangelogSectionConfig = resolve_changelog_config(req.config, graph.root_dir)?
+    let release_commits_re: Option<regex.Matcher> = format_release_commits_regex(req.config.workspace.release_commits)?
+    let is_multi: bool = graph.packages.len() > 1
+    let max_analyze: u64 = req.config.workspace.max_analyze_commits.to_u64()
+    let release_ts: i64 = match req.release_date_secs {
+        .Some(t) => t
+        .None => bloody_core.Clock.now_utc_unix_secs()
+    }
+    let deps_update_enabled: bool = req.config.workspace.dependencies_update ?? true
+
+    // Phase 1: Diff every package against its baseline tag.
+    let diffs: Vec<bloody_core.PackageDiff> = Vec.with_capacity<bloody_core.PackageDiff>(graph.packages.len())
+    let baselines: Vec<Option<str>> = Vec.with_capacity<Option<str>>(graph.packages.len())
+    for i in 0..graph.packages.len() {
+        let pkg: view bloody_core.PackageSpec = graph.packages[i]
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        let (d, bt) = package_diff_for_node(repo, pkg, eff, tags.view_of(), is_multi, max_analyze)?
+        diffs.push(move d)
+        baselines.push(bt)
+    }
+
+    // Include cross-package changelog commits (`changelog_include`).
+    for i in 0..graph.packages.len() {
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(graph.packages[i].name)
+        if !eff.changelog_include.is_empty() {
+            let cur: bloody_core.PackageDiff = clone_diff(diffs[i])
+            collect_included_commits(eff, graph, diffs.view_of(), mut cur)
+            let _ = std.mem.replace(mut diffs[i], move cur)
+        }
+    }
+
+    // Phase 2: Compute version groups matching `release_commits` regex and group target versions.
+    let groups_with_release_commit: Set<str> = Set.new()
+    for i in 0..graph.packages.len() {
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(graph.packages[i].name)
+        match (eff.version_group, release_commits_re) {
+            (.Some(g), .Some(re)) => {
+                if diffs[i].any_commit_matches(re) {
+                    let _ = groups_with_release_commit.insert(g.clone())
+                }
+            }
+            _ => ()
+        }
+    }
+
+    let group_next_ver: Map<str, str> = Map.new()
+    let drafts: Vec<PlannedDraft> = []
+    for oi in 0..order.len() {
+        let pkg_idx: u64 = order[oi].raw.to_u64()
+        let pkg: view bloody_core.PackageSpec = graph.packages[pkg_idx]
+        if !matches_single_package(req.single_package, pkg.name) {
+            continue
+        }
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        if eff.mode == .Disabled {
+            continue
+        }
+        let diff: view bloody_core.PackageDiff = diffs[pkg_idx]
+        let group_matches: bool = match eff.version_group {
+            .Some(g) => groups_with_release_commit.contains(g)
+            .None => false
+        }
+        let passes_release_commits: bool = match release_commits_re {
+            .Some(re) => diff.any_commit_matches(re) || group_matches
+            .None => true
+        }
+        if !passes_release_commits {
+            bloody_core.Diagnostics.emit(.Info, "${pkg.name}: no commit matches release_commits regex")
+            continue
+        }
+        let cur_ver: semver.Version = parse_semver_cmd(pkg.version)?
+        let msgs: Vec<str> = commit_messages(gather_all_commits(diff).view_of())
+        let updater: bloody_core.VersionUpdater = version_updater_from_config(eff)?
+        let is_first: bool = baselines[pkg_idx].is_none() && !diff.is_version_tagged
+        let already_bumped: bool = !diff.is_version_tagged && diff.has_commits()
+        let candidate_ver: str = if is_first || already_bumped {
+            pkg.version.clone()
+        } else if diff.should_update_version() || (diff.has_commits() && baselines[pkg_idx].is_some()) {
+            let bumped: semver.Version = updater.increment(cur_ver, msgs.view_of())
+            std.text.show(bumped)
+        } else {
+            pkg.version.clone()
+        }
+        match eff.version_group {
+            .Some(g) => {
+                let best: str = match group_next_ver.lookup(g) {
+                    .Some(prev_max) => max_version_str(prev_max, candidate_ver)?
+                    .None => candidate_ver.clone()
+                }
+                group_next_ver.insert(g.clone(), best)
+            }
+            .None => ()
+        }
+        let should_include: bool = (candidate_ver != pkg.version)
+            || (is_first && (diff.has_commits() || diff.files_changed))
+            || already_bumped
+        if should_include {
+            let prev_v: str = match diff.last_released_version {
+                .Some(lv) => lv.clone()
+                .None => pkg.version.clone()
+            }
+            let cl_path: Option<str> = if eff.changelog_update {
+                .Some(bloody_core.default_changelog_path(pkg.root_dir, graph.root_dir, eff.changelog_path))
+            } else {
+                .None
+            }
+            drafts.push(PlannedDraft {
+                pkg_idx: pkg_idx
+                diff: clone_diff(diff)
+                prev_version: prev_v
+                next_version: candidate_ver
+                is_first_release: is_first
+                baseline_tag: baselines[pkg_idx].clone()
+                changelog_path: cl_path
+            })
+        }
+    }
+
+    // Phase 3: Align version groups to group max and propagate dependency bumps in topological order.
+    let updated_set: Set<u64> = Set.new()
+    for i in 0..drafts.len() {
+        let pkg: view bloody_core.PackageSpec = graph.packages[drafts[i].pkg_idx]
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        match eff.version_group {
+            .Some(g) => {
+                match group_next_ver.lookup(g) {
+                    .Some(gver) => {
+                        drafts[i].next_version = gver
+                    }
+                    .None => ()
+                }
+            }
+            .None => ()
+        }
+        let _ = updated_set.insert(drafts[i].pkg_idx)
+    }
+
+    for oi in 0..order.len() {
+        let pkg_idx: u64 = order[oi].raw.to_u64()
+        if updated_set.contains(pkg_idx) {
+            continue
+        }
+        let pkg: view bloody_core.PackageSpec = graph.packages[pkg_idx]
+        if !matches_single_package(req.single_package, pkg.name) {
+            continue
+        }
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        if eff.mode == .Disabled {
+            continue
+        }
+        let g_target: Option<str> = match eff.version_group {
+            .Some(g) => {
+                let any_upd: bool = for j in 0..drafts.len() {
+                    let other_eff: bloody_core.EffectivePackageConfig = req.config.effective_package(graph.packages[drafts[j].pkg_idx].name)
+                    if other_eff.version_group == .Some(g.clone()) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if any_upd { group_next_ver.lookup(g) } else { .None }
+            }
+            .None => .None
+        }
+        match g_target {
+            .Some(gver) => {
+                if gver != pkg.version {
+                    let cl_path: Option<str> = if eff.changelog_update {
+                        .Some(bloody_core.default_changelog_path(pkg.root_dir, graph.root_dir, eff.changelog_path))
+                    } else {
+                        .None
+                    }
+                    let d_copy: bloody_core.PackageDiff = clone_diff(diffs[pkg_idx])
+                    d_copy.deps_changed = true
+                    drafts.push(PlannedDraft {
+                        pkg_idx: pkg_idx
+                        diff: move d_copy
+                        prev_version: pkg.version.clone()
+                        next_version: gver
+                        is_first_release: baselines[pkg_idx].is_none() && !diffs[pkg_idx].is_version_tagged
+                        baseline_tag: baselines[pkg_idx].clone()
+                        changelog_path: cl_path
+                    })
+                    let _ = updated_set.insert(pkg_idx)
+                }
+            }
+            .None => ()
+        }
+    }
+
+    if deps_update_enabled {
+        let changed: bool = true
+        while changed {
+            changed = false
+            for oi in 0..order.len() {
+                let pkg_idx: u64 = order[oi].raw.to_u64()
+                if updated_set.contains(pkg_idx) {
+                    continue
+                }
+                let pkg: view bloody_core.PackageSpec = graph.packages[pkg_idx]
+                if !matches_single_package(req.single_package, pkg.name) {
+                    continue
+                }
+                let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+                if eff.mode == .Disabled {
+                    continue
+                }
+                let has_updated_dep: bool = for ei in 0..graph.edges.len() {
+                    let e: bloody_core.DepEdge = graph.edges[ei]
+                    if e.from.raw.to_u64() == pkg_idx && (!e.is_dev || e.in_features) && updated_set.contains(e.to.raw.to_u64()) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if has_updated_dep {
+                    let cur_v: semver.Version = parse_semver_cmd(pkg.version)?
+                    let bumped_v: str = if !diffs[pkg_idx].is_version_tagged {
+                        pkg.version.clone()
+                    } else {
+                        std.text.show(bloody_core.increment_patch(cur_v))
+                    }
+                    let cl_path: Option<str> = if eff.changelog_update {
+                        .Some(bloody_core.default_changelog_path(pkg.root_dir, graph.root_dir, eff.changelog_path))
+                    } else {
+                        .None
+                    }
+                    let d_copy: bloody_core.PackageDiff = clone_diff(diffs[pkg_idx])
+                    d_copy.deps_changed = true
+                    drafts.push(PlannedDraft {
+                        pkg_idx: pkg_idx
+                        diff: move d_copy
+                        prev_version: pkg.version.clone()
+                        next_version: bumped_v
+                        is_first_release: baselines[pkg_idx].is_none() && !diffs[pkg_idx].is_version_tagged
+                        baseline_tag: baselines[pkg_idx].clone()
+                        changelog_path: cl_path
+                    })
+                    let _ = updated_set.insert(pkg_idx)
+                    changed = true
+                }
+            }
+        }
+    }
+
+    // Phase 4: Align workspace version across inheriting packages if any inheriting package is released.
+    let new_ws_ver: Option<str> = match graph.workspace_version {
+        .Some(init_ws) => {
+            let max_v: Option<str> = .None
+            for i in 0..drafts.len() {
+                if graph.packages[drafts[i].pkg_idx].version_inherited {
+                    max_v = match max_v {
+                        .Some(cur) => .Some(max_version_str(cur, drafts[i].next_version)?)
+                        .None => .Some(max_version_str(init_ws, drafts[i].next_version)?)
+                    }
+                }
+            }
+            match max_v {
+                .Some(wv) => {
+                    for i in 0..drafts.len() {
+                        if graph.packages[drafts[i].pkg_idx].version_inherited {
+                            drafts[i].next_version = wv.clone()
+                        }
+                    }
+                    .Some(wv)
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+
+    // Phase 5: Build immutable PlannedPackageUpdate list in topological release_order and render changelogs.
+    let old_changelogs: bloody_core.OldChangelogs = bloody_core.OldChangelogs.new()
+    let planned_updates: Vec<bloody_core.PlannedPackageUpdate> = []
+    let release_ids: Vec<bloody_core.PackageId> = []
+
+    for oi in 0..order.len() {
+        let pkg_idx: u64 = order[oi].raw.to_u64()
+        let .Some(di) = find_draft_idx(drafts.view_of(), pkg_idx) else { continue }
+        let pkg: view bloody_core.PackageSpec = graph.packages[pkg_idx]
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        let d: view PlannedDraft = drafts[di]
+        let tag_name: str = resolve_tag_name(eff, pkg.name, d.next_version, is_multi)?
+        let cl_entry: Option<str> = match d.changelog_path {
+            .Some(cp) => {
+                let cp_owned: str = cp.clone()
+                let raw_commits: Vec<bloody_core.CommitInfo> = gather_all_commits(d.diff)
+                let builder: bloody_core.ChangelogBuilder = bloody_core.ChangelogBuilder.new(
+                    move raw_commits
+                    d.next_version
+                    pkg.name
+                )
+                    .with_previous_version(d.prev_version)
+                    .with_release_timestamp(release_ts)
+                    .with_config(cl_section.clone())
+                match repo_url {
+                    .Some(url) => {
+                        let prev_tag: str = match d.baseline_tag {
+                            .Some(bt) => bt.clone()
+                            .None => tag_name.clone()
+                        }
+                        builder = builder
+                            .with_release_link(url.git_release_link(prev_tag, tag_name))
+                            .with_pr_link(url.git_pr_link_for(forge_kind))
+                        match build_remote_info(repo_url) {
+                            .Some(rem) => {
+                                builder = builder.with_remote(move rem)
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+                let cl: bloody_core.Changelog = try {
+                    builder.build()?
+                } catch {
+                    err => fail CommandError { message: "failed to build changelog for '${pkg.name}': $err" }
+                }
+                let old_opt: Option<str> = try {
+                    old_changelogs.get_or_load(cp_owned)?
+                } catch {
+                    err => fail CommandError { message: "failed to read changelog '${cp}': $err" }
+                }
+                let rendered: str = try {
+                    match old_opt {
+                        .Some(old_txt) => cl.prepend(old_txt)?
+                        .None => cl.generate()?
+                    }
+                } catch {
+                    err => fail CommandError { message: "failed to render changelog for '${pkg.name}': $err" }
+                }
+                old_changelogs.insert(cp_owned, rendered)
+                .Some(rendered)
+            }
+            .None => .None
+        }
+        let breaking: Option<str> = extract_breaking_summary(cl_entry)
+        planned_updates.push(bloody_core.PlannedPackageUpdate {
+            id: pkg.id
+            name: pkg.name.clone()
+            manifest_path: pkg.manifest_path.clone()
+            previous_version: d.prev_version.clone()
+            next_version: d.next_version.clone()
+            tag_name: tag_name
+            changelog_path: d.changelog_path.clone()
+            changelog_entry: cl_entry
+            breaking_changes: breaking
+            mode: eff.mode
+            is_first_release: d.is_first_release
+        })
+        release_ids.push(pkg.id)
+    }
+
+    let plan: bloody_core.ReleasePlan = bloody_core.ReleasePlan {
+        updates: move planned_updates
+        release_order: move release_ids
+    }
+    let summary_text: str = update_summary(plan)
+    let json_summary: str = update_json(plan, new_ws_ver)
+    UpdateResult {
+        plan: move plan
+        graph: move graph
+        workspace_version: new_ws_ver
+        updated_files: []
+        summary_text: summary_text
+        json_summary: json_summary
+    }
+}
+
+/// Applies the immutable ReleasePlan produced by `plan_release` to manifests and changelogs.
+pub fn run_update(
+    req: UpdateRequest
+) -> UpdateResult needs { bloody_core.Fs, bloody_core.Git, bloody_core.Clock, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { CommandError } {
+    let result: UpdateResult = plan_release(req)?
+    let updated_files: Vec<str> = []
+    if req.write_changes && !req.dry_run && !result.plan.is_empty() {
+        let written_set: Set<str> = Set.new()
+        match result.workspace_version {
+            .Some(ws_ver) => {
+                let ws_changed: bool = match result.graph.workspace_version {
+                    .Some(old_ws) => old_ws != ws_ver
+                    .None => true
+                }
+                if ws_changed {
+                    try {
+                        bloody_core.PackageBackend.patch_version(result.graph.manifest_path, ws_ver)?
+                    } catch {
+                        err => fail CommandError { message: "failed to patch workspace version: $err" }
+                    }
+                    if written_set.insert(result.graph.manifest_path.clone()) {
+                        updated_files.push(result.graph.manifest_path.clone())
+                    }
+                }
+            }
+            .None => ()
+        }
+        let updated_tags: Map<str, (str, str)> = Map.new()
+        for i in 0..result.plan.updates.len() {
+            let u: view bloody_core.PlannedPackageUpdate = result.plan.updates[i]
+            updated_tags.insert(u.name.clone(), (u.tag_name.clone(), u.next_version.clone()))
+        }
+        for i in 0..result.plan.updates.len() {
+            let u: view bloody_core.PlannedPackageUpdate = result.plan.updates[i]
+            let is_inherited: bool = match result.graph.package_view(u.id) {
+                .Some(ps) => ps.version_inherited
+                .None => false
+            }
+            if !is_inherited && u.previous_version != u.next_version {
+                try {
+                    bloody_core.PackageBackend.patch_version(u.manifest_path, u.next_version)?
+                } catch {
+                    err => fail CommandError { message: "failed to patch '${u.manifest_path}': $err" }
+                }
+                if written_set.insert(u.manifest_path.clone()) {
+                    updated_files.push(u.manifest_path.clone())
+                }
+            }
+            for ei in 0..result.graph.edges.len() {
+                let e: bloody_core.DepEdge = result.graph.edges[ei]
+                if e.from == u.id && e.kind == .Git {
+                    match result.graph.package_view(e.to) {
+                        .Some(dep_pkg) => {
+                            match updated_tags.lookup(dep_pkg.name) {
+                                .Some((dep_tag, dep_ver)) => {
+                                    try {
+                                        bloody_core.PackageBackend.patch_git_dep_version(
+                                            u.manifest_path, dep_pkg.name, dep_tag, dep_ver
+                                        )?
+                                    } catch {
+                                        err => fail CommandError { message: "failed to patch git dep '${dep_pkg.name}' in '${u.manifest_path}': $err" }
+                                    }
+                                    if written_set.insert(u.manifest_path.clone()) {
+                                        updated_files.push(u.manifest_path.clone())
+                                    }
+                                }
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            match (u.changelog_path, u.changelog_entry) {
+                (.Some(cp), .Some(content)) => {
+                    let cp_s: str = cp.clone()
+                    let content_s: str = content.clone()
+                    let parent: str = dirname_cmd(cp_s)
+                    if !parent.is_empty() && parent != "." {
+                        try {
+                            bloody_core.Fs.make_dir_all(parent)?
+                        } catch {
+                            err => fail CommandError { message: "failed to create dir '${parent}': $err" }
+                        }
+                    }
+                    try {
+                        bloody_core.Fs.write_text(cp_s, content_s)?
+                    } catch {
+                        err => fail CommandError { message: "failed to write changelog '${cp_s}': $err" }
+                    }
+                    if written_set.insert(cp_s.clone()) {
+                        updated_files.push(cp_s.clone())
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    UpdateResult {
+        plan: move result.plan
+        graph: move result.graph
+        workspace_version: move result.workspace_version
+        updated_files: move updated_files
+        summary_text: move result.summary_text
+        json_summary: move result.json_summary
+    }
+}

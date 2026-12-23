@@ -1,0 +1,866 @@
+// Shared deterministic test harness for bloody_cli integration tests (zero Docker, zero network).
+// Provides Fs.Mem, Clock.Fixed, Http.Mock, Forge.InMemory, Git.Fake, and real local git bare-repo helpers.
+namespace bloody_cli_tests
+
+pub fn test_clock_secs() -> i64 {
+    1715817600i64
+}
+
+// --- In-memory Fs ---
+
+pub struct MemFsData {
+    pub files: Map<str, str>
+    pub dirs: Set<str>
+    pub next_tmp: u64
+}
+
+pub fn MemFsData.new() -> MemFsData {
+    let dirs: Set<str> = Set.new()
+    let _ = dirs.insert(".")
+    MemFsData { files: Map.new(), dirs: move dirs, next_tmp: 1 }
+}
+
+pub fn MemFsData.put(mut d: MemFsData, path: str, content: str) {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    d.files.insert(norm.clone(), content.clone())
+    let p: str = bloody_core.cmd.dirname_cmd(norm)
+    let cur: str = p
+    loop () {
+        let _ = d.dirs.insert(cur.clone())
+        if cur == "." || cur == "/" {
+            break
+        }
+        let next: str = bloody_core.cmd.dirname_cmd(cur)
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+}
+
+priv fn mem_fs_read(state: view Shared<Mutex<MemFsData>>, path: str) -> str fails { bloody_core.FsError } {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    let opt: Option<str> = Shared.with_mutex(state) { mut d =>
+        d.files.lookup(norm)
+    }
+    match opt {
+        .Some(v) => v
+        .None => fail .NotFound { path: norm }
+    }
+}
+
+priv fn mem_fs_write(state: view Shared<Mutex<MemFsData>>, path: str, content: str) {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    let c: str = content.clone()
+    Shared.with_mutex(state) { mut d =>
+        d.put(norm, c)
+    }
+}
+
+priv fn mem_fs_exists(state: view Shared<Mutex<MemFsData>>, path: str) -> bool {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    Shared.with_mutex(state) { mut d =>
+        d.files.contains(norm) || d.dirs.contains(norm)
+    }
+}
+
+priv fn mem_fs_is_dir(state: view Shared<Mutex<MemFsData>>, path: str) -> bool {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    Shared.with_mutex(state) { mut d =>
+        d.dirs.contains(norm)
+    }
+}
+
+priv fn mem_fs_list_dir(state: view Shared<Mutex<MemFsData>>, path: str) -> Vec<str> fails { bloody_core.FsError } {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    let prefix: str = if norm == "." { "" } else { "${norm}/" }
+    let (found, names): (bool, Vec<str>) = Shared.with_mutex(state) { mut d =>
+        if !d.dirs.contains(norm) {
+            (false, [])
+        } else {
+            let seen: Set<str> = Set.new()
+            let out: Vec<str> = []
+            let keys: [str] = d.files.keys_view()
+            for i in 0..keys.len() {
+                let k: view str = keys[i]
+                if prefix.is_empty() || k.starts_with(prefix) {
+                    let rest: str = k[prefix.len()..k.len()].clone()
+                    let parts: Vec<str> = rest.split("/")
+                    if !parts.is_empty() && !parts[0].is_empty() && seen.insert(parts[0].clone()) {
+                        out.push(parts[0].clone())
+                    }
+                }
+            }
+            let dkeys: [str] = d.dirs.items_view()
+            for i in 0..dkeys.len() {
+                let k: view str = dkeys[i]
+                if k != norm && (prefix.is_empty() || k.starts_with(prefix)) {
+                    let rest: str = k[prefix.len()..k.len()].clone()
+                    let parts: Vec<str> = rest.split("/")
+                    if !parts.is_empty() && !parts[0].is_empty() && seen.insert(parts[0].clone()) {
+                        out.push(parts[0].clone())
+                    }
+                }
+            }
+            (true, out)
+        }
+    }
+    if !found {
+        fail .NotFound { path: norm }
+    }
+    names
+}
+
+priv fn mem_fs_mkdir(state: view Shared<Mutex<MemFsData>>, path: str) {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    Shared.with_mutex(state) { mut d =>
+        let cur: str = norm
+        loop () {
+            let _ = d.dirs.insert(cur.clone())
+            if cur == "." || cur == "/" {
+                break
+            }
+            let next: str = bloody_core.cmd.dirname_cmd(cur)
+            if next == cur {
+                break
+            }
+            cur = next
+        }
+    }
+}
+
+priv fn mem_fs_remove_file(state: view Shared<Mutex<MemFsData>>, path: str) fails { bloody_core.FsError } {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    let ok: bool = Shared.with_mutex(state) { mut d =>
+        d.files.remove(norm).is_some()
+    }
+    if !ok {
+        fail .NotFound { path: norm }
+    }
+}
+
+priv fn mem_fs_remove_dir(state: view Shared<Mutex<MemFsData>>, path: str) {
+    let norm: str = bloody_core.cmd.norm_cmd_path(path)
+    let prefix: str = "${norm}/"
+    Shared.with_mutex(state) { mut d =>
+        let drops: Vec<str> = []
+        let keys: [str] = d.files.keys_view()
+        for i in 0..keys.len() {
+            if keys[i].starts_with(prefix) {
+                drops.push(keys[i].clone())
+            }
+        }
+        for i in 0..drops.len() {
+            let _ = d.files.remove(drops[i])
+        }
+        let _ = d.dirs.remove(norm)
+    }
+}
+
+priv fn mem_fs_mktemp(state: view Shared<Mutex<MemFsData>>, prefix: str) -> str {
+    let p: str = prefix.clone()
+    Shared.with_mutex(state) { mut d =>
+        let id: u64 = d.next_tmp
+        d.next_tmp = id + 1
+        let dir: str = "memtmp/${p}-${id}"
+        let _ = d.dirs.insert("memtmp")
+        let _ = d.dirs.insert(dir.clone())
+        dir
+    }
+}
+
+pub layer TestMemFs(move state: Shared<Mutex<MemFsData>>): bloody_core.Fs {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } { mem_fs_read(state, path)? }
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } { std.bytes.of_str(mem_fs_read(state, path)?) }
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } { mem_fs_write(state, path, content) }
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } {
+        let s: str = std.text.from_utf8_slice(content) catch {
+            std.Malformed { .. } => fail .Io { message: "invalid utf-8" }
+        }
+        mem_fs_write(state, path, s)
+    }
+    fn exists(path: str) -> bool { mem_fs_exists(state, path) }
+    fn is_dir(path: str) -> bool { mem_fs_is_dir(state, path) }
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } { mem_fs_list_dir(state, path)? }
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } { mem_fs_mkdir(state, path) }
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } { mem_fs_remove_file(state, path)? }
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } { mem_fs_remove_dir(state, path) }
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } { mem_fs_mktemp(state, prefix) }
+}
+
+pub layer TestFixedClock(now_secs: i64): bloody_core.Clock {
+    fn now_utc_unix_secs() -> i64 { now_secs }
+}
+
+pub layer TestNoopProcess: bloody_core.Process {
+    fn run(program: str, args: [str], cwd: Option<str>, env: [bloody_core.HttpHeader]) -> bloody_core.ProcessOutput fails { bloody_core.ProcessError } {
+        let _ = program
+        let _ = args
+        let _ = cwd
+        let _ = env
+        bloody_core.ProcessOutput { exit_code: 0, stdout: [], stderr: [] }
+    }
+}
+// --- Http.Mock ---
+
+pub enum MockHttpReply {
+    Resp { status: u16, body: str }
+    Err { err: bloody_core.HttpError }
+}
+
+pub struct MockHttpState {
+    pub requests: Vec<bloody_core.HttpRequest>
+    pub replies: Vec<MockHttpReply>
+    pub cursor: u64
+}
+
+pub fn MockHttpState.new() -> MockHttpState {
+    MockHttpState { requests: [], replies: [], cursor: 0 }
+}
+
+pub fn MockHttpState.push_response(mut st: MockHttpState, status: u16, body: str) {
+    st.replies.push(.Resp { status: status, body: body.clone() })
+}
+
+priv fn test_mock_http_send(state: view Shared<Mutex<MockHttpState>>, req: bloody_core.HttpRequest) -> bloody_core.HttpResponse fails { bloody_core.HttpError } {
+    let saved: bloody_core.HttpRequest = bloody_core.HttpRequest {
+        method: req.method
+        url: req.url.clone()
+        headers: req.headers.clone()
+        body: req.body.clone()
+        timeout_ms: req.timeout_ms
+    }
+    let reply_opt: Option<MockHttpReply> = Shared.with_mutex(state) { mut st =>
+        st.requests.push(move saved)
+        if st.cursor >= st.replies.len() {
+            .None
+        } else {
+            let idx: u64 = st.cursor
+            st.cursor = idx + 1
+            .Some(st.replies[idx].clone())
+        }
+    }
+    match reply_opt {
+        .Some(.Resp { status, body }) => bloody_core.HttpResponse {
+            status: status
+            headers: []
+            body: std.bytes.of_str(body)
+        }
+        .Some(.Err { err }) => fail err
+        .None => fail .Network { message: "exhausted mock HTTP queue for ${req.url}" }
+    }
+}
+
+pub layer TestMockHttp(move state: Shared<Mutex<MockHttpState>>): bloody_core.Http {
+    fn send(req: bloody_core.HttpRequest) -> bloody_core.HttpResponse fails { bloody_core.HttpError } {
+        test_mock_http_send(state, req)?
+    }
+}
+
+// --- Fake Git ---
+
+pub struct FakeGitData {
+    pub repo_root: str
+    pub branch: Option<str>
+    pub clean: bool
+    pub head_sha: str
+    pub remote_url: str
+    pub tags: Map<str, str>
+    pub commits: Vec<bloody_core.RawCommit>
+    pub commit_paths: Map<str, str>
+    pub files_at_ref: Map<str, str>
+    pub changed_files: Vec<str>
+    pub created_tags: Vec<str>
+    pub pushes: Vec<str>
+    pub checkouts: Vec<str>
+    pub committed_msgs: Vec<str>
+    pub commit_seq: u64
+    pub fail_push: bool
+}
+
+pub fn FakeGitData.new(branch: str) -> FakeGitData {
+    FakeGitData {
+        repo_root: "repo"
+        branch: .Some(branch.clone())
+        clean: true
+        head_sha: "head-sha-1"
+        remote_url: "https://github.com/owner/repo"
+        tags: Map.new()
+        commits: []
+        commit_paths: Map.new()
+        files_at_ref: Map.new()
+        changed_files: []
+        created_tags: []
+        pushes: []
+        checkouts: []
+        committed_msgs: []
+        commit_seq: 1
+        fail_push: false
+    }
+}
+
+pub fn FakeGitData.add_commit(mut g: FakeGitData, id: str, msg: str) {
+    g.commits.push(bloody_core.RawCommit {
+        id: id.clone()
+        message: msg.clone()
+        author_name: "Dev"
+        author_email: "dev@example.test"
+        timestamp_secs: test_clock_secs()
+        committer_name: "Dev"
+        committer_email: "dev@example.test"
+        parent_ids: []
+    })
+}
+
+pub fn FakeGitData.add_commit_with_parents(mut g: FakeGitData, id: str, msg: str, parents: [str]) {
+    let ps: Vec<str> = []
+    for i in 0..parents.len() {
+        ps.push(parents[i].clone())
+    }
+    g.commits.push(bloody_core.RawCommit {
+        id: id.clone()
+        message: msg.clone()
+        author_name: "Dev"
+        author_email: "dev@example.test"
+        timestamp_secs: test_clock_secs()
+        committer_name: "Dev"
+        committer_email: "dev@example.test"
+        parent_ids: move ps
+    })
+}
+
+priv fn fg_root(state: view Shared<Mutex<FakeGitData>>) -> str {
+    Shared.with_mutex(state) { mut g => g.repo_root.clone() }
+}
+priv fn fg_branch(state: view Shared<Mutex<FakeGitData>>) -> Option<str> {
+    Shared.with_mutex(state) { mut g => g.branch.clone() }
+}
+priv fn fg_clean(state: view Shared<Mutex<FakeGitData>>) -> bool {
+    Shared.with_mutex(state) { mut g => g.clean }
+}
+priv fn fg_head(state: view Shared<Mutex<FakeGitData>>) -> str {
+    Shared.with_mutex(state) { mut g => g.head_sha.clone() }
+}
+priv fn fg_remote(state: view Shared<Mutex<FakeGitData>>) -> str {
+    Shared.with_mutex(state) { mut g => g.remote_url.clone() }
+}
+priv fn fg_tags(state: view Shared<Mutex<FakeGitData>>) -> Vec<str> {
+    Shared.with_mutex(state) { mut g =>
+        let out: Vec<str> = []
+        let keys: [str] = g.tags.keys_view()
+        for i in 0..keys.len() {
+            out.push(keys[i].clone())
+        }
+        out
+    }
+}
+priv fn fg_tag_commit(state: view Shared<Mutex<FakeGitData>>, tag: str) -> Option<str> {
+    Shared.with_mutex(state) { mut g => g.tags.lookup(tag) }
+}
+priv fn fg_commits(state: view Shared<Mutex<FakeGitData>>, from_ref: Option<str>, paths: [str], max_count: u64) -> Vec<bloody_core.RawCommit> {
+    let stop_sha: Option<str> = match from_ref {
+        .Some(fr) => Shared.with_mutex(state) { mut g => match g.tags.lookup(fr) { .Some(s) => .Some(s), .None => .Some(fr.clone()) } }
+        .None => .None
+    }
+    Shared.with_mutex(state) { mut g =>
+        let out: Vec<bloody_core.RawCommit> = []
+        for i in 0..g.commits.len() {
+            if max_count > 0 && out.len() >= max_count {
+                break
+            }
+            let cid: str = g.commits[i].id.clone()
+            if stop_sha == .Some(cid.clone()) {
+                break
+            }
+            let matches_path: bool = if paths.is_empty() {
+                true
+            } else {
+                match g.commit_paths.lookup(cid) {
+                    .None => true
+                    .Some(cp) => {
+                        let hit: bool = for pi in 0..paths.len() {
+                            let p: str = bloody_core.cmd.norm_cmd_path(paths[pi])
+                            if cp == p || cp.starts_with("${p}/") || p == "." {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        hit
+                    }
+                }
+            }
+            if matches_path {
+                out.push(g.commits[i].clone())
+            }
+        }
+        out
+    }
+}
+priv fn fg_file_at(state: view Shared<Mutex<FakeGitData>>, git_ref: str, rel_path: str) -> Option<str> {
+    let key: str = "${git_ref}:${bloody_core.cmd.norm_cmd_path(rel_path)}"
+    Shared.with_mutex(state) { mut g => g.files_at_ref.lookup(key) }
+}
+priv fn fg_changed(state: view Shared<Mutex<FakeGitData>>) -> Vec<str> {
+    Shared.with_mutex(state) { mut g => g.changed_files.clone() }
+}
+priv fn fg_checkout(state: view Shared<Mutex<FakeGitData>>, branch: str) {
+    let b: str = branch.clone()
+    Shared.with_mutex(state) { mut g =>
+        g.branch = .Some(b.clone())
+        g.checkouts.push(b)
+    }
+}
+priv fn fg_commit(state: view Shared<Mutex<FakeGitData>>, msg: str) -> str {
+    let m: str = msg.clone()
+    Shared.with_mutex(state) { mut g =>
+        let seq: u64 = g.commit_seq
+        g.commit_seq = seq + 1
+        let sha: str = "commit-sha-${seq}"
+        g.head_sha = sha.clone()
+        g.committed_msgs.push(m)
+        sha
+    }
+}
+priv fn fg_create_tag(state: view Shared<Mutex<FakeGitData>>, tag: str) {
+    let t: str = tag.clone()
+    Shared.with_mutex(state) { mut g =>
+        let sha: str = g.head_sha.clone()
+        g.tags.insert(t.clone(), sha)
+        g.created_tags.push(t)
+    }
+}
+priv fn fg_push(state: view Shared<Mutex<FakeGitData>>, refspec: str, force: bool) fails { bloody_core.GitError } {
+    let spec: str = if force { "${refspec}:force" } else { refspec.clone() }
+    let failed: bool = Shared.with_mutex(state) { mut g =>
+        if g.fail_push {
+            true
+        } else {
+            g.pushes.push(spec)
+            false
+        }
+    }
+    if failed {
+        fail .CommandFailed { message: "simulated push failure for ${refspec}" }
+    }
+}
+
+pub layer TestFakeGit(move state: Shared<Mutex<FakeGitData>>): bloody_core.Git {
+    fn repo_root(path: str) -> str fails { bloody_core.GitError } { let _ = path; fg_root(state) }
+    fn current_branch(repo: str) -> Option<str> fails { bloody_core.GitError } { let _ = repo; fg_branch(state) }
+    fn is_clean(repo: str) -> bool fails { bloody_core.GitError } { let _ = repo; fg_clean(state) }
+    fn head_commit(repo: str) -> str fails { bloody_core.GitError } { let _ = repo; fg_head(state) }
+    fn remote_url(repo: str, remote: str) -> str fails { bloody_core.GitError } { let _ = repo; let _ = remote; fg_remote(state) }
+    fn list_tags(repo: str) -> Vec<str> fails { bloody_core.GitError } { let _ = repo; fg_tags(state) }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { bloody_core.GitError } { let _ = repo; fg_tag_commit(state, tag) }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<bloody_core.RawCommit> fails { bloody_core.GitError } {
+        let _ = repo; let _ = to_ref; fg_commits(state, from_ref, paths, max_count)
+    }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { bloody_core.GitError } {
+        let _ = repo
+        let out: Map<str, str> = Map.new()
+        for i in 0..shas.len() {
+            out.insert(shas[i].clone(), "Alice\talice@example.test\tAlice\talice@example.test")
+        }
+        out
+    }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo; fg_file_at(state, git_ref, rel_path)
+    }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo; let _ = base_ref; let _ = head_ref; let _ = prefix; fg_changed(state)
+    }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo; let _ = create; fg_checkout(state, branch)
+    }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { bloody_core.GitError } {
+        let _ = repo; fg_commit(state, message)
+    }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { bloody_core.GitError } {
+        let _ = repo; let _ = message; fg_create_tag(state, tag)
+    }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo; let _ = remote; fg_push(state, refspec, force)?
+    }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { bloody_core.GitError } {
+        let _ = repo; let _ = dir; let _ = git_ref
+    }
+    fn remove_worktree(repo: str, dir: str) -> () fails { bloody_core.GitError } {
+        let _ = repo; let _ = dir
+    }
+}
+// --- Forge.InMemory ---
+
+pub struct InMemForgeData {
+    pub kind: bloody_core.ForgeKind
+    pub prs: Vec<bloody_core.PullRequest>
+    pub next_pr: u64
+    pub associated: Map<str, Vec<u64>>
+    pub releases: Vec<bloody_core.GitRelease>
+    pub release_reqs: Vec<bloody_core.NewReleaseRequest>
+    pub next_rel: u64
+    pub verified_commits: Vec<bloody_core.VerifiedCommitRequest>
+    pub commit_authors: Map<str, str>
+    pub closed_prs: Vec<u64>
+    pub updated_prs: Vec<u64>
+    pub added_labels: Vec<str>
+    pub fail_next: Option<bloody_core.ForgeError>
+}
+
+pub fn InMemForgeData.new(kind: bloody_core.ForgeKind) -> InMemForgeData {
+    InMemForgeData {
+        kind: kind
+        prs: []
+        next_pr: 1
+        associated: Map.new()
+        releases: []
+        release_reqs: []
+        next_rel: 1
+        verified_commits: []
+        commit_authors: Map.new()
+        closed_prs: []
+        updated_prs: []
+        added_labels: []
+        fail_next: .None
+    }
+}
+
+priv fn clone_pr_h(p: view bloody_core.PullRequest) -> bloody_core.PullRequest {
+    bloody_core.PullRequest {
+        number: p.number
+        html_url: p.html_url.clone()
+        branch: p.branch.clone()
+        sha: p.sha.clone()
+        title: p.title.clone()
+        body: p.body.clone()
+        author_login: p.author_login.clone()
+        labels: p.labels.clone()
+    }
+}
+
+priv fn take_err_h(mut st: InMemForgeData) -> Option<bloody_core.ForgeError> {
+    let e: Option<bloody_core.ForgeError> = st.fail_next.clone()
+    st.fail_next = .None
+    e
+}
+
+priv fn imf_kind(state: view Shared<Mutex<InMemForgeData>>) -> bloody_core.ForgeKind {
+    Shared.with_mutex(state) { mut st => st.kind }
+}
+priv fn imf_opened(state: view Shared<Mutex<InMemForgeData>>, prefix: str) -> Vec<bloody_core.PullRequest> fails { bloody_core.ForgeError } {
+    let (e, out): (Option<bloody_core.ForgeError>, Vec<bloody_core.PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, []) } else {
+            let res: Vec<bloody_core.PullRequest> = []
+            for i in 0..st.prs.len() {
+                if st.prs[i].branch.starts_with(prefix) {
+                    res.push(clone_pr_h(st.prs[i]))
+                }
+            }
+            (.None, res)
+        }
+    }
+    match e { .Some(err) => fail err, .None => out }
+}
+priv fn imf_assoc(state: view Shared<Mutex<InMemForgeData>>, sha: str) -> Vec<bloody_core.PullRequest> fails { bloody_core.ForgeError } {
+    let (e, out): (Option<bloody_core.ForgeError>, Vec<bloody_core.PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, []) } else {
+            let res: Vec<bloody_core.PullRequest> = []
+            match st.associated.get_view(sha) {
+                .Some(nums) => {
+                    for i in 0..nums.len() {
+                        for j in 0..st.prs.len() {
+                            if st.prs[j].number == nums[i] {
+                                res.push(clone_pr_h(st.prs[j]))
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            (.None, res)
+        }
+    }
+    match e { .Some(err) => fail err, .None => out }
+}
+priv fn imf_open(state: view Shared<Mutex<InMemForgeData>>, req: bloody_core.NewPrRequest) -> bloody_core.PullRequest fails { bloody_core.ForgeError } {
+    let hb: str = req.head_branch.clone()
+    let t: str = req.title.clone()
+    let b: str = req.body.clone()
+    let ls: Vec<str> = req.labels.clone()
+    let (e, opt): (Option<bloody_core.ForgeError>, Option<bloody_core.PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, .None) } else {
+            let num: u64 = st.next_pr
+            st.next_pr = num + 1
+            let pr: bloody_core.PullRequest = bloody_core.PullRequest {
+                number: num
+                html_url: "https://example.test/owner/repo/pull/${num}"
+                branch: hb.clone()
+                sha: "pr-sha-${num}"
+                title: t.clone()
+                body: .Some(b.clone())
+                author_login: "bloody-bot"
+                labels: ls.clone()
+            }
+            st.prs.push(clone_pr_h(pr))
+            (.None, .Some(pr))
+        }
+    }
+    match e {
+        .Some(err) => fail err
+        .None => match opt { .Some(pr) => pr, .None => fail .Protocol { message: "open failed" } }
+    }
+}
+priv fn imf_update(state: view Shared<Mutex<InMemForgeData>>, num: u64, title: str, body: str) -> bloody_core.PullRequest fails { bloody_core.ForgeError } {
+    let t: str = title.clone()
+    let b: str = body.clone()
+    let (e, opt): (Option<bloody_core.ForgeError>, Option<bloody_core.PullRequest>) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, .None) } else {
+            let found: Option<bloody_core.PullRequest> = .None
+            for i in 0..st.prs.len() {
+                if st.prs[i].number == num {
+                    st.prs[i].title = t.clone()
+                    st.prs[i].body = .Some(b.clone())
+                    st.updated_prs.push(num)
+                    found = .Some(clone_pr_h(st.prs[i]))
+                    break
+                }
+            }
+            (.None, found)
+        }
+    }
+    match e {
+        .Some(err) => fail err
+        .None => match opt { .Some(pr) => pr, .None => fail .NotFound { message: "PR #${num} missing" } }
+    }
+}
+priv fn imf_close(state: view Shared<Mutex<InMemForgeData>>, num: u64) fails { bloody_core.ForgeError } {
+    let (e, ok): (Option<bloody_core.ForgeError>, bool) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, false) } else {
+            let idx_opt: Option<u64> = .None
+            for i in 0..st.prs.len() {
+                if st.prs[i].number == num { idx_opt = .Some(i); break }
+            }
+            match idx_opt {
+                .Some(idx) => {
+                    let _ = try st.prs.remove(idx)
+                    st.closed_prs.push(num)
+                    (.None, true)
+                }
+                .None => (.None, false)
+            }
+        }
+    }
+    match e { .Some(err) => fail err, .None => { if !ok { fail .NotFound { message: "PR #${num} missing" } } } }
+}
+priv fn imf_labels(state: view Shared<Mutex<InMemForgeData>>, num: u64, labels: [str]) {
+    let cp: Vec<str> = []
+    for i in 0..labels.len() { cp.push(labels[i].clone()) }
+    Shared.with_mutex(state) { mut st =>
+        for i in 0..st.prs.len() {
+            if st.prs[i].number == num {
+                for j in 0..cp.len() {
+                    if !st.prs[i].labels.contains(cp[j]) {
+                        st.prs[i].labels.push(cp[j].clone())
+                        st.added_labels.push(cp[j].clone())
+                    }
+                }
+                break
+            }
+        }
+    }
+}
+priv fn imf_commit(state: view Shared<Mutex<InMemForgeData>>, req: bloody_core.VerifiedCommitRequest) -> str fails { bloody_core.ForgeError } {
+    let saved: bloody_core.VerifiedCommitRequest = req.clone()
+    let (e, sha): (Option<bloody_core.ForgeError>, str) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, "") } else {
+            let seq: u64 = st.verified_commits.len() + 1
+            st.verified_commits.push(move saved)
+            (.None, "verified-sha-${seq}")
+        }
+    }
+    match e { .Some(err) => fail err, .None => sha }
+}
+priv fn imf_release(state: view Shared<Mutex<InMemForgeData>>, req: bloody_core.NewReleaseRequest) -> bloody_core.GitRelease fails { bloody_core.ForgeError } {
+    let saved: bloody_core.NewReleaseRequest = req.clone()
+    let (e, opt): (Option<bloody_core.ForgeError>, Option<bloody_core.GitRelease>) = Shared.with_mutex(state) { mut st =>
+        let err: Option<bloody_core.ForgeError> = take_err_h(mut st)
+        if err.is_some() { (err, .None) } else {
+            let id: u64 = st.next_rel
+            st.next_rel = id + 1
+            let rel: bloody_core.GitRelease = bloody_core.GitRelease {
+                id: id
+                tag_name: saved.tag_name.clone()
+                html_url: "https://example.test/owner/repo/releases/tag/${saved.tag_name}"
+                draft: saved.draft
+                prerelease: saved.prerelease
+            }
+            st.release_reqs.push(move saved)
+            st.releases.push(rel.clone())
+            (.None, .Some(rel))
+        }
+    }
+    match e { .Some(err) => fail err, .None => match opt { .Some(r) => r, .None => fail .Protocol { message: "rel failed" } } }
+}
+priv fn imf_author(state: view Shared<Mutex<InMemForgeData>>, sha: str) -> Option<str> {
+    Shared.with_mutex(state) { mut st => st.commit_authors.lookup(sha) }
+}
+
+pub layer TestInMemForge(move state: Shared<Mutex<InMemForgeData>>): bloody_core.Forge {
+    fn forge_kind() -> bloody_core.ForgeKind { imf_kind(state) }
+    fn opened_prs(branch_prefix: str) -> Vec<bloody_core.PullRequest> fails { bloody_core.ForgeError } { imf_opened(state, branch_prefix)? }
+    fn associated_prs(commit_sha: str) -> Vec<bloody_core.PullRequest> fails { bloody_core.ForgeError } { imf_assoc(state, commit_sha)? }
+    fn open_pr(req: bloody_core.NewPrRequest) -> bloody_core.PullRequest fails { bloody_core.ForgeError } { imf_open(state, req)? }
+    fn update_pr(number: u64, title: str, body: str) -> bloody_core.PullRequest fails { bloody_core.ForgeError } { imf_update(state, number, title, body)? }
+    fn close_pr(number: u64) -> () fails { bloody_core.ForgeError } { imf_close(state, number)? }
+    fn add_labels(number: u64, labels: [str]) -> () fails { bloody_core.ForgeError } { imf_labels(state, number, labels) }
+    fn create_commit_on_branch(req: bloody_core.VerifiedCommitRequest) -> str fails { bloody_core.ForgeError } { imf_commit(state, req)? }
+    fn create_release(req: bloody_core.NewReleaseRequest) -> bloody_core.GitRelease fails { bloody_core.ForgeError } { imf_release(state, req)? }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { bloody_core.ForgeError } { imf_author(state, commit_sha) }
+}
+
+// --- High-level command runners ---
+
+pub fn run_update_in_mem(
+    move fs_data: Shared<Mutex<MemFsData>>
+    move git_data: Shared<Mutex<FakeGitData>>
+    manifest_path: str
+    config: bloody_core.Config
+) -> Result<bloody_core.cmd.UpdateResult, bloody_core.cmd.CommandError> {
+    provide {
+        bloody_core.Fs = TestMemFs(move fs_data)
+        bloody_core.Git = TestFakeGit(move git_data)
+        bloody_core.Clock = TestFixedClock(test_clock_secs())
+        bloody_core.Process = TestNoopProcess
+        bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+    } {
+        provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+            try bloody_core.cmd.run_update(bloody_core.cmd.UpdateRequest {
+                manifest_path: manifest_path.clone()
+                config: config.clone()
+                repo_dir: .Some("repo")
+            })
+        }
+    }
+}
+
+pub fn run_release_pr_in_mem(
+    move fs_data: Shared<Mutex<MemFsData>>
+    move git_data: Shared<Mutex<FakeGitData>>
+    move forge_data: Shared<Mutex<InMemForgeData>>
+    req: bloody_core.cmd.ReleasePrRequest
+) -> Result<Option<bloody_core.cmd.ReleasePrResult>, bloody_core.cmd.CommandError> {
+    provide {
+        bloody_core.Fs = TestMemFs(move fs_data)
+        bloody_core.Git = TestFakeGit(move git_data)
+        bloody_core.Clock = TestFixedClock(test_clock_secs())
+        bloody_core.Forge = TestInMemForge(move forge_data)
+        bloody_core.Process = TestNoopProcess
+        bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+    } {
+        provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+            try bloody_core.cmd.run_release_pr(req)
+        }
+    }
+}
+
+pub fn run_release_in_mem(
+    move fs_data: Shared<Mutex<MemFsData>>
+    move git_data: Shared<Mutex<FakeGitData>>
+    move forge_data: Shared<Mutex<InMemForgeData>>
+    req: bloody_core.cmd.ReleaseRequest
+) -> Result<bloody_core.cmd.ReleaseOutput, bloody_core.cmd.CommandError> {
+    provide {
+        bloody_core.Fs = TestMemFs(move fs_data)
+        bloody_core.Git = TestFakeGit(move git_data)
+        bloody_core.Clock = TestFixedClock(test_clock_secs())
+        bloody_core.Forge = TestInMemForge(move forge_data)
+        bloody_core.Process = TestNoopProcess
+        bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+    } {
+        provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+            try bloody_core.cmd.run_release(req)
+        }
+    }
+}
+// --- Strict asserting unwrap helpers (fail loudly instead of silent catch) ---
+
+pub fn must_cfg(toml: str) -> bloody_core.Config needs { std.r#test.Asserts } {
+    if toml.is_empty() {
+        return bloody_core.Config.default()
+    }
+    match (try bloody_core.Config.parse_toml(toml)) {
+        .Ok(c) => c
+        .Err(err) => {
+            dbg(err)
+            assert false
+            bloody_core.Config.default()
+        }
+    }
+}
+
+pub fn must_repo_url(raw: str) -> bloody_core.RepoUrl needs { std.r#test.Asserts } {
+    match (try bloody_core.RepoUrl.parse(raw)) {
+        .Ok(u) => u
+        .Err(err) => {
+            dbg(err)
+            assert false
+            bloody_core.RepoUrl { scheme: "https", host: "invalid", port: .None, owner: "", name: "", path: "" }
+        }
+    }
+}
+
+pub fn must_shell(name: str) -> cli.Shell needs { std.r#test.Asserts } {
+    match (try bloody_cli.parse_shell(name)) {
+        .Ok(s) => s
+        .Err(err) => {
+            dbg(err)
+            assert false
+            cli.Shell.Bash
+        }
+    }
+}
+
+pub fn must_json_str(json_text: str, field: str) -> str needs { std.r#test.Asserts } {
+    let cur: std.json.Cursor = std.json.Cursor.new(json_text)
+    try {
+        cur.field(field).as_str()?
+    } catch {
+        err => {
+            dbg(err)
+            assert false
+            ""
+        }
+    }
+}
+
+pub fn must_read_text(path: str) -> str needs { std.sys.Fs, std.r#test.Asserts } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: p } => {
+            dbg("${kind.message()}: ${p}")
+            assert false
+            ""
+        }
+        std.Malformed { .. } => {
+            dbg("invalid UTF-8 reading ${path}")
+            assert false
+            ""
+        }
+    }
+}
+
+pub fn must_semver(text: str) -> semver.Version needs { std.r#test.Asserts } {
+    match (try semver.Version.parse(text)) {
+        .Ok(v) => v
+        .Err(err) => {
+            dbg(err)
+            assert false
+            semver.Version { major: 0, minor: 0, patch: 0 }
+        }
+    }
+}

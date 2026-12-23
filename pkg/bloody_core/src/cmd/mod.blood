@@ -1,0 +1,286 @@
+// Shared types and pure helpers for BloodyRelease workflow commands (caps: []).
+namespace bloody_core.cmd
+
+@derive(Eq, Show)
+pub struct CommandError {
+    pub message: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputFormat {
+    Text
+    Json
+}
+
+/// Normalizes path separators to `/` and removes redundant `./` segments.
+pub fn norm_cmd_path(path: str) -> str {
+    let raw: str = path.replace("\\", "/")
+    let trimmed: str = raw.trim()
+    if trimmed.is_empty() || trimmed == "." {
+        return "."
+    }
+    let parts: Vec<str> = trimmed.split("/")
+    let out: Vec<str> = []
+    let is_abs: bool = trimmed.starts_with("/")
+    for i in 0..parts.len() {
+        let seg: str = parts[i]
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !out.is_empty() && out[out.len() - 1] != ".." {
+                if (try out.pop()).is_err() { return "." }
+            } else if !is_abs {
+                out.push("..")
+            }
+            continue
+        }
+        out.push(seg.clone())
+    }
+    let joined: str = std.text.join(out, "/")
+    if is_abs {
+        if joined.is_empty() { "/" } else { "/${joined}" }
+    } else if joined.is_empty() {
+        "."
+    } else {
+        joined
+    }
+}
+
+/// Joins two paths using POSIX `/` normalization for cross-platform determinism.
+pub fn join_cmd_path(base: str, rel: str) -> str {
+    if rel.is_empty() || rel == "." {
+        return norm_cmd_path(base)
+    }
+    let r: str = rel.replace("\\", "/")
+    if r.starts_with("/") {
+        return norm_cmd_path(r)
+    }
+    let b: str = norm_cmd_path(base)
+    if b == "." || b.is_empty() {
+        return norm_cmd_path(r)
+    }
+    if b.ends_with("/") {
+        norm_cmd_path("${b}${r}")
+    } else {
+        norm_cmd_path("${b}/${r}")
+    }
+}
+
+/// Returns the parent directory of a normalized path.
+pub fn dirname_cmd(path: str) -> str {
+    let norm: str = norm_cmd_path(path)
+    if norm == "." || norm == "/" {
+        return norm
+    }
+    let bytes: [u8] = norm
+    let i: u64 = bytes.len()
+    while i > 0 {
+        i -= 1
+        if bytes[i] == '/' {
+            if i == 0 {
+                return "/"
+            }
+            return norm[0..i].clone()
+        }
+    }
+    "."
+}
+
+/// Computes `path` relative to `root` when `path` is equal to or under `root`.
+pub fn rel_to_root(root: str, path: str) -> str {
+    let nr: str = norm_cmd_path(root)
+    let np: str = norm_cmd_path(path)
+    if np == nr {
+        return "."
+    }
+    if nr == "." {
+        return np
+    }
+    let prefix: str = if nr.ends_with("/") { nr.clone() } else { "${nr}/" }
+    if np.starts_with(prefix) {
+        return np[prefix.len()..np.len()].clone()
+    }
+    np
+}
+
+/// Builds a configured VersionUpdater from an EffectivePackageConfig.
+pub fn version_updater_from_config(eff: bloody_core.EffectivePackageConfig) -> bloody_core.VersionUpdater fails { CommandError } {
+    let updater: bloody_core.VersionUpdater = bloody_core.VersionUpdater.new()
+        .with_features_always_increment_minor(eff.features_always_increment_minor)
+        .with_breaking_always_increment_major(eff.breaking_always_increment_major)
+    match eff.custom_major_increment_regex {
+        .Some(pat) => {
+            updater = try {
+                updater.with_custom_major_increment_regex(pat)?
+            } catch {
+                err => fail CommandError { message: "invalid custom_major_increment_regex '${pat}': $err" }
+            }
+        }
+        .None => ()
+    }
+    match eff.custom_minor_increment_regex {
+        .Some(pat) => {
+            updater = try {
+                updater.with_custom_minor_increment_regex(pat)?
+            } catch {
+                err => fail CommandError { message: "invalid custom_minor_increment_regex '${pat}': $err" }
+            }
+        }
+        .None => ()
+    }
+    match eff.no_increment_regex {
+        .Some(pat) => {
+            updater = try {
+                updater.with_no_increment_regex(pat)?
+            } catch {
+                err => fail CommandError { message: "invalid no_increment_regex '${pat}': $err" }
+            }
+        }
+        .None => ()
+    }
+    updater
+}
+
+/// Resolves the Git tag name for a package version using configured template or default.
+pub fn resolve_tag_name(
+    eff: bloody_core.EffectivePackageConfig
+    pkg_name: str
+    version: str
+    is_multi_package: bool
+) -> str fails { CommandError } {
+    match eff.git_tag_name {
+        .Some(tpl) => {
+            let ctx: bloody_core.TemplateContext = bloody_core.tera_context(pkg_name, version)
+            try {
+                bloody_core.render_template(tpl, ctx)?
+            } catch {
+                err => fail CommandError { message: "invalid git_tag_name template for '${pkg_name}': $err" }
+            }
+        }
+        .None => bloody_core.default_tag_name(is_multi_package, pkg_name, version)
+    }
+}
+
+/// Resolves the forge release title using configured template or default tag name.
+pub fn resolve_release_name(
+    eff: bloody_core.EffectivePackageConfig
+    pkg_name: str
+    version: str
+    tag_name: str
+) -> str fails { CommandError } {
+    match eff.git_release_name {
+        .Some(tpl) => {
+            let ctx: bloody_core.TemplateContext = bloody_core.tera_context(pkg_name, version)
+            try {
+                bloody_core.render_template(tpl, ctx)?
+            } catch {
+                err => fail CommandError { message: "invalid git_release_name template for '${pkg_name}': $err" }
+            }
+        }
+        .None => tag_name.clone()
+    }
+}
+
+/// Parses a repository URL from explicit config or `origin` remote.
+pub fn resolve_repo_url(repo: str, configured: Option<str>) -> Option<bloody_core.RepoUrl> needs { bloody_core.Git } {
+    let raw_opt: Option<str> = match configured {
+        .Some(u) => if u.is_empty() { .None } else { .Some(u.clone()) }
+        .None => {
+            let res: Result<str, bloody_core.GitError> = try bloody_core.Git.remote_url(repo, "origin")
+            match res {
+                .Ok(u) => .Some(u)
+                .Err(_) => .None
+            }
+        }
+    }
+    match raw_opt {
+        .Some(raw) => {
+            let parsed: Result<bloody_core.RepoUrl, bloody_core.RepoUrlError> = try bloody_core.RepoUrl.parse(raw)
+            match parsed {
+                .Ok(url) => .Some(url)
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Resolves the effective ChangelogSectionConfig, loading `workspace.changelog_config` if configured.
+pub fn resolve_changelog_config(
+    config: bloody_core.Config
+    base_dir: str
+) -> bloody_core.ChangelogSectionConfig needs { bloody_core.Fs } fails { CommandError } {
+    match config.workspace.changelog_config {
+        .Some(rel) => {
+            let full: str = join_cmd_path(base_dir, rel)
+            let text: str = try {
+                bloody_core.Fs.read_text(full)?
+            } catch {
+                err => fail CommandError { message: "failed to read changelog_config '${full}': $err" }
+            }
+            try {
+                bloody_core.parse_changelog_config_toml(text)?
+            } catch {
+                err => fail CommandError { message: "invalid changelog_config '${full}': $err" }
+            }
+        }
+        .None => config.changelog.clone()
+    }
+}
+
+/// Returns true if `version` contains a SemVer prerelease identifier.
+pub fn is_prerelease_version(version: str) -> bool {
+    let parsed: Result<semver.Version, semver.Error> = try semver.Version.parse(version)
+    match parsed {
+        .Ok(v) => v.pre != semver.Prerelease.EMPTY
+        .Err(_) => false
+    }
+}
+
+/// Computes the git release prerelease flag from ReleaseType and version string.
+pub fn should_mark_prerelease(release_type: bloody_core.ReleaseType, version: str) -> bool {
+    match release_type {
+        .Prod => false
+        .Pre => true
+        .Auto => is_prerelease_version(version)
+    }
+}
+
+/// Returns true if `name` matches any single-package filter.
+pub fn matches_single_package(filter: Option<str>, name: str) -> bool {
+    match filter {
+        .Some(target) => target == name
+        .None => true
+    }
+}
+
+/// Formats a byte buffer into a UTF-8 string or returns CommandError.
+pub fn cmd_bytes_to_str(buf: std.bytes.Bytes) -> str fails { CommandError } {
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail CommandError { message: "output contained invalid UTF-8" }
+    }
+}
+/// Compares two SemVer versions (release > prerelease, numeric precedence on core).
+pub fn semver_gt(a: semver.Version, b: semver.Version) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    if a.patch != b.patch { return a.patch > b.patch }
+    let a_pre: bool = a.pre != semver.Prerelease.EMPTY
+    let b_pre: bool = b.pre != semver.Prerelease.EMPTY
+    if !a_pre && b_pre { return true }
+    if a_pre && !b_pre { return false }
+    if !a_pre && !b_pre { return false }
+    std.text.show(a.pre) > std.text.show(b.pre)
+}
+
+/// Parses a SemVer string into a Version or returns CommandError.
+pub fn parse_semver_cmd(version: str) -> semver.Version fails { CommandError } {
+    try {
+        semver.Version.parse(version)?
+    } catch {
+        err => fail CommandError { message: "invalid SemVer version '${version}': $err" }
+    }
+}

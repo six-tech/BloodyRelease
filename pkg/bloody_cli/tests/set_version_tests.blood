@@ -1,0 +1,282 @@
+// Integration tests for `set-version` (matching all 16 upstream crates/release_plz/tests/all/set_version.rs scenarios).
+namespace bloody_cli_tests
+
+priv fn seed_fixture(mut d: MemFsData, name: str, rel_files: [(str, str)]) {
+    for i in 0..rel_files.len() {
+        let (rel, body): (str, str) = rel_files[i]
+        d.put("${name}/${rel}", body)
+    }
+}
+
+priv fn run_set_ver(
+    fs_data: Shared<Mutex<MemFsData>>
+    manifest: str
+    spec: bloody_core.cmd.SetVersionSpec
+    cfg: bloody_core.Config
+) -> Result<bloody_core.ReleasePlan, bloody_core.cmd.CommandError> {
+    let git_data: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    defer Shared.release_mutex(move git_data)
+    provide {
+        bloody_core.Fs = TestMemFs(move fs_data.share())
+        bloody_core.Git = TestFakeGit(move git_data.share())
+        bloody_core.Process = TestNoopProcess
+        bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+    } {
+        provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+            try bloody_core.cmd.run_set_version(bloody_core.cmd.SetVersionRequest {
+                manifest_path: manifest.clone()
+                spec: spec.clone()
+                config: cfg.clone()
+            })
+        }
+    }
+}
+
+test "set_version: 01 single package bare version updates manifest and changelog" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        seed_fixture(mut d, "p", [
+            ("package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+            ("CHANGELOG.md", "# Changelog\n\n## [0.1.0](https://example.com/releases/v0.1.0) - 2024-05-16\n\n- init\n")
+        ])
+    }
+    let res = run_set_ver(fs_data, "p/package.blood", .Single { version: "1.2.3" }, bloody_core.Config.default())
+    assert res.is_ok()
+    let m: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("p/package.blood") ?? "" }
+    let c: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("p/CHANGELOG.md") ?? "" }
+    assert m.contains("version: \"1.2.3\"")
+    assert c.contains("## [1.2.3](https://example.com/releases/v1.2.3)")
+}
+
+test "set_version: 02 single package named syntax updates manifest" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("p/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+    }
+    let res = run_set_ver(fs_data, "p/package.blood", .Workspace { versions: [("demo", "0.4.0")] }, bloody_core.Config.default())
+    assert res.is_ok()
+    let m: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("p/package.blood") ?? "" }
+    assert m.contains("version: \"0.4.0\"")
+}
+
+test "set_version: 03 workspace updates multiple packages independently" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("w/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("w/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("w/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: \"0.2.0\"\n    caps: []\n}\n")
+        d.put("w/pkg/two/CHANGELOG.md", "# Changelog\n\n## [0.2.0] - 2024-05-16\n\n- init\n")
+    }
+    let res = run_set_ver(fs_data, "w/workspace.blood", .Workspace { versions: [("one", "1.0.0"), ("two", "2.0.0")] }, bloody_core.Config.default())
+    assert res.is_ok()
+    let m1: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("w/pkg/one/package.blood") ?? "" }
+    let m2: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("w/pkg/two/package.blood") ?? "" }
+    let c2: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("w/pkg/two/CHANGELOG.md") ?? "" }
+    assert m1.contains("version: \"1.0.0\"")
+    assert m2.contains("version: \"2.0.0\"")
+    assert c2.contains("## [2.0.0]")
+}
+
+test "set_version: 04 rejects bare version on multi-package workspace without workspace version" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("w/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("w/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("w/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: \"0.2.0\"\n    caps: []\n}\n")
+    }
+    let res = run_set_ver(fs_data, "w/workspace.blood", .Single { version: "2.0.0" }, bloody_core.Config.default())
+    match res {
+        .Err(err) => assert err.message.contains("multiple packages")
+        .Ok(_) => assert false
+    }
+}
+
+test "set_version: 05 workspace version inheritance updates workspace.blood and deduplicates shared changelog" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("w/workspace.blood", "Workspace {\n    version: \"0.1.0\"\n    members: [\"pkg/*\"]\n}\n")
+        d.put("w/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: .Workspace\n    caps: []\n}\n")
+        d.put("w/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: .Workspace\n    caps: []\n}\n")
+        d.put("w/CHANGELOG.md", "# Changelog\n\n## [0.1.0] - 2024-05-16\n\n- init\n")
+    }
+    let cfg: bloody_core.Config = must_cfg("[[package]]\nname = \"one\"\nchangelog_path = \"./CHANGELOG.md\"\n[[package]]\nname = \"two\"\nchangelog_path = \"pkg/../CHANGELOG.md\"\n")
+    let res = run_set_ver(fs_data, "w/workspace.blood", .Single { version: "0.5.0" }, cfg)
+    assert res.is_ok()
+    let ws: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("w/workspace.blood") ?? "" }
+    let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("w/CHANGELOG.md") ?? "" }
+    assert ws.contains("version: \"0.5.0\"")
+    assert cl.contains("## [0.5.0]")
+}
+
+test "set_version: 06 rejects unknown package name" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("p/package.blood", "Package {\n    name: \"real\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+    }
+    let res = run_set_ver(fs_data, "p/package.blood", .Workspace { versions: [("ghost", "1.0.0")] }, bloody_core.Config.default())
+    assert res.is_err()
+}
+
+test "set_version: 07 rejects invalid semver strings" {
+    assert (try bloody_core.cmd.parse_version_change_arg("not-a-ver")).is_err()
+    assert (try bloody_core.cmd.parse_version_change_arg("pkg@1.2")).is_err()
+    assert (try bloody_core.cmd.parse_version_change_arg("@1.2.3")).is_err()
+    assert (try bloody_core.cmd.parse_version_change_arg("a@b@1.2.3")).is_err()
+    assert (try bloody_core.cmd.parse_version_change_arg("")).is_err()
+}
+
+test "set_version: 08 parses single and multiple CLI specs" {
+    assert (try bloody_core.cmd.parse_set_version_args(["1.2.3"])) == .Ok(.Single { version: "1.2.3" })
+    assert (try bloody_core.cmd.parse_set_version_args(["a@1.0.0", "b@2.0.0"])).is_ok()
+    assert (try bloody_core.cmd.parse_set_version_args(["1.0.0", "2.0.0"])).is_err()
+    assert (try bloody_core.cmd.parse_set_version_args([])).is_err()
+}
+
+test "set_version: 09 changelog_update false leaves CHANGELOG.md untouched" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("p/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("p/CHANGELOG.md", "# Changelog\n\n## [0.1.0] - 2024-05-16\n\n- init\n")
+    }
+    let cfg: bloody_core.Config = must_cfg("[workspace]\nchangelog_update = false\n")
+    assert run_set_ver(fs_data, "p/package.blood", .Single { version: "0.9.0" }, cfg).is_ok()
+    let c: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("p/CHANGELOG.md") ?? "" }
+    assert c.contains("## [0.1.0]")
+}
+
+test "set_version: 10 shared changelog without workspace version updates once" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("w/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("w/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: \"1.2.3\"\n    caps: []\n}\n")
+        d.put("w/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: \"1.2.3\"\n    caps: []\n}\n")
+        d.put("w/CHANGELOG.md", "# Changelog\n\n## [1.2.3](https://example.com/releases/v1.2.3) - 2024-05-16\n\n- New feature\n")
+    }
+    let cfg: bloody_core.Config = must_cfg("[[package]]\nname = \"one\"\nchangelog_path = \"./CHANGELOG.md\"\n[[package]]\nname = \"two\"\nchangelog_path = \"pkg/../CHANGELOG.md\"\n")
+    assert run_set_ver(fs_data, "w/workspace.blood", .Workspace { versions: [("one", "1.3.0"), ("two", "1.3.0")] }, cfg).is_ok()
+    let cl: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("w/CHANGELOG.md") ?? "" }
+    assert cl.contains("## [1.3.0](https://example.com/releases/v1.3.0)")
+}
+
+test "set_version: 11 errors when existing changelog has no release heading" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("p/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("p/CHANGELOG.md", "# Changelog\n\n## [Unreleased]\n")
+    }
+    let res = run_set_ver(fs_data, "p/package.blood", .Single { version: "0.2.0" }, bloody_core.Config.default())
+    assert res.is_err()
+}
+
+test "set_version: 12 missing changelog file does not fail" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("p/package.blood", "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+    }
+    let res = run_set_ver(fs_data, "p/package.blood", .Single { version: "0.2.0" }, bloody_core.Config.default())
+    assert res.is_ok()
+}
+
+test "set_version: 13 prerelease version is accepted and written" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("p/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    assert run_set_ver(fs_data, "p/package.blood", .Single { version: "2.0.0-alpha.1" }, bloody_core.Config.default()).is_ok()
+    let m: str = Shared.with_mutex(fs_data) { mut d => d.files.lookup("p/package.blood") ?? "" }
+    assert m.contains("version: \"2.0.0-alpha.1\"")
+}
+
+test "set_version: 14 returns ReleasePlan matching requested versions" {
+    let fs_data: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    defer Shared.release_mutex(move fs_data)
+    Shared.with_mutex(fs_data) { mut d =>
+        d.put("w/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("w/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+        d.put("w/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: \"0.2.0\"\n    caps: []\n}\n")
+    }
+    let res = run_set_ver(fs_data, "w/workspace.blood", .Workspace { versions: [("one", "1.1.0")] }, bloody_core.Config.default())
+    match res {
+        .Ok(plan) => {
+            assert plan.len() == 1
+            assert plan.updates[0].name == "one"
+            assert plan.updates[0].previous_version == "0.1.0"
+            assert plan.updates[0].next_version == "1.1.0"
+            assert plan.updates[0].tag_name == "one-v1.1.0"
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "set_version: 15 real fixture set-version-in-package copied to temp dir" {
+    provide { std.sys.Host } {
+        let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+        let temp_root: str = std.sys.temp_dir()
+        let tmp: str = std.path.join(temp_root, "br-sv-pkg-${std.time.wall_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let res: Result<bloody_core.ReleasePlan, bloody_core.cmd.CommandError> = provide {
+            bloody_core.Fs = bloody_host.Fs.SystemWithTemp(temp_root)
+            bloody_core.Clock = bloody_host.Clock.System
+            bloody_core.Process = bloody_host.Process.SystemWithEnv(move env_vars)
+            bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+        } {
+            provide { bloody_core.Git = bloody_host.Git.Hybrid } {
+                provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+                    match (try bloody_core.Fs.make_dir_all(tmp)) { .Ok(_) => (), .Err(e) => fail bloody_core.cmd.CommandError { message: "mkdir: $e" } }
+                    match (try bloody_blood.copy_dir_into("tests/fixtures/set-version-in-package", tmp, [])) { .Ok(_) => (), .Err(e) => fail bloody_core.cmd.CommandError { message: "copy: $e" } }
+                    try bloody_core.cmd.run_set_version(bloody_core.cmd.SetVersionRequest {
+                        manifest_path: std.path.join(tmp, "package.blood")
+                        spec: .Single { version: "1.2.3" }
+                        config: bloody_core.Config.default()
+                    })
+                }
+            }
+        }
+        match res { .Ok(_) => (), .Err(err) => { dbg(err); assert false } }
+        let patched: str = must_read_text(std.path.join(tmp, "package.blood"))
+        assert patched.contains("version: \"1.2.3\"")
+    }
+}
+
+test "set_version: 16 real fixture set-version-in-workspace updates two members" {
+    provide { std.sys.Host } {
+        let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+        let temp_root: str = std.sys.temp_dir()
+        let tmp: str = std.path.join(temp_root, "br-sv-ws-${std.time.wall_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(tmp) }
+        let res: Result<bloody_core.ReleasePlan, bloody_core.cmd.CommandError> = provide {
+            bloody_core.Fs = bloody_host.Fs.SystemWithTemp(temp_root)
+            bloody_core.Clock = bloody_host.Clock.System
+            bloody_core.Process = bloody_host.Process.SystemWithEnv(move env_vars)
+            bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+        } {
+            provide { bloody_core.Git = bloody_host.Git.Hybrid } {
+                provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+                    match (try bloody_core.Fs.make_dir_all(tmp)) { .Ok(_) => (), .Err(e) => fail bloody_core.cmd.CommandError { message: "mkdir: $e" } }
+                    match (try bloody_blood.copy_dir_into("tests/fixtures/set-version-in-workspace", tmp, [])) { .Ok(_) => (), .Err(e) => fail bloody_core.cmd.CommandError { message: "copy: $e" } }
+                    try bloody_core.cmd.run_set_version(bloody_core.cmd.SetVersionRequest {
+                        manifest_path: std.path.join(tmp, "workspace.blood")
+                        spec: .Workspace { versions: [("one", "0.5.0"), ("two", "0.6.0")] }
+                        config: bloody_core.Config.default()
+                    })
+                }
+            }
+        }
+        match res { .Ok(_) => (), .Err(err) => { dbg(err); assert false } }
+        let m1: str = must_read_text(std.path.join(tmp, "pkg/one/package.blood"))
+        let m2: str = must_read_text(std.path.join(tmp, "pkg/two/package.blood"))
+        assert m1.contains("version: \"0.5.0\"")
+        assert m2.contains("version: \"0.6.0\"")
+    }
+}

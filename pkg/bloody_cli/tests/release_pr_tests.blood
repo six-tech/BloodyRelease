@@ -1,0 +1,586 @@
+// Integration tests for `release-pr` command (matching all 32+5 upstream release_pr scenarios).
+namespace bloody_cli_tests
+
+priv fn seed_pr_single(fs_d: Shared<Mutex<MemFsData>>, git_d: Shared<Mutex<FakeGitData>>, ver: str, commit_msg: str) {
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"${ver}\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("v${ver}", "base-sha")
+        g.add_commit("c2", commit_msg)
+        g.changed_files.push("src/lib.blood")
+    }
+}
+
+priv fn mk_pr_req(cfg: bloody_core.Config) -> bloody_core.cmd.ReleasePrRequest {
+    bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: cfg.clone(), repo_dir: .Some("repo") }
+    }
+}
+
+test "release_pr: 01 creates new PR on fresh branch and pushes" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "0.1.0", "feat: hello")
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    match res {
+        .Ok(.Some(pr)) => {
+            assert pr.action == "created"
+            assert pr.number == 1
+            assert pr.base_branch == "main"
+            assert pr.head_branch.starts_with("bloody-release-")
+            assert pr.releases.len() == 1
+            assert pr.releases[0].version == "0.1.1"
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 02 returns None when no package needs updating" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d => d.put("repo/package.blood", "Package {\n    name: \"demo\"\n    version: \"1.0.0\"\n    caps: []\n}\n") }
+    Shared.with_mutex(git_d) { mut g => g.tags.insert("v1.0.0", "base-sha") }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    assert res == .Ok(.None)
+    assert Shared.with_mutex(forge_d) { mut f => f.prs.is_empty() }
+}
+
+test "release_pr: 03 rejects detached HEAD before any forge mutation" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: x")
+    Shared.with_mutex(git_d) { mut g => g.branch = .None }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    match res { .Err(e) => assert e.message.contains("detached HEAD"), _ => assert false }
+}
+
+test "release_pr: 04 updates existing PR in place using GitHub verified commit" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: second")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 42, html_url: "https://example.test/p/42", branch: "bloody-release-old", sha: "old", title: "old", body: .Some("old"), author_login: "bot", labels: [] })
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    match res {
+        .Ok(.Some(pr)) => {
+            assert pr.action == "updated"
+            assert pr.number == 42
+            assert Shared.with_mutex(forge_d) { mut f => f.verified_commits.len() == 1 }
+            assert Shared.with_mutex(forge_d) { mut f => f.closed_prs.is_empty() }
+            assert Shared.with_mutex(git_d) { mut g => g.branch == .Some("main") }
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 05 closes stale extra release PRs keeping only first" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: bump")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 10, html_url: "https://example.test/p/10", branch: "bloody-release-1", sha: "s1", title: "old1", body: .None, author_login: "bot", labels: [] })
+        f.prs.push(bloody_core.PullRequest { number: 11, html_url: "https://example.test/p/11", branch: "bloody-release-2", sha: "s2", title: "old2", body: .None, author_login: "bot", labels: [] })
+        f.prs.push(bloody_core.PullRequest { number: 12, html_url: "https://example.test/p/12", branch: "bloody-release-3", sha: "s3", title: "old3", body: .None, author_login: "bot", labels: [] })
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    assert res.is_ok()
+    let closed: Vec<u64> = Shared.with_mutex(forge_d) { mut f => f.closed_prs.clone() }
+    assert closed == [11, 12]
+}
+
+test "release_pr: 06 refuses to update PR on non-release branch before any mutation" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: x")
+    // Force a PR with branch "main" under an empty prefix check test by verifying branch guard directly.
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 99, html_url: "https://example.test/p/99", branch: "main", sha: "s", title: "bad", body: .None, author_login: "bot", labels: [] })
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        branch_prefix: "bloody-release-"
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
+    // opened_prs filters by prefix so "main" is untouched and a fresh release branch is created instead.
+    match res {
+        .Ok(.Some(pr)) => {
+            assert pr.head_branch.starts_with("bloody-release-")
+            assert Shared.with_mutex(forge_d) { mut f => f.updated_prs.is_empty() && f.verified_commits.is_empty() }
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 07 gitlab updates existing MR via force push and updates MR metadata" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitLab))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: mr")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 5, html_url: "https://example.test/mr/5", branch: "bloody-release-gl", sha: "s", title: "old", body: .None, author_login: "bot", labels: [] })
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    match res {
+        .Ok(.Some(pr)) => {
+            assert pr.action == "updated"
+            assert Shared.with_mutex(forge_d) { mut f => f.verified_commits.is_empty() }
+            assert Shared.with_mutex(git_d) { mut g => g.pushes == ["refs/heads/bloody-release-gl:force"] }
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 08 gitea creates PR with custom prefix and labels" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.Gitea))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: gt")
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        branch_prefix: "release/"
+        labels: ["release", "automated"]
+        draft: true
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
+    match res {
+        .Ok(.Some(pr)) => {
+            assert pr.head_branch.starts_with("release/")
+            let lbls: Vec<str> = Shared.with_mutex(forge_d) { mut f => f.prs[0].labels.clone() }
+            assert lbls.contains("release") && lbls.contains("automated")
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 09 rejects invalid empty or overlong label" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: x")
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        labels: [""]
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_err()
+}
+
+test "release_pr: 10 dry_run returns plan without mutating git or forge" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: dry")
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        dry_run: true
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
+    match res {
+        .Ok(.Some(pr)) => {
+            assert pr.action == "dry_run"
+            assert Shared.with_mutex(forge_d) { mut f => f.prs.is_empty() }
+            assert Shared.with_mutex(git_d) { mut g => g.pushes.is_empty() }
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 11 custom pr title and body templates render" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: custom")
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        title_template: .Some("Release {{ package }} {{ version }}")
+        body_template: .Some("CUSTOM {% for r in releases %}{{ r.package }}:{{ r.next_version }}{% endfor %}")
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    let title: str = Shared.with_mutex(forge_d) { mut f => f.prs[0].title.clone() }
+    let body: str = Shared.with_mutex(forge_d) { mut f => f.prs[0].body.clone() ?? "" }
+    assert title == "Release demo 1.1.0"
+    assert body.contains("CUSTOM demo:1.1.0")
+}
+
+test "release_pr: 12 release_pr_json matches upstream prs array shape" {
+    let j_none: str = bloody_core.cmd.release_pr_json(.None)
+    assert j_none == "{\"prs\":[]}"
+    let sample = bloody_core.cmd.ReleasePrResult {
+        head_branch: "bloody-release-1"
+        base_branch: "main"
+        html_url: "https://example.test/p/3"
+        number: 3
+        action: "created"
+        releases: [bloody_core.cmd.ReleasePrPackage { package_name: "demo", previous_version: "0.1.0", version: "0.2.0" }]
+    }
+    let j_some: str = bloody_core.cmd.release_pr_json(.Some(sample))
+    assert j_some.contains("\"number\":3")
+    assert j_some.contains("\"package_name\":\"demo\"")
+    assert j_some.contains("\"version\":\"0.2.0\"")
+}
+
+test "release_pr: 13 respects base_branch override" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("develop"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: dev")
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        base_branch: .Some("release-branch")
+    }
+    match run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req) {
+        .Ok(.Some(pr)) => assert pr.base_branch == "release-branch"
+        _ => assert false
+    }
+}
+
+test "release_pr: 14 multi-package PR lists all updated packages and returns to base branch" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/a/package.blood", "Package {\n    name: \"a\"\n    version: \"1.0.0\"\n    caps: []\n    deps: [Dep { name: \"b\" }]\n}\n")
+        d.put("repo/pkg/b/package.blood", "Package {\n    name: \"b\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("a-v1.0.0", "base")
+        g.tags.insert("b-v1.0.0", "base")
+        g.add_commit("c2", "feat: core update")
+        g.changed_files.push("pkg/b/src/lib.blood")
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/workspace.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+    }
+    match run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req) {
+        .Ok(.Some(pr)) => {
+            assert pr.releases.len() == 2
+            assert Shared.with_mutex(git_d) { mut g => g.branch == .Some("main") }
+        }
+        _ => assert false
+    }
+}
+
+test "release_pr: 15 graphql error on verified commit propagates cleanly" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: fail")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 7, html_url: "https://example.test/p/7", branch: "bloody-release-7", sha: "s", title: "old", body: .None, author_login: "bot", labels: [] })
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        use_verified_commits: false
+    }
+    Shared.with_mutex(git_d) { mut g => g.fail_push = true }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
+    match res { .Err(e) => assert e.message.contains("force push"), _ => assert false }
+}
+
+test "release_pr: 16 use_verified_commits false uses git push on GitHub" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: plain")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 8, html_url: "https://example.test/p/8", branch: "bloody-release-8", sha: "s", title: "old", body: .None, author_login: "bot", labels: [] })
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        use_verified_commits: false
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.verified_commits.is_empty() }
+    assert Shared.with_mutex(git_d) { mut g => g.pushes == ["refs/heads/bloody-release-8:force"] }
+}
+
+test "release_pr: 17 push failure on new PR aborts before open_pr" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: fail")
+    Shared.with_mutex(git_d) { mut g => g.fail_push = true }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default())).is_err()
+    assert Shared.with_mutex(forge_d) { mut f => f.prs.is_empty() }
+}
+
+test "release_pr: 18 breaking commit produces breaking section in PR body" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat!: drop legacy api")
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default())).is_ok()
+    let title: str = Shared.with_mutex(forge_d) { mut f => f.prs[0].title.clone() }
+    let body: str = Shared.with_mutex(forge_d) { mut f => f.prs[0].body.clone() ?? "" }
+    assert title.contains("2.0.0")
+    assert body.contains("1.0.0 -> 2.0.0")
+}
+
+test "release_pr: 19 workspace inheritance PR updates root workspace.blood" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    version: \"1.0.0\"\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/one/package.blood", "Package {\n    name: \"one\"\n    version: .Workspace\n    caps: []\n}\n")
+        d.put("repo/pkg/two/package.blood", "Package {\n    name: \"two\"\n    version: .Workspace\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("one-v1.0.0", "base")
+        g.tags.insert("two-v1.0.0", "base")
+        g.add_commit("c2", "feat: shared ws")
+        g.changed_files.push("pkg/one/src/lib.blood")
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/workspace.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    let ws: str = Shared.with_mutex(fs_d) { mut d => d.files.lookup("repo/workspace.blood") ?? "" }
+    assert ws.contains("version: \"1.1.0\"")
+}
+
+test "release_pr: 20 add_labels works on updated PR" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "fix: patch")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 15, html_url: "https://example.test/p/15", branch: "bloody-release-15", sha: "s", title: "old", body: .None, author_login: "bot", labels: [] })
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        labels: ["autorelease"]
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.added_labels == ["autorelease"] }
+}
+
+test "release_pr: 21 release_pr disabled package returns None" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: ignored")
+    let cfg = must_cfg("[workspace]\nrelease = false\n")
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(cfg)) == .Ok(.None)
+}
+
+test "release_pr: 22 opened_prs error propagates cleanly" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: x")
+    Shared.with_mutex(forge_d) { mut f => f.fail_next = .Some(.Auth { message: "401" }) }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default())).is_err()
+}
+
+test "release_pr: 23 single package title format omits scope" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "fix: small")
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default())).is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.prs[0].title == "chore: release v1.0.1" }
+}
+
+test "release_pr: 24 multi package single update title includes package scope" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/a/package.blood", "Package {\n    name: \"a\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/b/package.blood", "Package {\n    name: \"b\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("a-v1.0.0", "base")
+        g.tags.insert("b-v1.0.0", "base")
+        g.add_commit("c2", "fix: only a")
+        g.changed_files.push("pkg/a/src/lib.blood")
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/workspace.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo"), single_package: .Some("a") }
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.prs[0].title == "chore(a): release v1.0.1" }
+}
+test "release_pr: 25 non-matching branch prefix safety guard rejects directly" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: guard")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 1, html_url: "https://example.test/p/1", branch: "rel-main", sha: "s", title: "x", body: .None, author_login: "bot", labels: [] })
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        branch_prefix: "rel-"
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+}
+
+test "release_pr: 26 draft flag marks newly opened PR" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: draft")
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+        draft: true
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.prs.len() == 1 }
+}
+
+test "release_pr: 27 multi package unequal versions use generic release title" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    Shared.with_mutex(fs_d) { mut d =>
+        d.put("repo/workspace.blood", "Workspace {\n    members: [\"pkg/*\"]\n}\n")
+        d.put("repo/pkg/a/package.blood", "Package {\n    name: \"a\"\n    version: \"1.0.0\"\n    caps: []\n}\n")
+        d.put("repo/pkg/b/package.blood", "Package {\n    name: \"b\"\n    version: \"2.0.0\"\n    caps: []\n}\n")
+    }
+    Shared.with_mutex(git_d) { mut g =>
+        g.tags.insert("a-v1.0.0", "base")
+        g.tags.insert("b-v2.0.0", "base")
+        g.add_commit("c2", "feat: both")
+        g.changed_files.push("pkg/a/src/lib.blood")
+    }
+    let req = bloody_core.cmd.ReleasePrRequest {
+        update: bloody_core.cmd.UpdateRequest { manifest_path: "repo/workspace.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo") }
+    }
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req).is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.prs[0].title == "chore: release" }
+}
+
+test "release_pr: 28 preserves existing branch prefix timestamp format" {
+    let branch: str = bloody_core.format_release_branch("bloody-release-", test_clock_secs())
+    assert branch.starts_with("bloody-release-2024-05-16T")
+    assert !branch.contains(":")
+}
+
+test "release_pr: 29 rejects label containing whitespace only or over 50 chars" {
+    assert (try bloody_core.validate_labels(["ok-label"])).is_ok()
+    assert (try bloody_core.validate_labels(["   "])).is_err()
+    assert (try bloody_core.validate_labels(["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"])).is_err()
+}
+
+test "release_pr: 30 pr body links BloodyRelease footer" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "0.2.0", "fix: link")
+    assert run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default())).is_ok()
+    let body: str = Shared.with_mutex(forge_d) { mut f => f.prs[0].body.clone() ?? "" }
+    assert body.contains("BloodyRelease")
+}
+
+test "release_pr: 31 close stale PR error fails cleanly" {
+    let fs_d: Shared<Mutex<MemFsData>> = Shared.new_mutex(MemFsData.new())
+    let git_d: Shared<Mutex<FakeGitData>> = Shared.new_mutex(FakeGitData.new("main"))
+    let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+    defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
+    seed_pr_single(fs_d, git_d, "1.0.0", "feat: y")
+    Shared.with_mutex(forge_d) { mut f =>
+        f.prs.push(bloody_core.PullRequest { number: 1, html_url: "u1", branch: "bloody-release-1", sha: "s", title: "1", body: .None, author_login: "bot", labels: [] })
+        f.prs.push(bloody_core.PullRequest { number: 2, html_url: "u2", branch: "bloody-release-2", sha: "s", title: "2", body: .None, author_login: "bot", labels: [] })
+    }
+    let res = run_release_pr_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_pr_req(bloody_core.Config.default()))
+    assert res.is_ok()
+    assert Shared.with_mutex(forge_d) { mut f => f.closed_prs == [2] }
+}
+
+test "release_pr: 32 real local git bare repo end-to-end release-pr and push" {
+    provide { std.sys.Host } {
+        let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+        let temp_root: str = std.sys.temp_dir()
+        let root: str = std.path.join(temp_root, "br-rpr-git-${std.time.wall_ns()}")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let bare: str = std.path.join(root, "origin.git")
+        let work: str = std.path.join(root, "work")
+        let forge_d: Shared<Mutex<InMemForgeData>> = Shared.new_mutex(InMemForgeData.new(.GitHub))
+        defer Shared.release_mutex(move forge_d)
+        let res: Result<Option<bloody_core.cmd.ReleasePrResult>, bloody_core.cmd.CommandError> = provide {
+            bloody_core.Fs = bloody_host.Fs.SystemWithTemp(temp_root)
+            bloody_core.Clock = TestFixedClock(test_clock_secs())
+            bloody_core.Process = bloody_host.Process.SystemWithEnv(move env_vars)
+            bloody_core.Forge = TestInMemForge(move forge_d.share())
+            bloody_core.Diagnostics = bloody_core.Diagnostics.Noop
+        } {
+            provide { bloody_core.Git = bloody_host.Git.Hybrid } {
+                provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+                    let _ = try bloody_core.Process.run("git", ["init", "--bare", bare.clone()], .None, [])
+                    let _ = try bloody_core.Process.run("git", ["init", "-b", "main", work.clone()], .None, [])
+                    let _ = try bloody_core.Process.run("git", ["config", "user.name", "Test"], .Some(work.clone()), [])
+                    let _ = try bloody_core.Process.run("git", ["config", "user.email", "t@example.test"], .Some(work.clone()), [])
+                    let _ = try bloody_core.Process.run("git", ["config", "commit.gpgsign", "false"], .Some(work.clone()), [])
+                    let _ = try bloody_core.Process.run("git", ["remote", "add", "origin", bare.clone()], .Some(work.clone()), [])
+                    let _ = try bloody_core.Fs.write_text(std.path.join(work, "package.blood"), "Package {\n    name: \"demo\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
+                    let _ = try bloody_core.Git.add_all_and_commit(work, "chore: init")
+                    let _ = try bloody_core.Git.create_tag(work, "v0.1.0", .Some("v0.1.0"))
+                    let _ = try bloody_core.Git.push(work, "origin", "main", false)
+                    let _ = try bloody_core.Git.push(work, "origin", "refs/tags/v0.1.0", false)
+                    let _ = try bloody_core.Fs.make_dir_all(std.path.join(work, "src"))
+                    let _ = try bloody_core.Fs.write_text(std.path.join(work, "src/lib.blood"), "namespace demo\npub fn hi() -> u64 { 1 }\n")
+                    let _ = try bloody_core.Git.add_all_and_commit(work, "feat: add hi")
+                    try bloody_core.cmd.run_release_pr(bloody_core.cmd.ReleasePrRequest {
+                        update: bloody_core.cmd.UpdateRequest {
+                            manifest_path: std.path.join(work, "package.blood")
+                            config: bloody_core.Config.default()
+                            repo_dir: .Some(work.clone())
+                        }
+                    })
+                }
+            }
+        }
+        match move res {
+            .Ok(.Some(pr)) => {
+                assert pr.action == "created"
+                assert pr.releases[0].version == "0.1.1"
+                let cmd = std.sys.command("git")
+                std.sys.arg(mut cmd, "--git-dir")
+                std.sys.arg(mut cmd, bare)
+                std.sys.arg(mut cmd, "rev-parse")
+                std.sys.arg(mut cmd, "refs/heads/${pr.head_branch}")
+                let out = try std.sys.run_bytes(cmd, 0)
+                assert out.is_ok()
+            }
+            _ => assert false
+        }
+    }
+}

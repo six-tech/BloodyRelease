@@ -1,0 +1,283 @@
+// Release PR orchestration command consuming the single immutable ReleasePlan SSOT (caps: []).
+namespace bloody_core.cmd
+
+pub struct ReleasePrRequest {
+    pub update: UpdateRequest
+    pub base_branch: Option<str> = .None
+    pub branch_prefix: str = bloody_core.DEFAULT_BRANCH_PREFIX
+    pub title_template: Option<str> = .None
+    pub body_template: Option<str> = .None
+    pub draft: bool = false
+    pub labels: Vec<str> = []
+    pub dry_run: bool = false
+    pub remote_name: str = "origin"
+    pub use_verified_commits: bool = true
+}
+
+@derive(Eq, Show)
+pub struct ReleasePrPackage {
+    pub package_name: str
+    pub previous_version: str
+    pub version: str
+}
+
+@derive(Eq, Show)
+pub struct ReleasePrResult {
+    pub head_branch: str
+    pub base_branch: str
+    pub html_url: str
+    pub number: u64
+    pub action: str
+    pub releases: Vec<ReleasePrPackage>
+}
+
+priv fn collect_pr_packages(plan: bloody_core.ReleasePlan) -> Vec<ReleasePrPackage> {
+    let out: Vec<ReleasePrPackage> = Vec.with_capacity<ReleasePrPackage>(plan.updates.len())
+    for i in 0..plan.updates.len() {
+        let u: view bloody_core.PlannedPackageUpdate = plan.updates[i]
+        out.push(ReleasePrPackage {
+            package_name: u.name.clone()
+            previous_version: u.previous_version.clone()
+            version: u.next_version.clone()
+        })
+    }
+    out
+}
+
+priv fn read_file_updates(repo: str, paths: [str]) -> Vec<bloody_core.FileUpdate> needs { bloody_core.Fs } fails { CommandError } {
+    let out: Vec<bloody_core.FileUpdate> = Vec.with_capacity<bloody_core.FileUpdate>(paths.len())
+    for i in 0..paths.len() {
+        let abs_path: str = paths[i]
+        let rel_path: str = rel_to_root(repo, abs_path)
+        let content: str = try {
+            bloody_core.Fs.read_text(abs_path)?
+        } catch {
+            err => fail CommandError { message: "failed to read updated file '${abs_path}': $err" }
+        }
+        out.push(bloody_core.FileUpdate {
+            path: rel_path
+            content: content
+        })
+    }
+    out
+}
+
+/// Encodes `Option<ReleasePrResult>` into upstream-compatible JSON `{"prs":[...]}`.
+pub fn release_pr_json(res_opt: Option<ReleasePrResult>) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"prs\":[")
+    match res_opt {
+        .Some(res) => {
+            out.push_byte('{')
+            bloody_core.json_push_str_field(mut out, "head_branch", res.head_branch, false)
+            bloody_core.json_push_str_field(mut out, "base_branch", res.base_branch, true)
+            bloody_core.json_push_str_field(mut out, "html_url", res.html_url, true)
+            out.push_str(",\"number\":")
+            out.push_u64(res.number)
+            bloody_core.json_push_str_field(mut out, "action", res.action, true)
+            out.push_str(",\"releases\":[")
+            for i in 0..res.releases.len() {
+                if i > 0 {
+                    out.push_byte(',')
+                }
+                let pkg: view ReleasePrPackage = res.releases[i]
+                out.push_byte('{')
+                bloody_core.json_push_str_field(mut out, "package_name", pkg.package_name, false)
+                bloody_core.json_push_str_field(mut out, "version", pkg.version, true)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+        }
+        .None => ()
+    }
+    out.push_str("]}")
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"prs\":[]}"
+    }
+}
+
+/// Creates, updates, or replaces a Release PR driven by the single immutable ReleasePlan SSOT.
+pub fn run_release_pr(
+    req: ReleasePrRequest
+) -> Option<ReleasePrResult> needs { bloody_core.Fs, bloody_core.Git, bloody_core.Clock, bloody_core.Forge, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { CommandError } {
+    try {
+        bloody_core.validate_labels(req.labels.view_of())?
+    } catch {
+        err => fail CommandError { message: "invalid PR labels: $err" }
+    }
+    let repo: str = match req.update.repo_dir {
+        .Some(d) => norm_cmd_path(d)
+        .None => {
+            let start: str = dirname_cmd(req.update.manifest_path)
+            try {
+                bloody_core.Git.repo_root(start)?
+            } catch {
+                err => fail CommandError { message: "failed to find git repo root: $err" }
+            }
+        }
+    }
+    let current_branch_opt: Option<str> = try {
+        bloody_core.Git.current_branch(repo)?
+    } catch {
+        err => fail CommandError { message: "failed to read current branch: $err" }
+    }
+    let .Some(current_branch) = current_branch_opt else {
+        fail CommandError { message: "release-pr requires a branch. Check out the target branch instead of a detached HEAD" }
+    }
+    let base_branch: str = req.base_branch.clone() ?? current_branch.clone()
+
+    let eff_update: UpdateRequest = UpdateRequest {
+        manifest_path: req.update.manifest_path.clone()
+        config: req.update.config.clone()
+        repo_dir: .Some(repo.clone())
+        release_date_secs: req.update.release_date_secs
+        dry_run: req.dry_run
+        write_changes: !req.dry_run
+        single_package: req.update.single_package.clone()
+        remote_name: req.remote_name.clone()
+        forge_kind: .Some(bloody_core.Forge.forge_kind())
+        allow_dirty: req.update.allow_dirty
+    }
+    let upd: UpdateResult = run_update(eff_update)?
+    if upd.plan.is_empty() {
+        return .None
+    }
+    if !req.dry_run && upd.updated_files.is_empty() {
+        return .None
+    }
+
+    let pr_opts: bloody_core.PrOptions = bloody_core.PrOptions {
+        has_multiple_pub_packages: upd.graph.packages.len() > 1
+        branch_prefix: req.branch_prefix.clone()
+        title_template: req.title_template.clone()
+        body_template: req.body_template.clone()
+        draft: req.draft
+        labels: req.labels.clone()
+    }
+    let spec: bloody_core.PrSpec = try {
+        bloody_core.PrSpec.from_updates(base_branch, upd.plan.updates.view_of(), pr_opts)?
+    } catch {
+        err => fail CommandError { message: "failed to render PR template: $err" }
+    }
+    let pkg_releases: Vec<ReleasePrPackage> = collect_pr_packages(upd.plan)
+
+    if req.dry_run {
+        return .Some(ReleasePrResult {
+            head_branch: spec.branch
+            base_branch: spec.base_branch
+            html_url: ""
+            number: 0
+            action: "dry_run"
+            releases: move pkg_releases
+        })
+    }
+
+    let opened_prs: Vec<bloody_core.PullRequest> = try {
+        bloody_core.Forge.opened_prs(req.branch_prefix)?
+    } catch {
+        err => fail CommandError { message: "cannot get opened release PRs: $err" }
+    }
+
+    // Close stale duplicate release PRs, keeping only the first open PR.
+    if opened_prs.len() > 1 {
+        for i in 1..opened_prs.len() {
+            try {
+                bloody_core.Forge.close_pr(opened_prs[i].number)?
+            } catch {
+                err => fail CommandError { message: "cannot close stale release PR #${opened_prs[i].number}: $err" }
+            }
+        }
+    }
+
+    let forge_kind: bloody_core.ForgeKind = bloody_core.Forge.forge_kind()
+    if !opened_prs.is_empty() {
+        let existing: view bloody_core.PullRequest = opened_prs[0]
+        // Safety guard: never mutate or force-push a branch outside `branch_prefix`.
+        if !existing.branch.starts_with(req.branch_prefix) {
+            fail CommandError { message: "refusing to update PR #${existing.number}: wrong branch name '${existing.branch}' (expected prefix '${req.branch_prefix}')" }
+        }
+        let use_graphql: bool = req.use_verified_commits && forge_kind == .GitHub
+        if use_graphql {
+            let head_oid: str = try {
+                bloody_core.Git.head_commit(repo)?
+            } catch {
+                err => fail CommandError { message: "failed to read HEAD commit: $err" }
+            }
+            let additions: Vec<bloody_core.FileUpdate> = read_file_updates(repo, upd.updated_files.view_of())?
+            let vc_req: bloody_core.VerifiedCommitRequest = bloody_core.VerifiedCommitRequest {
+                branch: existing.branch.clone()
+                expected_head_oid: head_oid
+                headline: spec.title.clone()
+                body: ""
+                additions: move additions
+                deletions: []
+            }
+            let _ = try {
+                bloody_core.Forge.create_commit_on_branch(vc_req)?
+            } catch {
+                err => fail CommandError { message: "failed to create verified commit via GraphQL: $err" }
+            }
+        } else {
+            try {
+                bloody_core.Git.checkout_branch(repo, existing.branch, true)?
+                let _ = bloody_core.Git.add_all_and_commit(repo, spec.title)?
+                bloody_core.Git.push(repo, req.remote_name, "refs/heads/${existing.branch}", true)?
+                bloody_core.Git.checkout_branch(repo, base_branch, false)?
+            } catch {
+                err => fail CommandError { message: "failed to force push PR branch '${existing.branch}': $err" }
+            }
+        }
+        let updated_pr: bloody_core.PullRequest = try {
+            bloody_core.Forge.update_pr(existing.number, spec.title, spec.body)?
+        } catch {
+            err => fail CommandError { message: "failed to update PR #${existing.number}: $err" }
+        }
+        if !req.labels.is_empty() {
+            try {
+                bloody_core.Forge.add_labels(updated_pr.number, req.labels.view_of())?
+            } catch {
+                err => fail CommandError { message: "failed to add labels to PR #${updated_pr.number}: $err" }
+            }
+        }
+        return .Some(ReleasePrResult {
+            head_branch: updated_pr.branch
+            base_branch: base_branch
+            html_url: updated_pr.html_url
+            number: updated_pr.number
+            action: "updated"
+            releases: move pkg_releases
+        })
+    }
+
+    // No open release PR: create branch, commit updated files, push, and open PR.
+    try {
+        bloody_core.Git.checkout_branch(repo, spec.branch, true)?
+        let _ = bloody_core.Git.add_all_and_commit(repo, spec.title)?
+        bloody_core.Git.push(repo, req.remote_name, "refs/heads/${spec.branch}", false)?
+        bloody_core.Git.checkout_branch(repo, base_branch, false)?
+    } catch {
+        err => fail CommandError { message: "failed to prepare release PR branch '${spec.branch}': $err" }
+    }
+    let created: bloody_core.PullRequest = try {
+        bloody_core.Forge.open_pr(spec.to_new_pr_request())?
+    } catch {
+        err => fail CommandError { message: "failed to open release PR: $err" }
+    }
+    if !req.labels.is_empty() {
+        try {
+            bloody_core.Forge.add_labels(created.number, req.labels.view_of())?
+        } catch {
+            err => fail CommandError { message: "failed to add labels to PR #${created.number}: $err" }
+        }
+    }
+    .Some(ReleasePrResult {
+        head_branch: created.branch
+        base_branch: base_branch
+        html_url: created.html_url
+        number: created.number
+        action: "created"
+        releases: move pkg_releases
+    })
+}

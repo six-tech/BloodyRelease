@@ -1,6 +1,372 @@
-// Wave 2 stub: implemented by cmds-cli.
+// Production entry point wiring Blood host adapters and @derive(cli.Command) dispatch.
 namespace bloody_cli
 
+priv fn level_rank(l: bloody_core.LogLevel) -> u8 {
+    match l {
+        .Error => 0
+        .Warn => 1
+        .Info => 2
+        .Debug => 3
+        .Trace => 4
+    }
+}
+
+priv fn level_tag(l: bloody_core.LogLevel) -> str {
+    match l {
+        .Error => "ERROR"
+        .Warn => "WARN"
+        .Info => "INFO"
+        .Debug => "DEBUG"
+        .Trace => "TRACE"
+    }
+}
+
+priv fn write_stdout_line(line: str) needs { std.sys.Stdio } {
+    let text: str = "${line}\n"
+    match (try std.sys.Stdio.write_out(std.bytes.of_str(text))) { .Ok(_) => (), .Err(err) => std.sys.Stdio.eprintln("stdout write error: ${err.kind.message()}") }
+}
+
+priv fn write_stderr_line(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+priv layer Diagnostics.CliStderr(min_level: bloody_core.LogLevel): bloody_core.Diagnostics needs { std.sys.Stdio } {
+    fn emit(level: bloody_core.LogLevel, message: str) -> () {
+        if level_rank(level) <= level_rank(min_level) {
+            write_stderr_line("[${level_tag(level)}] ${message}")
+        }
+    }
+}
+
+priv fn load_cli_config(
+    explicit: Option<str>
+    manifest_path: str
+) -> bloody_core.Config needs { bloody_core.Fs } fails { bloody_core.cmd.CommandError } {
+    let base_dir: str = if manifest_path.ends_with("package.blood") || manifest_path.ends_with("workspace.blood") {
+        bloody_core.cmd.dirname_cmd(manifest_path)
+    } else {
+        bloody_core.cmd.norm_cmd_path(manifest_path)
+    }
+    try {
+        bloody_core.load_config(explicit, base_dir)?
+    } catch {
+        err => fail bloody_core.cmd.CommandError { message: "config error: $err" }
+    }
+}
+
+priv fn dispatch_with_forge(
+    cmd: CliCommand
+    forge_kind: bloody_core.ForgeKind
+    move repo_url: bloody_core.RepoUrl
+    move token: bloody_core.SecretToken
+) -> u8 needs {
+    bloody_core.Fs
+    bloody_core.Git
+    bloody_core.Clock
+    bloody_core.Http
+    bloody_core.PackageBackend
+    bloody_core.Diagnostics
+    std.sys.Stdio
+} fails { bloody_core.cmd.CommandError } {
+    match forge_kind {
+        .GitHub => {
+            let client: bloody_core.GitHubClient = bloody_core.GitHubClient.from_repo_url(repo_url, move token)
+            provide { bloody_core.Forge.GitHub(move client) } {
+                dispatch_forge_command(cmd)?
+            }
+        }
+        .GitLab => {
+            let client: bloody_core.GitLabClient = bloody_core.GitLabClient.from_repo_url(repo_url, move token)
+            provide { bloody_core.Forge.GitLab(move client) } {
+                dispatch_forge_command(cmd)?
+            }
+        }
+        .Gitea => {
+            let client: bloody_core.GiteaClient = try {
+                bloody_core.GiteaClient.from_repo_url(repo_url, move token)?
+            } catch {
+                err => fail bloody_core.cmd.CommandError { message: "gitea client init failed: $err" }
+            }
+            provide { bloody_core.Forge.Gitea(move client) } {
+                dispatch_forge_command(cmd)?
+            }
+        }
+    }
+}
+
+priv fn dispatch_forge_command(
+    cmd: CliCommand
+) -> u8 needs {
+    bloody_core.Fs
+    bloody_core.Git
+    bloody_core.Clock
+    bloody_core.Forge
+    bloody_core.PackageBackend
+    bloody_core.Diagnostics
+    std.sys.Stdio
+} fails { bloody_core.cmd.CommandError } {
+    match cmd {
+        .ReleasePr { args } => {
+            let fmt: bloody_core.cmd.OutputFormat = try {
+                parse_output_format(args.output)?
+            } catch {
+                err => fail err
+            }
+            let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
+            let upd_req: bloody_core.cmd.UpdateRequest = bloody_core.cmd.UpdateRequest {
+                manifest_path: args.manifest_path.clone()
+                config: cfg.clone()
+                dry_run: args.dry_run
+                write_changes: !args.dry_run
+                remote_name: args.remote.clone()
+                allow_dirty: args.allow_dirty
+            }
+            let pr_req: bloody_core.cmd.ReleasePrRequest = bloody_core.cmd.ReleasePrRequest {
+                update: move upd_req
+                base_branch: args.base_branch.clone()
+                branch_prefix: args.pr_branch_prefix.clone() ?? (cfg.workspace.pr_branch_prefix.clone() ?? bloody_core.DEFAULT_BRANCH_PREFIX)
+                title_template: cfg.workspace.pr_name.clone()
+                body_template: cfg.workspace.pr_body.clone()
+                draft: args.draft || cfg.workspace.pr_draft
+                labels: cfg.workspace.pr_labels.clone()
+                dry_run: args.dry_run
+                remote_name: args.remote.clone()
+                use_verified_commits: bloody_core.Forge.forge_kind() == .GitHub
+            }
+            let res_opt: Option<bloody_core.cmd.ReleasePrResult> = bloody_core.cmd.run_release_pr(pr_req)?
+            match fmt {
+                .Json => write_stdout_line(bloody_core.cmd.release_pr_json(res_opt))
+                .Text => match res_opt {
+                    .Some(res) => write_stdout_line("Release PR #${res.number} (${res.action}): ${res.html_url}")
+                    .None => write_stdout_line("No release PR needed.")
+                }
+            }
+            0
+        }
+        .Release { args } => {
+            let fmt: bloody_core.cmd.OutputFormat = try {
+                parse_output_format(args.output)?
+            } catch {
+                err => fail err
+            }
+            let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
+            let release_always: bool = if args.release_on_pr_merge {
+                false
+            } else {
+                cfg.workspace.release_always ?? true
+            }
+            let rel_req: bloody_core.cmd.ReleaseRequest = bloody_core.cmd.ReleaseRequest {
+                manifest_path: args.manifest_path.clone()
+                config: cfg
+                dry_run: args.dry_run
+                release_always: release_always
+                branch_prefix: bloody_core.DEFAULT_BRANCH_PREFIX
+                remote_name: args.remote.clone()
+                allow_dirty: args.allow_dirty
+                no_verify: args.no_verify
+                repo_url: args.repo_url.clone()
+                single_package: args.package.clone()
+            }
+            let out: bloody_core.cmd.ReleaseOutput = bloody_core.cmd.run_release(rel_req)?
+            match fmt {
+                .Json => write_stdout_line(bloody_core.cmd.release_output_json(out))
+                .Text => {
+                    if out.releases.is_empty() {
+                        write_stdout_line("No packages released.")
+                    } else {
+                        for i in 0..out.releases.len() {
+                            let r: view bloody_core.cmd.PackageReleaseSummary = out.releases[i]
+                            write_stdout_line("${r.package_name} ${r.version} (${r.tag_name})")
+                        }
+                    }
+                }
+            }
+            0
+        }
+        _ => 0
+    }
+}
+
+priv fn dispatch_command(
+    cmd: CliCommand
+    env_token: Option<str>
+) -> u8 needs {
+    bloody_core.Fs
+    bloody_core.Git
+    bloody_core.Clock
+    bloody_core.Http
+    bloody_core.PackageBackend
+    bloody_core.Diagnostics
+    std.sys.Stdio
+} fails { bloody_core.cmd.CommandError } {
+    match cmd {
+        .Update { args } => {
+            let fmt: bloody_core.cmd.OutputFormat = try {
+                parse_output_format(args.output)?
+            } catch {
+                err => fail err
+            }
+            let fk: bloody_core.ForgeKind = try {
+                parse_forge_kind(args.forge)?
+            } catch {
+                err => fail err
+            }
+            let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
+            let req: bloody_core.cmd.UpdateRequest = bloody_core.cmd.UpdateRequest {
+                manifest_path: args.manifest_path.clone()
+                config: cfg
+                dry_run: args.dry_run
+                write_changes: !args.dry_run
+                single_package: args.package.clone()
+                remote_name: args.remote.clone()
+                forge_kind: .Some(fk)
+                allow_dirty: args.allow_dirty
+            }
+            let res: bloody_core.cmd.UpdateResult = bloody_core.cmd.run_update(req)?
+            match fmt {
+                .Json => write_stdout_line(res.json_summary)
+                .Text => write_stdout_line(res.summary_text)
+            }
+            0
+        }
+        .ReleasePr { args } => {
+            let raw_tok_opt: Option<str> = match args.git_token { .Some(t) => .Some(t.clone()), .None => env_token.clone() }
+            let .Some(raw_tok) = raw_tok_opt else {
+                fail bloody_core.cmd.CommandError { message: "please provide the git token with --git-token or GIT_TOKEN." }
+            }
+            let fk: bloody_core.ForgeKind = try {
+                parse_forge_kind(args.forge)?
+            } catch {
+                err => fail err
+            }
+            let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
+            let repo_dir: str = bloody_core.cmd.dirname_cmd(args.manifest_path)
+            let url_opt: Option<bloody_core.RepoUrl> = bloody_core.cmd.resolve_repo_url(repo_dir, match args.repo_url { .Some(u) => .Some(u.clone()), .None => cfg.workspace.repo_url.clone() })
+            let .Some(repo_url) = url_opt else {
+                fail bloody_core.cmd.CommandError { message: "cannot determine repository URL; pass --repo-url or configure git remote origin" }
+            }
+            let token: bloody_core.SecretToken = bloody_core.SecretToken.new(raw_tok)
+            dispatch_with_forge(.ReleasePr { args: args.clone() }, fk, move repo_url, move token)?
+        }
+        .Release { args } => {
+            let raw_tok_opt: Option<str> = match args.git_token { .Some(t) => .Some(t.clone()), .None => env_token.clone() }
+            let raw_tok: str = raw_tok_opt ?? ""
+            let fk: bloody_core.ForgeKind = try {
+                parse_forge_kind(args.forge)?
+            } catch {
+                err => fail err
+            }
+            let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
+            let repo_dir: str = bloody_core.cmd.dirname_cmd(args.manifest_path)
+            let url_opt: Option<bloody_core.RepoUrl> = bloody_core.cmd.resolve_repo_url(repo_dir, match args.repo_url { .Some(u) => .Some(u.clone()), .None => cfg.workspace.repo_url.clone() })
+            let repo_url: bloody_core.RepoUrl = match url_opt {
+                .Some(u) => u
+                .None => bloody_core.RepoUrl {
+                    scheme: "https"
+                    host: "github.com"
+                    port: .None
+                    owner: "owner"
+                    name: "repo"
+                    path: "owner/repo"
+                }
+            }
+            let token: bloody_core.SecretToken = bloody_core.SecretToken.new(raw_tok)
+            dispatch_with_forge(.Release { args: args.clone() }, fk, move repo_url, move token)?
+        }
+        .SetVersion { args } => {
+            let fmt: bloody_core.cmd.OutputFormat = try {
+                parse_output_format(args.output)?
+            } catch {
+                err => fail err
+            }
+            let spec: bloody_core.cmd.SetVersionSpec = bloody_core.cmd.parse_set_version_args(args.specs.view_of())?
+            let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
+            let req: bloody_core.cmd.SetVersionRequest = bloody_core.cmd.SetVersionRequest {
+                manifest_path: args.manifest_path.clone()
+                spec: spec
+                config: cfg
+            }
+            let plan: bloody_core.ReleasePlan = bloody_core.cmd.run_set_version(req)?
+            match fmt {
+                .Json => write_stdout_line(bloody_core.cmd.update_json(plan, .None))
+                .Text => write_stdout_line(bloody_core.cmd.update_summary(plan))
+            }
+            0
+        }
+        .Init { args } => {
+            let dest: str = run_init_cli(args)?
+            write_stdout_line("Initialized BloodyRelease workflow at ${dest}")
+            0
+        }
+        .GenerateCompletions { args } => {
+            let shell: cli.Shell = try {
+                parse_shell(args.shell)?
+            } catch {
+                err => fail err
+            }
+            write_stdout_line(generate_completion_script(shell))
+            0
+        }
+        .GenerateSchema => {
+            let dest: str = try {
+                write_schema_to_disk(SCHEMA_FOLDER, SCHEMA_FILE)?
+            } catch {
+                err => fail bloody_core.cmd.CommandError { message: "can't write schema: $err" }
+            }
+            write_stdout_line("Wrote JSON schema to ${dest}")
+            0
+        }
+        .CheckUpdates => {
+            let msg: str = check_for_updates()?
+            write_stdout_line(msg)
+            0
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    0
+    provide { std.sys.Host } {
+        let env_vars: Vec<(str, str)> = std.sys.Env.vars()
+        let env_log: Option<str> = std.sys.Env.var("BLOODY_RELEASE_LOG")
+        let env_token: Option<str> = std.sys.Env.var("GIT_TOKEN")
+        let temp_root: str = std.sys.temp_dir()
+        let parsed_res: Result<CliArgs, cli.Usage> = try cli.parse_self<CliArgs>()
+        match move parsed_res {
+            .Err(u) => cli.report(move u)
+            .Ok(parsed) => {
+                let level_res: Result<bloody_core.LogLevel, bloody_core.cmd.CommandError> = try resolve_log_level(parsed.verbose, env_log)
+                match level_res {
+                    .Err(msg) => {
+                        write_stderr_line("error: ${msg.message}")
+                        2
+                    }
+                    .Ok(min_level) => {
+                        let policy: bloody_core.RetryPolicy = bloody_core.RetryPolicy.default()
+                        provide {
+                            bloody_core.Fs = bloody_host.Fs.SystemWithTemp(temp_root)
+                            bloody_core.Clock = bloody_host.Clock.System
+                            bloody_core.Process = bloody_host.Process.SystemWithEnv(move env_vars)
+                            bloody_core.Http = bloody_host.Http.Native
+                            bloody_core.Diagnostics = Diagnostics.CliStderr(min_level)
+                        } {
+                            provide { bloody_core.Http = bloody_core.Http.WithRetry(policy) } {
+                            provide { bloody_core.Git = bloody_host.Git.Hybrid } {
+                                provide { bloody_core.PackageBackend = bloody_blood.BloodBackend } {
+                                    let run_res: Result<u8, bloody_core.cmd.CommandError> = try dispatch_command(parsed.command, env_token)
+                                    match run_res {
+                                        .Ok(code) => code
+                                        .Err(err) => {
+                                            write_stderr_line("error: ${err.message}")
+                                            1
+                                        }
+                                    }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

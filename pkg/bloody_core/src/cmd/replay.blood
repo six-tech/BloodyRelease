@@ -1,0 +1,189 @@
+// Pure change-replay predicate determining whether undoing a commit still affects a package (caps: []).
+// Mirrors release-plz command/update/updater/history/replay.rs with legacy-mode and submodule guards.
+namespace bloody_core.cmd
+
+@derive(Copy, Eq, Show)
+pub enum TokenConflicts {
+    Unresolved
+    Resolved
+}
+
+@derive(Eq, Show)
+pub struct FileEntry {
+    pub mode: str
+    pub path: str
+    pub content_hash: str
+}
+
+/// Normalizes legacy Git file modes (such as `100600`) to `100644`, leaving executables,
+/// symlinks, and submodules (`160000`) intact.
+pub fn normalize_file_mode(mode: str) -> str {
+    if mode == "100600" || mode == "0100600" {
+        "100644"
+    } else if mode == "040000" {
+        "40000"
+    } else if mode == "0100644" {
+        "100644"
+    } else if mode == "0100755" {
+        "100755"
+    } else if mode == "0120000" {
+        "120000"
+    } else if mode == "0160000" {
+        "160000"
+    } else {
+        mode.clone()
+    }
+}
+
+/// Returns true for Git submodule (`160000` gitlink) entries, which belong to another repo
+/// and must never be fetched during replay.
+pub fn is_submodule_mode(mode: str) -> bool {
+    let norm: str = normalize_file_mode(mode)
+    norm == "160000"
+}
+
+priv fn find_entry(entries: [FileEntry], path: str) -> Option<view FileEntry> {
+    let np: str = norm_cmd_path(path)
+    for i in 0..entries.len() {
+        if norm_cmd_path(entries[i].path) == np {
+            return .Some(entries[i])
+        }
+    }
+    .None
+}
+
+priv fn entry_sig_eq(a: Option<view FileEntry>, b: Option<view FileEntry>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(ea), .Some(eb)) => {
+            normalize_file_mode(ea.mode) == normalize_file_mode(eb.mode)
+                && ea.content_hash == eb.content_hash
+        }
+        _ => false
+    }
+}
+
+/// Determines whether undoing the delta from `parent_snap` -> `commit_snap` changes any
+/// selected package file relative to `released_snap`.
+/// Submodule entries are compared strictly by OID/mode without attempting external fetches.
+pub fn undo_affects_package(
+    parent_snap: [FileEntry]
+    commit_snap: [FileEntry]
+    released_snap: [FileEntry]
+    pkg_rel_path: str
+    readme_rel_path: Option<str>
+    conflicts: TokenConflicts
+) -> bool {
+    let all_paths: Set<str> = Set.new()
+    for i in 0..parent_snap.len() {
+        let _ = all_paths.insert(norm_cmd_path(parent_snap[i].path))
+    }
+    for i in 0..commit_snap.len() {
+        let _ = all_paths.insert(norm_cmd_path(commit_snap[i].path))
+    }
+    let keys: [str] = all_paths.items_view()
+    for i in 0..keys.len() {
+        let p: str = keys[i]
+        if !path_touches_package(p, pkg_rel_path, readme_rel_path) {
+            continue
+        }
+        let parent_e: Option<view FileEntry> = find_entry(parent_snap, p)
+        let commit_e: Option<view FileEntry> = find_entry(commit_snap, p)
+        if entry_sig_eq(parent_e, commit_e) {
+            continue
+        }
+        let involves_sub: bool = match parent_e {
+            .Some(e) => is_submodule_mode(e.mode)
+            .None => false
+        } || match commit_e {
+            .Some(e) => is_submodule_mode(e.mode)
+            .None => false
+        }
+        if involves_sub {
+            return true
+        }
+        let released_e: Option<view FileEntry> = find_entry(released_snap, p)
+        if entry_sig_eq(commit_e, released_e) {
+            return true
+        }
+        if !entry_sig_eq(parent_e, released_e) && conflicts == .Unresolved {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks via service `Git` whether undoing `parent_sha..commit_sha` touches files that
+/// differ from or match `baseline_ref` inside the package directory.
+/// Identifies a commit edge and release baseline for Git-backed replay checks.
+@derive(Eq, Show)
+pub struct ReplayCommitRef {
+    pub repo: str
+    pub parent_sha: str
+    pub commit_sha: str
+    pub baseline_ref: str
+}
+
+pub fn undo_affects_package_git(
+    commit_ref: ReplayCommitRef
+    pkg_rel_path: str
+    readme_rel_path: Option<str>
+    conflicts: TokenConflicts
+) -> bool needs { bloody_core.Git } fails { CommandError } {
+    let repo: str = commit_ref.repo.clone()
+    let parent_sha: str = commit_ref.parent_sha.clone()
+    let commit_sha: str = commit_ref.commit_sha.clone()
+    let baseline_ref: str = commit_ref.baseline_ref.clone()
+    let prefix: str = if norm_cmd_path(pkg_rel_path) == "." { "" } else { norm_cmd_path(pkg_rel_path) }
+    let changed: Vec<str> = try {
+        bloody_core.Git.changed_files_between(repo, parent_sha, commit_sha, prefix)?
+    } catch {
+        err => fail CommandError { message: "replay diff failed for ${commit_sha}: $err" }
+    }
+    match readme_rel_path {
+        .Some(rr) => {
+            let rm_changed: Vec<str> = try {
+                bloody_core.Git.changed_files_between(repo, parent_sha, commit_sha, rr)?
+            } catch {
+                err => fail CommandError { message: "replay README diff failed for ${commit_sha}: $err" }
+            }
+            for i in 0..rm_changed.len() {
+                if !changed.contains(rm_changed[i]) {
+                    changed.push(rm_changed[i].clone())
+                }
+            }
+        }
+        .None => ()
+    }
+    for i in 0..changed.len() {
+        let p: str = changed[i]
+        if !path_touches_package(p, pkg_rel_path, readme_rel_path) {
+            continue
+        }
+        let parent_txt: Option<str> = try {
+            bloody_core.Git.file_at_ref(repo, parent_sha, p)?
+        } catch {
+            err => fail CommandError { message: "replay read failed at ${parent_sha}:${p}: $err" }
+        }
+        let commit_txt: Option<str> = try {
+            bloody_core.Git.file_at_ref(repo, commit_sha, p)?
+        } catch {
+            err => fail CommandError { message: "replay read failed at ${commit_sha}:${p}: $err" }
+        }
+        let released_txt: Option<str> = try {
+            bloody_core.Git.file_at_ref(repo, baseline_ref, p)?
+        } catch {
+            err => fail CommandError { message: "replay read failed at ${baseline_ref}:${p}: $err" }
+        }
+        if parent_txt == commit_txt {
+            continue
+        }
+        if commit_txt == released_txt {
+            return true
+        }
+        if parent_txt != released_txt && conflicts == .Unresolved {
+            return true
+        }
+    }
+    false
+}

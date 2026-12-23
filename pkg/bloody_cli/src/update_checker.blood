@@ -1,0 +1,64 @@
+// Checks six-tech/BloodyRelease GitHub releases/latest via service Http.
+namespace bloody_cli
+
+pub const CURRENT_VERSION: str = "0.1.0"
+pub const LATEST_RELEASE_URL: str = "https://api.github.com/repos/six-tech/BloodyRelease/releases/latest"
+
+/// Extracts a bare SemVer version from a release tag name.
+pub fn extract_release_version(tag: str) -> Option<str> {
+    if tag.starts_with("bloody-release-v") {
+        .Some(tag[16..tag.len()].clone())
+    } else if tag.starts_with("release-plz-v") {
+        .Some(tag[13..tag.len()].clone())
+    } else if tag.starts_with("v") && tag.len() > 1 {
+        .Some(tag[1..tag.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Formats the human-readable update status message.
+pub fn format_update_message(current: str, latest: str) -> str {
+    if latest == current {
+        "Your bloody-release version (${current}) is up to date"
+    } else {
+        "Your bloody-release version is ${current}. A newer version (${latest}) is available at https://github.com/six-tech/BloodyRelease"
+    }
+}
+
+/// Queries GitHub Releases API through `bloody_core.Http` and returns a status message.
+pub fn check_for_updates() -> str needs { bloody_core.Http } fails { bloody_core.cmd.CommandError } {
+    let req: bloody_core.HttpRequest = bloody_core.HttpRequest {
+        method: .Get
+        url: LATEST_RELEASE_URL
+        headers: [
+            bloody_core.HttpHeader { name: "User-Agent", value: "bloody-release/${CURRENT_VERSION}" }
+            bloody_core.HttpHeader { name: "Accept", value: "application/vnd.github+json" }
+        ]
+        body: []
+        timeout_ms: 10000
+    }
+    let resp: bloody_core.HttpResponse = try {
+        bloody_core.Http.send(req)?
+    } catch {
+        err => fail bloody_core.cmd.CommandError { message: "error while checking for updates: $err" }
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail bloody_core.cmd.CommandError { message: "update check returned HTTP ${resp.status}" }
+    }
+    let body_text: str = try {
+        std.text.from_utf8(resp.body)?
+    } catch {
+        std.Malformed { .. } => fail bloody_core.cmd.CommandError { message: "update check returned non-UTF-8 body" }
+    }
+    let tag_name: str = try {
+        let cur: std.json.Cursor = std.json.Cursor.new(body_text)
+        cur.field("tag_name").as_str()?
+    } catch {
+        err => fail bloody_core.cmd.CommandError { message: "can't parse update check response: $err" }
+    }
+    let .Some(latest) = extract_release_version(tag_name) else {
+        fail bloody_core.cmd.CommandError { message: "can't extract latest bloody-release version from tag name ${tag_name}" }
+    }
+    format_update_message(CURRENT_VERSION, latest)
+}

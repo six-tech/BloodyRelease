@@ -1,0 +1,373 @@
+// Tag & forge release command consuming the single immutable ReleasePlan SSOT in topological order (caps: []).
+namespace bloody_core.cmd
+
+pub struct ReleaseRequest {
+    pub manifest_path: str
+    pub config: bloody_core.Config
+    pub repo_dir: Option<str> = .None
+    pub dry_run: bool = false
+    pub release_always: bool = true
+    pub branch_prefix: str = bloody_core.DEFAULT_BRANCH_PREFIX
+    pub remote_name: str = "origin"
+    pub allow_dirty: bool = false
+    pub no_verify: bool = false
+    pub repo_url: Option<str> = .None
+    pub git_tag_override: Option<bool> = .None
+    pub git_release_override: Option<bool> = .None
+    pub single_package: Option<str> = .None
+    pub plan_override: Option<bloody_core.ReleasePlan> = .None
+}
+
+@derive(Eq, Show)
+pub struct PackageReleaseSummary {
+    pub package_name: str
+    pub version: str
+    pub tag_name: str
+    pub release_url: Option<str>
+    pub draft: bool
+    pub prerelease: bool
+    pub tag_created: bool
+    pub release_created: bool
+}
+
+@derive(Eq, Show)
+pub struct ReleaseOutput {
+    pub releases: Vec<PackageReleaseSummary>
+    pub skipped: Vec<str>
+    pub dry_run: bool
+}
+
+pub fn ReleaseOutput.empty(dry_run: bool) -> ReleaseOutput {
+    ReleaseOutput {
+        releases: []
+        skipped: []
+        dry_run: dry_run
+    }
+}
+
+priv fn build_head_release_plan(
+    req: ReleaseRequest
+    graph: bloody_core.WorkspaceGraph
+    order: [bloody_core.PackageId]
+) -> bloody_core.ReleasePlan needs { bloody_core.Fs } fails { CommandError } {
+    let is_multi: bool = graph.packages.len() > 1
+    let updates: Vec<bloody_core.PlannedPackageUpdate> = []
+    let ids: Vec<bloody_core.PackageId> = []
+    for oi in 0..order.len() {
+        let id: bloody_core.PackageId = order[oi]
+        let .Some(pkg) = graph.package_view(id) else { continue }
+        if !matches_single_package(req.single_package, pkg.name) {
+            continue
+        }
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(pkg.name)
+        let tag_name: str = resolve_tag_name(eff, pkg.name, pkg.version, is_multi)?
+        let cl_path: Option<str> = if eff.changelog_update {
+            .Some(bloody_core.default_changelog_path(pkg.root_dir, graph.root_dir, eff.changelog_path))
+        } else {
+            .None
+        }
+        let cl_entry: Option<str> = match cl_path {
+            .Some(cp) => {
+                if bloody_core.Fs.exists(cp) {
+                    let text_res: Result<str, bloody_core.FsError> = try bloody_core.Fs.read_text(cp)
+                    match text_res {
+                        .Ok(txt) => bloody_core.last_changes_from_str(txt)
+                        .Err(_) => .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        updates.push(bloody_core.PlannedPackageUpdate {
+            id: id
+            name: pkg.name.clone()
+            manifest_path: pkg.manifest_path.clone()
+            previous_version: pkg.version.clone()
+            next_version: pkg.version.clone()
+            tag_name: tag_name
+            changelog_path: cl_path
+            changelog_entry: cl_entry
+            breaking_changes: .None
+            mode: eff.mode
+            is_first_release: false
+        })
+        ids.push(id)
+    }
+    bloody_core.ReleasePlan {
+        updates: move updates
+        release_order: move ids
+    }
+}
+
+priv fn should_release_commit(
+    repo: str
+    release_always: bool
+    branch_prefix: str
+) -> bool needs { bloody_core.Git, bloody_core.Forge } fails { CommandError } {
+    if release_always {
+        return true
+    }
+    let head_sha: str = try {
+        bloody_core.Git.head_commit(repo)?
+    } catch {
+        err => fail CommandError { message: "failed to read HEAD commit: $err" }
+    }
+    let prs: Vec<bloody_core.PullRequest> = try {
+        bloody_core.Forge.associated_prs(head_sha)?
+    } catch {
+        err => fail CommandError { message: "failed to query associated PRs for ${head_sha}: $err" }
+    }
+    for i in 0..prs.len() {
+        if prs[i].branch.starts_with(branch_prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn effective_git_flags(
+    mode: bloody_core.ReleaseMode
+    tag_override: Option<bool>
+    rel_override: Option<bool>
+) -> (bool, bool, bool) {
+    match mode {
+        .Disabled => (false, false, false)
+        .Enabled { git_tag, git_release } => {
+            (true, tag_override ?? git_tag, rel_override ?? git_release)
+        }
+    }
+}
+
+priv fn build_release_body(
+    u: view bloody_core.PlannedPackageUpdate
+    eff: bloody_core.EffectivePackageConfig
+    repo_url: Option<bloody_core.RepoUrl>
+    head_sha: str
+) -> str needs { bloody_core.Forge } fails { CommandError } {
+    let notes: str = u.changelog_entry.clone() ?? ""
+    let remote: bloody_core.Remote = match repo_url {
+        .Some(url) => {
+            let contribs: Vec<bloody_core.RemoteContributor> = []
+            let author_res: Result<Option<str>, bloody_core.ForgeError> = try bloody_core.Forge.commit_author_login(head_sha)
+            match author_res {
+                .Ok(.Some(login)) => contribs.push(bloody_core.RemoteContributor {
+                    username: .Some(login)
+                    pr_number: .None
+                })
+                _ => ()
+            }
+            let pr_links: Vec<bloody_core.ParsedPrLink> = bloody_core.prs_from_text(notes)
+            for i in 0..pr_links.len() {
+                contribs.push(bloody_core.RemoteContributor {
+                    username: .None
+                    pr_number: .Some(pr_links[i].number)
+                })
+            }
+            bloody_core.Remote {
+                owner: url.owner.clone()
+                repo: url.name.clone()
+                link: url.full_host()
+                contributors: move contribs
+            }
+        }
+        .None => bloody_core.Remote {
+            owner: ""
+            repo: ""
+            link: ""
+            contributors: []
+        }
+    }
+    try {
+        bloody_core.release_body_from_template(
+            u.name, u.next_version, notes, remote, eff.git_release_body
+        )?
+    } catch {
+        err => fail CommandError { message: "failed to render release body for '${u.name}': $err" }
+    }
+}
+
+/// Encodes ReleaseOutput as JSON for `-o json`.
+pub fn release_output_json(out: ReleaseOutput) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    bloody_core.json_push_bool_field(mut buf, "dry_run", out.dry_run, .First)
+    buf.push_str(",\"releases\":[")
+    for i in 0..out.releases.len() {
+        if i > 0 {
+            buf.push_byte(',')
+        }
+        let r: view PackageReleaseSummary = out.releases[i]
+        buf.push_byte('{')
+        bloody_core.json_push_str_field(mut buf, "package_name", r.package_name, false)
+        bloody_core.json_push_str_field(mut buf, "version", r.version, true)
+        bloody_core.json_push_str_field(mut buf, "tag_name", r.tag_name, true)
+        match r.release_url {
+            .Some(u) => bloody_core.json_push_str_field(mut buf, "release_url", u, true)
+            .None => ()
+        }
+        bloody_core.json_push_bool_field(mut buf, "draft", r.draft, .Next)
+        bloody_core.json_push_bool_field(mut buf, "prerelease", r.prerelease, .Next)
+        bloody_core.json_push_bool_field(mut buf, "tag_created", r.tag_created, .Next)
+        bloody_core.json_push_bool_field(mut buf, "release_created", r.release_created, .Next)
+        buf.push_byte('}')
+    }
+    buf.push_str("]")
+    bloody_core.json_push_str_array_field(mut buf, "skipped", out.skipped.view_of(), true)
+    buf.push_byte('}')
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => "{\"releases\":[]}"
+    }
+}
+
+/// Tags and publishes forge releases strictly following the ReleasePlan topological `release_order`.
+pub fn run_release(
+    req: ReleaseRequest
+) -> ReleaseOutput needs { bloody_core.Fs, bloody_core.Git, bloody_core.Forge, bloody_core.PackageBackend, bloody_core.Diagnostics } fails { CommandError } {
+    let graph: bloody_core.WorkspaceGraph = try {
+        bloody_core.PackageBackend.discover(req.manifest_path)?
+    } catch {
+        err => fail CommandError { message: "failed to discover workspace '${req.manifest_path}': $err" }
+    }
+    let order: Vec<bloody_core.PackageId> = try {
+        bloody_core.compute_release_order(graph)?
+    } catch {
+        err => fail CommandError { message: "dependency cycle detected: $err" }
+    }
+    let repo: str = match req.repo_dir {
+        .Some(d) => norm_cmd_path(d)
+        .None => {
+            let start: str = if graph.root_dir.is_empty() { "." } else { graph.root_dir }
+            try {
+                bloody_core.Git.repo_root(start)?
+            } catch {
+                err => fail CommandError { message: "failed to locate git repo root: $err" }
+            }
+        }
+    }
+    if !should_release_commit(repo, req.release_always, req.branch_prefix)? {
+        bloody_core.Diagnostics.emit(.Info, "HEAD is not a merged release PR and release_always is false; skipping release")
+        return ReleaseOutput.empty(req.dry_run)
+    }
+    let plan: bloody_core.ReleasePlan = match req.plan_override {
+        .Some(p) => p
+        .None => build_head_release_plan(req, graph, order.view_of())?
+    }
+    let repo_url: Option<bloody_core.RepoUrl> = resolve_repo_url(repo, match req.repo_url { .Some(u) => .Some(u.clone()), .None => req.config.workspace.repo_url.clone() })
+    let head_sha: str = try {
+        bloody_core.Git.head_commit(repo)?
+    } catch {
+        err => fail CommandError { message: "failed to read HEAD commit: $err" }
+    }
+
+    let released: Vec<PackageReleaseSummary> = []
+    let skipped: Vec<str> = []
+
+    // Iterate strictly in ReleasePlan.release_order (dependencies before dependents).
+    for oi in 0..plan.release_order.len() {
+        let target_id: bloody_core.PackageId = plan.release_order[oi]
+        let u_opt: Option<view bloody_core.PlannedPackageUpdate> = .None
+        for j in 0..plan.updates.len() {
+            if plan.updates[j].id == target_id {
+                u_opt = .Some(plan.updates[j])
+                break
+            }
+        }
+        let .Some(u) = u_opt else { continue }
+        let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(u.name)
+        let (enabled, do_tag, do_release) = effective_git_flags(u.mode, req.git_tag_override, req.git_release_override)
+        if !enabled || (!do_tag && !do_release) {
+            skipped.push(u.name.clone())
+            continue
+        }
+        let existing_tag: Option<str> = try {
+            bloody_core.Git.tag_commit(repo, u.tag_name)?
+        } catch {
+            err => fail CommandError { message: "failed to check tag '${u.tag_name}': $err" }
+        }
+        if existing_tag.is_some() {
+            bloody_core.Diagnostics.emit(.Info, "${u.name} ${u.next_version}: already released (tag ${u.tag_name} exists)")
+            skipped.push(u.name.clone())
+            continue
+        }
+        if !req.no_verify && (eff.verify_check || eff.verify_lint || eff.verify_test) {
+            let .Some(pkg_spec) = graph.package_view(u.id) else {
+                fail CommandError { message: "package '${u.name}' missing from workspace graph" }
+            }
+            let vcfg: bloody_core.VerifyConfig = eff.to_verify_config(bloody_core.VerifyOptions {
+                release_mode: true
+                allow_dirty: req.allow_dirty
+            })
+            try {
+                bloody_core.PackageBackend.verify_package(repo, pkg_spec.clone(), vcfg)?
+            } catch {
+                err => fail CommandError { message: "verification gate failed for '${u.name}': $err" }
+            }
+        }
+        let release_name: str = resolve_release_name(eff, u.name, u.next_version, u.tag_name)?
+        let is_pre: bool = should_mark_prerelease(eff.git_release_type, u.next_version)
+        if req.dry_run {
+            released.push(PackageReleaseSummary {
+                package_name: u.name.clone()
+                version: u.next_version.clone()
+                tag_name: u.tag_name.clone()
+                release_url: .None
+                draft: eff.git_release_draft
+                prerelease: is_pre
+                tag_created: false
+                release_created: false
+            })
+            continue
+        }
+        let tag_created: bool = false
+        if do_tag {
+            try {
+                bloody_core.Git.create_tag(repo, u.tag_name, .Some(release_name.clone()))?
+                bloody_core.Git.push(repo, req.remote_name, "refs/tags/${u.tag_name}", false)?
+            } catch {
+                err => fail CommandError { message: "failed to create/push tag '${u.tag_name}': $err" }
+            }
+            tag_created = true
+        }
+        let rel_url: Option<str> = .None
+        let rel_created: bool = false
+        if do_release {
+            let body: str = build_release_body(u, eff, repo_url, head_sha)?
+            let rel_req: bloody_core.NewReleaseRequest = bloody_core.NewReleaseRequest {
+                tag_name: u.tag_name.clone()
+                name: release_name
+                body: body
+                draft: eff.git_release_draft
+                prerelease: is_pre
+                make_latest: eff.git_release_latest
+                generate_release_notes: eff.git_release_generate_notes
+            }
+            let created: bloody_core.GitRelease = try {
+                bloody_core.Forge.create_release(rel_req)?
+            } catch {
+                err => fail CommandError { message: "failed to create forge release for '${u.tag_name}': $err" }
+            }
+            rel_url = .Some(created.html_url)
+            rel_created = true
+        }
+        released.push(PackageReleaseSummary {
+            package_name: u.name.clone()
+            version: u.next_version.clone()
+            tag_name: u.tag_name.clone()
+            release_url: rel_url
+            draft: eff.git_release_draft
+            prerelease: is_pre
+            tag_created: tag_created
+            release_created: rel_created
+        })
+    }
+
+    ReleaseOutput {
+        releases: move released
+        skipped: move skipped
+        dry_run: req.dry_run
+    }
+}

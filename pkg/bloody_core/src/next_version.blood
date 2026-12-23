@@ -67,19 +67,17 @@ priv fn increment_last_identifier(release: view str) -> str {
         val = val * 10 + digit
     }
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8)
+    // Build into an inline SSO `str` (<= 23 bytes stays on the stack with zero heap allocations).
+    let out: str = ""
     if is_digits && !overflowed {
-        out.push_bytes(bytes[0..last_start])
-        out.push_u64(val + 1)
+        let prefix: view str = release[0..last_start]
+        out.push(prefix)
+        std.text.push_u64(mut out, val + 1)
     } else {
-        out.push_bytes(bytes)
-        out.push_str(".1")
+        out.push(release)
+        out.push(".1")
     }
-    try {
-        out.to_str()?
-    } catch {
-        std.Malformed { .. } => release.to_owned()
-    }
+    out
 }
 
 pub fn increment_prerelease(v: semver.Version) -> semver.Version {
