@@ -220,8 +220,13 @@ jobs:
           $txt = $txt.Replace($old, $new)
           [System.IO.File]::WriteAllText($bp, $txt, [System.Text.UTF8Encoding]::new($false))
 
-          & $bp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location -LiteralPath "ir-win"
+          try {
+            & "./bootstrap.ps1"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
 
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Move-Item -LiteralPath "ir-win/blood0.exe" -Destination "dist/bloody-release-windows-x86_64.exe" -Force
