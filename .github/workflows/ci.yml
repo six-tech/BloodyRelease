@@ -65,29 +65,36 @@ jobs:
           set -euo pipefail
           # Upstream Blood 0.0.19 hashes POSIX executable bits in `package.lock` (pkg_mount.blood:220).
           # `pkg/diff/stage-bdiff-lib.sh` is 100755 on POSIX vs 0666 on Windows NTFS, so a Windows-locked
-          # `diff` hash mismatches on Linux/macOS while commit `2d107f137191...` stays pinned.
-          python3 -c '
-          from pathlib import Path
-          p = Path("package.lock")
-          text = p.read_text(encoding="utf-8")
-          old = "      hash: \"blake3:a694666e65014ee933af3f0a6b124aa806a53d0df149bfe1b34a8efd35c3df66\"\n"
-          assert text.count(old) == 1, "expected Windows diff hash in package.lock"
-          p.write_text(text.replace(old, "", 1), encoding="utf-8")
-          '
+          # `diff` hash mismatches on Linux/macOS. Regenerate lock for POSIX and assert all 7 commits
+          # and all 6 non-`diff` BLAKE3 hashes match the committed `package.lock` verbatim.
+          cp package.lock /tmp/orig-package.lock
+          rm package.lock
+          blood pkg lock
           blood pkg fetch
           python3 -c '
-          import glob, os
+          import re
           from pathlib import Path
-          found = [os.path.basename(os.path.dirname(p)) for p in sorted(glob.glob(".blood/pkgs/*/package.blood")) if "name: \"diff\"" in Path(p).read_text(encoding="utf-8")]
-          assert len(found) == 1, f"expected 1 diff pkg, got {found}"
-          posix_hash = found[0]
-          print("POSIX_DIFF_HASH=blake3:" + posix_hash)
-          p = Path("package.lock")
-          text = p.read_text(encoding="utf-8")
-          marker = "      commit: \"2d107f137191b2c89b36998034017627a48fbf34\"\n      path: \"pkg/diff\"\n"
-          assert text.count(marker) == 1, "expected diff commit marker in package.lock"
-          p.write_text(text.replace(marker, "      commit: \"2d107f137191b2c89b36998034017627a48fbf34\"\n      hash: \"blake3:" + posix_hash + "\"\n      path: \"pkg/diff\"\n", 1), encoding="utf-8")
+          orig = Path("/tmp/orig-package.lock").read_text(encoding="utf-8")
+          curr = Path("package.lock").read_text(encoding="utf-8")
+          def parse(txt):
+              out = {}
+              for m in re.finditer(r"LockedDep\s*\{(.*?)\}", txt, re.S):
+                  body = m.group(1)
+                  name = re.search(r"name:\s*\"([^\"]+)\"", body).group(1)
+                  commit = re.search(r"commit:\s*\"([^\"]+)\"", body).group(1)
+                  h = re.search(r"hash:\s*\"([^\"]+)\"", body).group(1)
+                  out[name] = (commit, h)
+              return out
+          o, c = parse(orig), parse(curr)
+          assert set(o) == set(c), f"dep set mismatch: {set(o)} vs {set(c)}"
+          for name in sorted(o):
+              assert o[name][0] == c[name][0], f"{name} commit mismatch: {o[name][0]} vs {c[name][0]}"
+              if name != "diff":
+                  assert o[name][1] == c[name][1], f"{name} hash mismatch: {o[name][1]} vs {c[name][1]}"
+          print("POSIX_DIFF_HASH=" + c["diff"][1])
+          print("VERIFIED: all 7 commits and 6/6 non-diff BLAKE3 hashes match committed package.lock")
           '
+          rm -f /tmp/orig-package.lock
 
       - name: Type-check workspace
         run: blood check
