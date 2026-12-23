@@ -1,0 +1,501 @@
+// Dependency-closure lockfile comparison across two Blood package.lock snapshots.
+namespace bloody_blood
+
+@derive(Copy, Eq, Show)
+pub enum LockChangeKind {
+    Added
+    Removed
+    Updated
+}
+
+@derive(Eq, Show)
+pub struct LockDepChange {
+    pub name: str
+    pub kind: LockChangeKind
+    pub old_version: Option<str>
+    pub new_version: Option<str>
+    pub old_commit: Option<str>
+    pub new_commit: Option<str>
+    pub old_hash: Option<str>
+    pub new_hash: Option<str>
+}
+
+priv fn opt_str_or_empty(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+priv fn strip_commit_fragment(src: str) -> str {
+    let bytes: [u8] = src
+    for i in 0..bytes.len() {
+        if bytes[i] == '#' {
+            let head: view str = src[0..i]
+            return head.to_owned()
+        }
+    }
+    src.clone()
+}
+
+priv fn extract_source_origin(ld: view LockedDep) -> str {
+    match ld.source {
+        .Some(s) => strip_commit_fragment(s)
+        .None => {
+            match ld.url {
+                .Some(u) => {
+                    let b: str = match ld.branch {
+                        .Some(br) => "?branch=${br}"
+                        .None => ""
+                    }
+                    let t: str = match ld.tag {
+                        .Some(tg) => "?tag=${tg}"
+                        .None => ""
+                    }
+                    let p: str = match ld.path {
+                        .Some(pt) => "#path=${pt}"
+                        .None => ""
+                    }
+                    "git+${u}${b}${t}${p}"
+                }
+                .None => {
+                    match ld.path {
+                        .Some(pt) => "path+${pt}"
+                        .None => "blood"
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn dep_identity_key(ld: view LockedDep) -> str {
+    let origin: str = extract_source_origin(ld)
+    let r: str = opt_str_or_empty(ld.ref_name)
+    "${ld.name}|${origin}|${r}"
+}
+
+priv fn dep_snapshot_sig(ld: view LockedDep) -> str {
+    let origin: str = extract_source_origin(ld)
+    let ver: str = opt_str_or_empty(ld.version)
+    let com: str = opt_str_or_empty(ld.commit)
+    let rv: str = opt_str_or_empty(ld.rev)
+    let h: str = opt_str_or_empty(ld.hash)
+    let r: str = opt_str_or_empty(ld.ref_name)
+    let p: str = opt_str_or_empty(ld.path)
+    let u: str = opt_str_or_empty(ld.url)
+    let br: str = opt_str_or_empty(ld.branch)
+    let tg: str = opt_str_or_empty(ld.tag)
+    let src: str = opt_str_or_empty(ld.source)
+    "${ld.name}|o=${origin}|v=${ver}|c=${com}|r=${rv}|h=${h}|rf=${r}|p=${p}|u=${u}|b=${br}|t=${tg}|s=${src}"
+}
+
+priv fn dep_changed(a: view LockedDep, b: view LockedDep) -> bool {
+    !opt_str_eq(a.version, b.version)
+        || !opt_str_eq(a.commit, b.commit)
+        || !opt_str_eq(a.rev, b.rev)
+        || !opt_str_eq(a.hash, b.hash)
+        || !opt_str_eq(a.ref_name, b.ref_name)
+        || !opt_str_eq(a.url, b.url)
+        || !opt_str_eq(a.path, b.path)
+        || !opt_str_eq(a.branch, b.branch)
+        || !opt_str_eq(a.tag, b.tag)
+        || !opt_str_eq(a.source, b.source)
+}
+
+/// Direct diff between two parsed package.lock files reporting Added, Removed, and Updated entries.
+pub fn compare_locks(local: ParsedLock, released: ParsedLock) -> Vec<LockDepChange> {
+    let rel_map: Map<str, u64> = Map.new()
+    for i in 0..released.deps.len() {
+        rel_map.insert(dep_identity_key(released.deps[i]), i)
+    }
+    let loc_keys: Set<str> = Set.new()
+    let changes: Vec<LockDepChange> = []
+    for i in 0..local.deps.len() {
+        let key: str = dep_identity_key(local.deps[i])
+        let _ = loc_keys.insert(key.clone())
+        match rel_map.lookup(key) {
+            .None => changes.push(LockDepChange {
+                name: local.deps[i].name.clone()
+                kind: .Added
+                old_version: .None
+                new_version: local.deps[i].version.clone()
+                old_commit: .None
+                new_commit: local.deps[i].commit.clone()
+                old_hash: .None
+                new_hash: local.deps[i].hash.clone()
+            })
+            .Some(ri) => {
+                if dep_changed(local.deps[i], released.deps[ri]) {
+                    changes.push(LockDepChange {
+                        name: local.deps[i].name.clone()
+                        kind: .Updated
+                        old_version: released.deps[ri].version.clone()
+                        new_version: local.deps[i].version.clone()
+                        old_commit: released.deps[ri].commit.clone()
+                        new_commit: local.deps[i].commit.clone()
+                        old_hash: released.deps[ri].hash.clone()
+                        new_hash: local.deps[i].hash.clone()
+                    })
+                }
+            }
+        }
+    }
+    for i in 0..released.deps.len() {
+        let key: str = dep_identity_key(released.deps[i])
+        if !loc_keys.contains(key) {
+            changes.push(LockDepChange {
+                name: released.deps[i].name.clone()
+                kind: .Removed
+                old_version: released.deps[i].version.clone()
+                new_version: .None
+                old_commit: released.deps[i].commit.clone()
+                new_commit: .None
+                old_hash: released.deps[i].hash.clone()
+                new_hash: .None
+            })
+        }
+    }
+    changes
+}
+
+priv fn parse_dep_ref(ref_str: str) -> (str, Option<str>, Option<str>) {
+    let parts: Vec<str> = ref_str.split(" ")
+    if parts.len() == 0 {
+        return (ref_str.clone(), .None, .None)
+    }
+    let name: str = parts[0].clone()
+    let ver: Option<str> = if parts.len() >= 2 && !parts[1].starts_with("(") {
+        .Some(parts[1].clone())
+    } else {
+        .None
+    }
+    let paren_idx: u64 = if ver.is_some() { 2 } else { 1 }
+    let src: Option<str> = if parts.len() > paren_idx {
+        let tok: view str = parts[paren_idx]
+        if tok.starts_with("(") && tok.ends_with(")") && tok.len() >= 2 {
+            let inner: view str = tok[1..tok.len() - 1]
+            .Some(inner.to_owned())
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    (name, ver, src)
+}
+
+priv fn source_matches_qualifier(ld: view LockedDep, qual: str) -> bool {
+    let origin: str = extract_source_origin(ld)
+    let qual_base: str = strip_commit_fragment(qual)
+    if origin == qual_base {
+        return true
+    }
+    match ld.source {
+        .Some(s) => s == qual || s.starts_with("${qual_base}#") || strip_commit_fragment(s) == qual_base
+        .None => false
+    }
+}
+
+priv fn resolve_locked_dep_index(
+    deps: [LockedDep]
+    parent: view LockedDep
+    ref_str: str
+) -> Option<u64> {
+    let (want_name, want_ver, want_src): (str, Option<str>, Option<str>) = parse_dep_ref(ref_str)
+    let parent_src: str = opt_str_or_empty(parent.source)
+    let fallback: Option<u64> = .None
+    for i in 0..deps.len() {
+        let cand: view LockedDep = deps[i]
+        if cand.name != want_name {
+            continue
+        }
+        match want_ver {
+            .Some(wv) => {
+                match cand.version {
+                    .Some(cv) if cv == wv => ()
+                    _ => continue
+                }
+            }
+            .None => ()
+        }
+        match want_src {
+            .Some(ws) => {
+                if !source_matches_qualifier(cand, ws) {
+                    continue
+                }
+                return .Some(i)
+            }
+            .None => {
+                // Prefer exact matching full source (e.g. same git repo+commit) when ambiguous.
+                let cand_src: str = opt_str_or_empty(cand.source)
+                if !parent_src.is_empty() && cand_src == parent_src {
+                    return .Some(i)
+                }
+                if fallback.is_none() {
+                    fallback = .Some(i)
+                }
+            }
+        }
+    }
+    fallback
+}
+
+priv fn dep_source_matches_manifest_dep(ld: view LockedDep, md: view ParsedDep) -> bool {
+    match md.source {
+        .Blood => {
+            match ld.source {
+                .Some(s) => s.starts_with("registry+") || s.starts_with("blood")
+                .None => ld.url.is_none() && ld.path.is_none()
+            }
+        }
+        .Workspace => ld.source.is_none() && ld.url.is_none()
+        .Path { path } => {
+            match ld.path {
+                .Some(lp) => norm_rel_path(lp) == norm_rel_path(path.value) || norm_rel_path(lp).ends_with("/${norm_rel_path(path.value)}")
+                .None => {
+                    match ld.source {
+                        .Some(s) => s.starts_with("path+")
+                        .None => ld.url.is_none()
+                    }
+                }
+            }
+        }
+        .Git { url, branch, tag, rev, .. } => {
+            let ld_origin: str = extract_source_origin(ld)
+            if !ld_origin.starts_with("git+") {
+                return false
+            }
+            match url {
+                .Some(u) => {
+                    if !ld_origin.contains(u.value) {
+                        return false
+                    }
+                }
+                .None => ()
+            }
+            match branch {
+                .Some(br) => {
+                    match ld.branch {
+                        .Some(lb) => {
+                            if lb != br.value {
+                                return false
+                            }
+                        }
+                        .None => {
+                            if !ld_origin.contains("branch=${br.value}") {
+                                return false
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            match tag {
+                .Some(tg) => {
+                    match ld.tag {
+                        .Some(lt) => {
+                            if lt != tg.value {
+                                return false
+                            }
+                        }
+                        .None => {
+                            if !ld_origin.contains("tag=${tg.value}") {
+                                return false
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            match rev {
+                .Some(rv) => {
+                    let match_rev: bool = opt_str_eq(ld.rev, .Some(rv.value.clone()))
+                        || opt_str_eq(ld.commit, .Some(rv.value.clone()))
+                    if !match_rev {
+                        return false
+                    }
+                }
+                .None => ()
+            }
+            true
+        }
+    }
+}
+
+priv fn find_manifest_for(manifests: [ParsedPackage], pkg_name: str) -> Option<u64> {
+    for i in 0..manifests.len() {
+        if manifests[i].name.value == pkg_name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_dev_only_edge(
+    manifests: [ParsedPackage]
+    parent_name: str
+    child_locked: view LockedDep
+) -> bool {
+    let .Some(mi) = find_manifest_for(manifests, parent_name) else {
+        return false
+    }
+    let pm: view ParsedPackage = manifests[mi]
+    for i in 0..pm.deps.len() {
+        if pm.deps[i].name.value == child_locked.name && dep_source_matches_manifest_dep(child_locked, pm.deps[i]) {
+            return false
+        }
+    }
+    for i in 0..pm.test_deps.len() {
+        if pm.test_deps[i].name.value == child_locked.name && dep_source_matches_manifest_dep(child_locked, pm.test_deps[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_root_index(deps: [LockedDep], target_pkg: str) -> Option<u64> {
+    for i in 0..deps.len() {
+        if deps[i].name == target_pkg {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn collect_reachable_sigs(
+    lock: ParsedLock
+    target_idx: u64
+    manifests: [ParsedPackage]
+) -> Vec<str> {
+    let visited: Vec<bool> = Vec.with_capacity<bool>(lock.deps.len())
+    for _ in 0..lock.deps.len() {
+        visited.push(false)
+    }
+    let stack: Vec<u64> = [target_idx]
+    let _ = std.mem.replace(mut visited[target_idx], true)
+    let sigs: Vec<str> = []
+    loop () {
+        let cur_opt: Option<u64> = (try stack.pop()).ok()
+        let .Some(cur_idx) = cur_opt else { break }
+        let parent: view LockedDep = lock.deps[cur_idx]
+        sigs.push(dep_snapshot_sig(parent))
+        for i in 0..parent.deps.len() {
+            let .Some(child_idx) = resolve_locked_dep_index(lock.deps.view_of(), parent, parent.deps[i]) else {
+                continue
+            }
+            if is_dev_only_edge(manifests, parent.name, lock.deps[child_idx]) {
+                continue
+            }
+            if !visited[child_idx] {
+                let _ = std.mem.replace(mut visited[child_idx], true)
+                stack.push(child_idx)
+            }
+        }
+    }
+    sort_strings_lex(mut sigs)
+    sigs
+}
+
+priv fn sig_vecs_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Compares reachable non-dev dependencies of target_pkg between local and released package.lock text.
+/// Missing lockfiles return false; stale local lockfile fails; stale released lockfile returns true.
+pub fn are_lock_dependencies_updated(
+    local_lock_text: Option<str>
+    released_lock_text: Option<str>
+    target_pkg: str
+    manifests: [ParsedPackage]
+) -> bool fails { bloody_core.BackendError } {
+    let .Some(loc_txt) = local_lock_text else { return false }
+    let .Some(rel_txt) = released_lock_text else { return false }
+    let local_lock: ParsedLock = parse_lock_manifest(loc_txt) catch {
+        err => fail .Manifest { path: "package.lock", message: "invalid local lockfile: ${err.message}" }
+    }
+    let released_lock: ParsedLock = parse_lock_manifest(rel_txt) catch {
+        err => fail .Manifest { path: "package.lock", message: "invalid released lockfile: ${err.message}" }
+    }
+    let .Some(loc_root) = find_root_index(local_lock.deps.view_of(), target_pkg) else {
+        fail .Manifest { path: "package.lock", message: "stale local lockfile: missing package '${target_pkg}'" }
+    }
+    let .Some(rel_root) = find_root_index(released_lock.deps.view_of(), target_pkg) else {
+        return true
+    }
+    let loc_sigs: Vec<str> = collect_reachable_sigs(local_lock, loc_root, manifests)
+    let rel_sigs: Vec<str> = collect_reachable_sigs(released_lock, rel_root, manifests)
+    !sig_vecs_equal(loc_sigs.view_of(), rel_sigs.view_of())
+}
+
+/// Compares only specified external dependency names for Blood lockfiles omitting self entries.
+pub fn are_external_lock_dependencies_updated(
+    local_lock_text: Option<str>
+    released_lock_text: Option<str>
+    dep_names: [str]
+) -> bool fails { bloody_core.BackendError } {
+    let .Some(loc_txt) = local_lock_text else { return false }
+    let .Some(rel_txt) = released_lock_text else { return false }
+    let local_lock: ParsedLock = parse_lock_manifest(loc_txt) catch {
+        err => fail .Manifest { path: "package.lock", message: "invalid local lockfile: ${err.message}" }
+    }
+    let released_lock: ParsedLock = parse_lock_manifest(rel_txt) catch {
+        err => fail .Manifest { path: "package.lock", message: "invalid released lockfile: ${err.message}" }
+    }
+    let wanted: Set<str> = Set.new()
+    for i in 0..dep_names.len() {
+        let _ = wanted.insert(dep_names[i].clone())
+    }
+    let loc_sigs: Vec<str> = []
+    for i in 0..local_lock.deps.len() {
+        if wanted.contains(local_lock.deps[i].name) {
+            loc_sigs.push(dep_snapshot_sig(local_lock.deps[i]))
+        }
+    }
+    let rel_sigs: Vec<str> = []
+    for i in 0..released_lock.deps.len() {
+        if wanted.contains(released_lock.deps[i].name) {
+            rel_sigs.push(dep_snapshot_sig(released_lock.deps[i]))
+        }
+    }
+    sort_strings_lex(mut loc_sigs)
+    sort_strings_lex(mut rel_sigs)
+    !sig_vecs_equal(loc_sigs.view_of(), rel_sigs.view_of())
+}
+
+/// Loads local package.lock from Fs and released package.lock from Git at baseline_ref.
+pub fn are_workspace_lock_dependencies_updated(
+    repo: str
+    baseline_ref: str
+    target_pkg: str
+    manifests: [ParsedPackage]
+) -> bool needs { bloody_core.Fs, bloody_core.Git } fails { bloody_core.BackendError } {
+    let lock_path: str = join_norm_path(repo, "package.lock")
+    let local_text: Option<str> = if bloody_core.Fs.exists(lock_path) && !bloody_core.Fs.is_dir(lock_path) {
+        .Some(bloody_core.Fs.read_text(lock_path) catch {
+            err => fail .Io { message: "failed to read '${lock_path}': $err" }
+        })
+    } else {
+        .None
+    }
+    let released_text: Option<str> = bloody_core.Git.file_at_ref(repo, baseline_ref, "package.lock") catch {
+        err => fail .Io { message: "failed to read package.lock at '${baseline_ref}': $err" }
+    }
+    are_lock_dependencies_updated(local_text, released_text, target_pkg, manifests)?
+}

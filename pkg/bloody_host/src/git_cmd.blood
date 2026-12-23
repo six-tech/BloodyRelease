@@ -1,0 +1,823 @@
+// Port of upstream release-plz git_cmd crate using bloody_core.Process (plus raw stdin/bytes helpers).
+namespace bloody_host
+
+@derive(Eq, Show)
+pub struct CommitSignatures {
+    pub author_name: str
+    pub author_email: str
+    pub committer_name: str
+    pub committer_email: str
+}
+
+pub struct HistoryCommit {
+    pub id: str
+    pub parents: Vec<str>
+    priv raw_message: Vec<u8>
+}
+
+pub fn HistoryCommit.message(c: HistoryCommit) -> str fails { bloody_core.GitError } {
+    let text: str = std.text.from_utf8_slice(c.raw_message.view_of()) catch {
+        std.Malformed { .. } => fail bloody_core.GitError.CommandFailed { message: "non-UTF-8 message in commit ${c.id}" }
+    }
+    text.trim()
+}
+
+pub struct GitRepo {
+    pub directory: str
+    pub original_branch: str
+    pub original_remote: str
+}
+
+priv fn trim_utf8(bytes: [u8]) -> str fails { bloody_core.GitError } {
+    let text: str = std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => fail bloody_core.GitError.CommandFailed { message: "git output is not valid UTF-8" }
+    }
+    text.trim()
+}
+
+priv fn lossy_utf8(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len)
+    let i: u64 = 0
+    while i < bytes.len {
+        let b: u8 = bytes[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let decoded: bool = try {
+                let width: u64 = if (b & 0xE0u8) == 0xC0u8 { 2u64 }
+                    else if (b & 0xF0u8) == 0xE0u8 { 3u64 }
+                    else if (b & 0xF8u8) == 0xF0u8 { 4u64 }
+                    else { 0u64 }
+                if width == 0u64 || i + width > bytes.len {
+                    false
+                } else {
+                    let s: str = std.text.from_utf8_slice(bytes[i..(i + width)])?
+                    out.push_str(s)
+                    i += width
+                    true
+                }
+            } catch {
+                std.Malformed { .. } => false
+            }
+            if !decoded {
+                out.push_byte('?')
+                i += 1
+            }
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+}
+
+priv fn split_bytes_by(data: [u8], sep: u8) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    for i in 0..data.len {
+        if data[i] == sep {
+            let part: Vec<u8> = Vec.with_capacity(i - start)
+            for j in start..i {
+                part.push(data[j])
+            }
+            parts.push(part)
+            start = i + 1
+        }
+    }
+    let tail: Vec<u8> = Vec.with_capacity(data.len - start)
+    for j in start..data.len {
+        tail.push(data[j])
+    }
+    parts.push(tail)
+    parts
+}
+
+priv fn parse_history_commit(entry: [u8]) -> HistoryCommit fails { bloody_core.GitError } {
+    let trimmed_start: u64 = if entry.len > 0 && entry[0] == '\n' { 1u64 } else { 0u64 }
+    let body_bytes: [u8] = entry[trimmed_start..entry.len]
+    let nl: u64 = body_bytes.len
+    for i in 0..body_bytes.len {
+        if body_bytes[i] == '\n' {
+            nl = i
+            break
+        }
+    }
+    let header_raw: str = std.text.from_utf8_slice(body_bytes[0..nl]) catch {
+        std.Malformed { .. } => fail bloody_core.GitError.CommandFailed { message: "non-UTF-8 rev-list header" }
+    }
+    if !header_raw.starts_with("commit ") {
+        fail bloody_core.GitError.CommandFailed { message: "unexpected rev-list header `${header_raw}`" }
+    }
+    let rest: str = header_raw[7..header_raw.len()].trim()
+    let tokens: Vec<str> = rest.split(" ")
+    let ids: Vec<str> = []
+    for i in 0..tokens.len() {
+        let tok: str = tokens[i].trim()
+        if !tok.is_empty() {
+            ids.push(tok)
+        }
+    }
+    if ids.is_empty() {
+        fail bloody_core.GitError.CommandFailed { message: "rev-list printed no commit id" }
+    }
+    let id: str = ids[0].clone()
+    let parents: Vec<str> = []
+    for i in 1..ids.len() {
+        parents.push(ids[i].clone())
+    }
+    let msg_start: u64 = if nl < body_bytes.len { nl + 1 } else { body_bytes.len }
+    let raw_msg: Vec<u8> = Vec.with_capacity(body_bytes.len - msg_start)
+    for j in msg_start..body_bytes.len {
+        raw_msg.push(body_bytes[j])
+    }
+    HistoryCommit {
+        id: id
+        parents: parents
+        raw_message: raw_msg
+    }
+}
+
+pub fn git_output_in_dir_env(
+    dir: str,
+    args: [str],
+    env: [bloody_core.HttpHeader],
+) -> Vec<u8> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let full_args: Vec<str> = Vec.with_capacity(args.len + 2)
+    full_args.push("-C")
+    full_args.push(dir.clone())
+    for i in 0..args.len {
+        full_args.push(args[i].trim())
+    }
+    let out: bloody_core.ProcessOutput = try {
+        bloody_core.Process.run("git", full_args.view_of(), .None, env)?
+    } catch {
+        bloody_core.ProcessError.SpawnFailed { message } => fail bloody_core.GitError.CommandFailed { message: "failed to run git: ${message}" }
+        bloody_core.ProcessError.TimedOut { message } => fail bloody_core.GitError.CommandFailed { message: "git timed out: ${message}" }
+    }
+    if out.exit_code != 0 {
+        let stderr_text: str = lossy_utf8(out.stderr.view_of()).trim()
+        let stdout_text: str = lossy_utf8(out.stdout.view_of()).trim()
+        let detail: str = if !stderr_text.is_empty() {
+            stderr_text
+        } else if !stdout_text.is_empty() {
+            stdout_text
+        } else {
+            "exit code ${out.exit_code}"
+        }
+        fail bloody_core.GitError.CommandFailed { message: "error running git: ${detail}" }
+    }
+    out.stdout
+}
+
+pub fn git_in_dir_env(
+    dir: str,
+    args: [str],
+    env: [bloody_core.HttpHeader],
+) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let raw: Vec<u8> = git_output_in_dir_env(dir, args, env)?
+    trim_utf8(raw.view_of())?
+}
+
+pub fn git_in_dir(dir: str, args: [str]) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    git_in_dir_env(dir, args, [])?
+}
+
+pub fn run_git_with_input(
+    dir: str,
+    args: [str],
+    input: [u8],
+) -> Vec<u8> needs { std.sys.Process } fails { bloody_core.GitError } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for i in 0..args.len {
+        std.sys.arg(mut cmd, args[i].trim())
+    }
+    let child: std.sys.PipeChild = try {
+        std.sys.spawn_stdin(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail bloody_core.GitError.CommandFailed { message: "failed to spawn git: ${kind.message()} (${path})" }
+    }
+    if input.len > 0 {
+        let write_err: Option<str> = try {
+            std.sys.PipeChild.write_all(mut child, input)?
+            .None
+        } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => .None
+            std.sys.IoError { kind: .Other { code: 109 }, .. } => .None
+            std.sys.IoError { kind: .Other { code: 232 }, .. } => .None
+            std.sys.IoError { kind, path } => .Some("${kind.message()}: ${path}")
+        }
+        let _ = write_err
+    }
+    std.sys.PipeChild.close_stdin(mut child)
+
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let got: u64 = try {
+            std.sys.PipeChild.read_some(mut child, mut out_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got == 0u64 {
+            break
+        }
+    }
+    loop {
+        let got_err: u64 = try {
+            std.sys.PipeChild.read_stderr_some(mut child, mut err_buf)?
+        } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if got_err == 0u64 {
+            break
+        }
+    }
+    let status: std.sys.Exit = try {
+        std.sys.PipeChild.close_exit(move child)?
+    } catch {
+        std.sys.IoError { kind, path } => fail bloody_core.GitError.CommandFailed { message: "failed waiting for git: ${kind.message()} (${path})" }
+    }
+    let ok: bool = status is .Code { code: 0u8 }
+    if !ok {
+        let stderr_text: str = lossy_utf8(err_buf.view_of()).trim()
+        let detail: str = if !stderr_text.is_empty() { stderr_text } else { "git exited non-zero" }
+        fail bloody_core.GitError.CommandFailed { message: "error running git: ${detail}" }
+    }
+    std.bytes.Bytes.into_vec(move out_buf)
+}
+
+pub fn changed_files_from_porcelain(output: str, skip_typechanges: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines: Vec<str> = output.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        if skip_typechanges && line.starts_with("T ") {
+            continue
+        }
+        let tokens: Vec<str> = line.split(" ")
+        let last: str = ""
+        for j in 0..tokens.len() {
+            let tok: str = tokens[j].trim()
+            if !tok.is_empty() {
+                last = tok
+            }
+        }
+        if !last.is_empty() {
+            out.push(last)
+        }
+    }
+    out
+}
+
+priv fn get_current_branch_raw(dir: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    try {
+        git_in_dir(dir, ["rev-parse", "--abbrev-ref", "HEAD"])?
+    } catch {
+        bloody_core.GitError.CommandFailed { message } => {
+            if message.contains("ambiguous argument 'HEAD'") {
+                fail bloody_core.GitError.InvalidState { message: "git repository does not contain any commit." }
+            }
+            fail bloody_core.GitError.CommandFailed { message: message.clone() }
+        }
+        _ => ?
+    }
+}
+
+priv fn get_current_remote_and_branch(dir: str) -> (str, str) needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let upstream_res: Result<str, bloody_core.GitError> = try {
+        .Ok(git_in_dir(dir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"])?)
+    } catch {
+        e => .Err(e)
+    }
+    match upstream_res {
+        .Ok(output) => {
+            let slash: u64 = output.find("/") catch {
+                NotFound { .. } => fail bloody_core.GitError.InvalidState { message: "cannot determine current remote and branch" }
+            }
+            (output[0..slash].clone(), output[(slash + 1)..output.len()].clone())
+        }
+        .Err(bloody_core.GitError.CommandFailed { message }) => {
+            if message.contains("no upstream configured for branch") {
+                let branch: str = get_current_branch_raw(dir)?
+                ("origin", branch)
+            } else if message.contains("HEAD does not point to a branch") {
+                let commit: str = git_in_dir(dir, ["rev-parse", "HEAD"])?
+                ("origin", commit)
+            } else if message.contains("ambiguous argument 'HEAD'") {
+                fail bloody_core.GitError.InvalidState { message: "git repository does not contain any commit." }
+            } else {
+                fail bloody_core.GitError.CommandFailed { message: message.clone() }
+            }
+        }
+        .Err(e) => fail e
+    }
+}
+
+pub fn GitRepo.open(dir: str) -> GitRepo needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let (remote, branch): (str, str) = get_current_remote_and_branch(dir)?
+    GitRepo {
+        directory: dir.clone()
+        original_branch: branch
+        original_remote: remote
+    }
+}
+
+pub fn GitRepo.git(r: GitRepo, args: [str]) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    git_in_dir(r.directory, args)?
+}
+
+pub fn GitRepo.git_at(r: GitRepo, args: [str], date: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let envs: [bloody_core.HttpHeader] = [
+        bloody_core.HttpHeader { name: "GIT_AUTHOR_DATE", value: date.clone() }
+        bloody_core.HttpHeader { name: "GIT_COMMITTER_DATE", value: date.clone() }
+    ]
+    git_in_dir_env(r.directory, args, envs)?
+}
+
+pub fn GitRepo.git_output_with_input(r: GitRepo, args: [str], input: [u8]) -> Vec<u8> needs { std.sys.Process } fails { bloody_core.GitError } {
+    run_git_with_input(r.directory, args, input)?
+}
+
+pub fn GitRepo.changes_except_typechanges(r: GitRepo) -> Vec<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let out: str = r.git(["status", "--porcelain"])?
+    changed_files_from_porcelain(out, true)
+}
+
+pub fn GitRepo.is_clean(r: GitRepo) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let changes: Vec<str> = r.changes_except_typechanges()?
+    if !changes.is_empty() {
+        fail bloody_core.GitError.DirtyWorktree { message: "working directory has uncommitted changes: ${std.text.join(changes, ", ")}" }
+    }
+}
+
+pub fn GitRepo.checkout(r: GitRepo, git_ref: str) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = r.git(["checkout", git_ref.clone()])?
+}
+
+pub fn GitRepo.checkout_head(r: GitRepo) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    r.checkout(r.original_branch)?
+}
+
+pub fn GitRepo.checkout_new_branch(r: GitRepo, branch: str) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = r.git(["checkout", "-b", branch.clone()])?
+}
+
+pub fn GitRepo.is_head_detached(r: GitRepo) -> bool needs { bloody_core.Process } fails { bloody_core.GitError } {
+    get_current_branch_raw(r.directory)? == "HEAD"
+}
+
+pub fn GitRepo.add_all_and_commit(r: GitRepo, message: str) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = r.git(["add", "."])?
+    let _ = r.git(["commit", "-m", message.clone()])?
+}
+
+pub fn GitRepo.disable_gpg_signing(r: GitRepo) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = r.git(["config", "commit.gpgsign", "false"])?
+    let _ = r.git(["config", "tag.gpgsign", "false"])?
+}
+
+pub fn GitRepo.current_commit_message(r: GitRepo) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    r.git(["log", "-1", "--pretty=format:%B"])?
+}
+
+pub fn GitRepo.current_commit_hash(r: GitRepo) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    r.git(["log", "-1", "--pretty=format:%H"])?
+}
+
+pub fn GitRepo.get_commit_signatures(r: GitRepo, commit_hash: str) -> CommitSignatures needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let raw: Vec<u8> = git_output_in_dir_env(r.directory, ["log", "-1", "--pretty=format:%an%x00%ae%x00%cn%x00%ce", commit_hash.clone()], [])?
+    let fields: Vec<Vec<u8>> = split_bytes_by(raw.view_of(), 0u8)
+    if fields.len() < 4 {
+        fail bloody_core.GitError.CommandFailed { message: "missing commit signature field" }
+    }
+    CommitSignatures {
+        author_name: trim_utf8(fields[0].view_of())?
+        author_email: trim_utf8(fields[1].view_of())?
+        committer_name: trim_utf8(fields[2].view_of())?
+        committer_email: trim_utf8(fields[3].view_of())?
+    }
+}
+
+pub fn GitRepo.tag(r: GitRepo, name: str, message: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    r.git(["tag", "-m", message.clone(), name.clone()])?
+}
+
+pub fn GitRepo.tag_lightweight(r: GitRepo, name: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    r.git(["tag", name.clone()])?
+}
+
+pub fn GitRepo.get_tag_commit(r: GitRepo, tag: str) -> Option<str> needs { bloody_core.Process } {
+    try {
+        .Some(r.git(["rev-list", "-n", "1", tag.clone()])?)
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => .None
+        bloody_core.GitError.NotARepo { .. } => .None
+        bloody_core.GitError.DirtyWorktree { .. } => .None
+        bloody_core.GitError.RefNotFound { .. } => .None
+        bloody_core.GitError.InvalidState { .. } => .None
+    }
+}
+
+pub fn GitRepo.get_all_tags(r: GitRepo) -> Vec<str> needs { bloody_core.Process } {
+    let out: str = try {
+        r.git(["tag", "--list"])?
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => return []
+        bloody_core.GitError.NotARepo { .. } => return []
+        bloody_core.GitError.DirtyWorktree { .. } => return []
+        bloody_core.GitError.RefNotFound { .. } => return []
+        bloody_core.GitError.InvalidState { .. } => return []
+    }
+    let trimmed: str = out.trim()
+    if trimmed.is_empty() {
+        return []
+    }
+    trimmed.lines()
+}
+
+pub fn GitRepo.tag_exists(r: GitRepo, tag: str) -> bool needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let out: str = r.git(["tag", "-l", tag.clone()])?
+    let trimmed: str = out.trim()
+    !trimmed.is_empty()
+}
+
+pub fn GitRepo.is_ancestor(r: GitRepo, maybe_ancestor: str, descendant: str) -> bool needs { bloody_core.Process } {
+    try {
+        let _ = r.git(["merge-base", "--is-ancestor", maybe_ancestor.clone(), descendant.clone()])?
+        true
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => false
+        bloody_core.GitError.NotARepo { .. } => false
+        bloody_core.GitError.DirtyWorktree { .. } => false
+        bloody_core.GitError.RefNotFound { .. } => false
+        bloody_core.GitError.InvalidState { .. } => false
+    }
+}
+
+pub fn GitRepo.original_remote_url(r: GitRepo) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    r.git(["config", "--get", "remote.${r.original_remote}.url"])?
+}
+
+priv fn rev_list_raw(
+    dir: str,
+    extra_args: [str],
+    exclude: [str],
+    paths: [str],
+) -> Vec<u8> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let args: Vec<str> = ["rev-list", "--ignore-missing"]
+    for i in 0..extra_args.len {
+        args.push(extra_args[i].clone())
+    }
+    for i in 0..exclude.len {
+        args.push("^${exclude[i]}")
+    }
+    args.push("--")
+    for i in 0..paths.len {
+        args.push(paths[i].clone())
+    }
+    git_output_in_dir_env(dir, args.view_of(), [])?
+}
+
+pub fn GitRepo.parents_at_paths(
+    r: GitRepo,
+    head: str,
+    exclude: [str],
+    paths: [str],
+    max_commits: Option<u64>,
+) -> Vec<HistoryCommit> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let args: Vec<str> = ["--parents", "--date-order", "--format=%B%x00", head.clone()]
+    if max_commits is .Some(n) {
+        args.push("--max-count=${n}")
+    }
+    let raw: Vec<u8> = rev_list_raw(r.directory, args.view_of(), exclude, paths)?
+    let entries: Vec<Vec<u8>> = split_bytes_by(raw.view_of(), 0u8)
+    let out: Vec<HistoryCommit> = []
+    for i in 0..entries.len() {
+        let e: [u8] = entries[i].view_of()
+        let start: u64 = if e.len > 0 && e[0] == '\n' { 1u64 } else { 0u64 }
+        if start < e.len {
+            out.push(parse_history_commit(e)?)
+        }
+    }
+    out
+}
+
+pub fn GitRepo.commits_at_paths(
+    r: GitRepo,
+    head: str,
+    exclude: [str],
+    paths: [str],
+    max_commits: Option<u64>,
+) -> Vec<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let graph: Vec<HistoryCommit> = r.parents_at_paths(head, exclude, paths, max_commits)?
+    let ids: Vec<str> = Vec.with_capacity(graph.len())
+    for i in 0..graph.len() {
+        ids.push(graph[i].id.clone())
+    }
+    ids
+}
+
+pub fn GitRepo.ancestors_at_paths(
+    r: GitRepo,
+    commit: str,
+    exclude: [str],
+    paths: [str],
+) -> Vec<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let raw: Vec<u8> = rev_list_raw(r.directory, ["--full-history", commit.clone()], exclude, paths)?
+    let text: str = trim_utf8(raw.view_of())?
+    if text.is_empty() {
+        return []
+    }
+    text.lines()
+}
+
+pub fn GitRepo.checkout_previous_commit_at_paths(r: GitRepo, paths: [str]) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let args: Vec<str> = ["log", "--format=%H", "-n", "2", "--"]
+    for i in 0..paths.len {
+        args.push(paths[i].clone())
+    }
+    let out: str = r.git(args.view_of())?
+    let lines: Vec<str> = out.lines()
+    if lines.len() < 2 {
+        fail bloody_core.GitError.CommandFailed { message: "not enough commits" }
+    }
+    r.checkout(lines[1].trim().clone())?
+}
+
+pub fn is_file_ignored(repo_path: str, file: str) -> bool needs { bloody_core.Process } {
+    try {
+        let _ = git_in_dir(repo_path, ["check-ignore", "--no-index", file.clone()])?
+        true
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => false
+        bloody_core.GitError.NotARepo { .. } => false
+        bloody_core.GitError.DirtyWorktree { .. } => false
+        bloody_core.GitError.RefNotFound { .. } => false
+        bloody_core.GitError.InvalidState { .. } => false
+    }
+}
+
+pub fn is_file_committed(repo_path: str, file: str) -> bool needs { bloody_core.Process } {
+    try {
+        let _ = git_in_dir(repo_path, ["ls-files", "--error-unmatch", file.clone()])?
+        true
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => false
+        bloody_core.GitError.NotARepo { .. } => false
+        bloody_core.GitError.DirtyWorktree { .. } => false
+        bloody_core.GitError.RefNotFound { .. } => false
+        bloody_core.GitError.InvalidState { .. } => false
+    }
+}
+
+// Service-layer helpers implementing bloody_core.Git via Process.
+pub fn cmd_repo_root(path: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    try {
+        git_in_dir(path, ["rev-parse", "--show-toplevel"])?
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => fail bloody_core.GitError.NotARepo { path: path.clone() }
+        _ => ?
+    }
+}
+
+pub fn cmd_current_branch(repo: str) -> Option<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let b: str = get_current_branch_raw(repo)?
+    if b == "HEAD" { .None } else { .Some(b) }
+}
+
+pub fn cmd_is_clean(repo: str) -> bool needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let out: str = git_in_dir(repo, ["status", "--porcelain"])?
+    changed_files_from_porcelain(out, true).is_empty()
+}
+
+pub fn cmd_head_commit(repo: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    git_in_dir(repo, ["rev-parse", "HEAD"])?
+}
+
+pub fn cmd_remote_url(repo: str, remote: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    git_in_dir(repo, ["config", "--get", "remote.${remote}.url"])?
+}
+
+pub fn cmd_list_tags(repo: str) -> Vec<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let out: str = git_in_dir(repo, ["tag", "--list"])?
+    let trimmed: str = out.trim()
+    if trimmed.is_empty() { [] } else { trimmed.lines() }
+}
+
+pub fn cmd_tag_commit(repo: str, tag: str) -> Option<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    try {
+        .Some(git_in_dir(repo, ["rev-list", "-n", "1", tag.clone()])?)
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => .None
+        _ => ?
+    }
+}
+
+pub fn cmd_commits_range(
+    repo: str,
+    from_ref: Option<str>,
+    to_ref: str,
+    paths: [str],
+    max_count: u64,
+) -> Vec<bloody_core.RawCommit> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let args: Vec<str> = [
+        "rev-list",
+        "--ignore-missing",
+        "--date-order",
+        "--format=%H%x00%P%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%B%x1e",
+    ]
+    if max_count > 0 {
+        args.push("--max-count=${max_count}")
+    }
+    args.push(to_ref.clone())
+    if from_ref is .Some(fr) {
+        if !fr.is_empty() {
+            args.push("^${fr}")
+        }
+    }
+    if !paths.is_empty() {
+        args.push("--")
+        for i in 0..paths.len {
+            args.push(paths[i].clone())
+        }
+    }
+    let raw: Vec<u8> = git_output_in_dir_env(repo, args.view_of(), [])?
+    let records: Vec<Vec<u8>> = split_bytes_by(raw.view_of(), 0x1Eu8)
+    let out: Vec<bloody_core.RawCommit> = []
+    for i in 0..records.len() {
+        let rec: [u8] = records[i].view_of()
+        let start: u64 = 0
+        while start < rec.len && (rec[start] == '\n' || rec[start] == '\r') {
+            start += 1
+        }
+        if start >= rec.len {
+            continue
+        }
+        // Strip leading "commit <sha>\n" line emitted by git rev-list before --format.
+        let body: [u8] = rec[start..rec.len]
+        if body.len >= 7 && std.bytes.eq(body[0..7], b"commit ") {
+            let nl: u64 = 0
+            while nl < body.len && body[nl] != '\n' {
+                nl += 1
+            }
+            if nl < body.len {
+                body = body[(nl + 1)..body.len]
+            }
+        }
+        let fields: Vec<Vec<u8>> = split_bytes_by(body, 0u8)
+        if fields.len() < 8 {
+            continue
+        }
+        let id: str = trim_utf8(fields[0].view_of())?
+        let parents_str: str = trim_utf8(fields[1].view_of())?
+        let parents: Vec<str> = []
+        if !parents_str.is_empty() {
+            let ptoks: Vec<str> = parents_str.split(" ")
+            for p in 0..ptoks.len() {
+                let pt: str = ptoks[p].trim()
+                if !pt.is_empty() {
+                    parents.push(pt)
+                }
+            }
+        }
+        let ts_str: str = trim_utf8(fields[4].view_of())?
+        let ts: i64 = std.num.parse_i64(ts_str) catch {
+            std.Malformed { .. } => 0i64
+            std.Overflow { .. } => 0i64
+        }
+        out.push(bloody_core.RawCommit {
+            id: id
+            message: trim_utf8(fields[7].view_of())?
+            author_name: trim_utf8(fields[2].view_of())?
+            author_email: trim_utf8(fields[3].view_of())?
+            timestamp_secs: ts
+            committer_name: trim_utf8(fields[5].view_of())?
+            committer_email: trim_utf8(fields[6].view_of())?
+            parent_ids: parents
+        })
+    }
+    out
+}
+
+pub fn cmd_commit_signatures(repo: str, shas: [str]) -> Map<str, str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let result: Map<str, str> = Map.new()
+    let r = GitRepo { directory: repo.clone(), original_branch: "", original_remote: "origin" }
+    for i in 0..shas.len {
+        let sig: CommitSignatures = r.get_commit_signatures(shas[i])?
+        result.insert(shas[i].clone(), "${sig.author_name} <${sig.author_email}>")
+    }
+    result
+}
+
+pub fn cmd_file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    try {
+        let raw: Vec<u8> = git_output_in_dir_env(repo, ["show", "${git_ref}:${rel_path}"], [])?
+        let text: str = std.text.from_utf8(raw) catch {
+            std.Malformed { .. } => fail bloody_core.GitError.CommandFailed { message: "file at ref is not valid UTF-8" }
+        }
+        .Some(text)
+    } catch {
+        bloody_core.GitError.CommandFailed { .. } => .None
+        _ => ?
+    }
+}
+
+pub struct DiffRange {
+    pub base_ref: str
+    pub head_ref: str
+    pub prefix: str
+}
+
+pub fn cmd_changed_files_between(repo: str, range: DiffRange) -> Vec<str> needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let args: Vec<str> = ["diff", "--name-only", range.base_ref.clone(), range.head_ref.clone()]
+    if !range.prefix.is_empty() {
+        args.push("--")
+        args.push(range.prefix.clone())
+    }
+    let out: str = git_in_dir(repo, args.view_of())?
+    let trimmed: str = out.trim()
+    if trimmed.is_empty() { [] } else { trimmed.lines() }
+}
+
+pub fn cmd_checkout_branch(repo: str, branch: str, create: bool) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = if create {
+        git_in_dir(repo, ["checkout", "-b", branch.clone()])?
+    } else {
+        git_in_dir(repo, ["checkout", branch.clone()])?
+    }
+}
+
+pub fn cmd_add_all_and_commit(repo: str, message: str) -> str needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = git_in_dir(repo, ["add", "."])?
+    let _ = git_in_dir(repo, ["commit", "-m", message.clone()])?
+    cmd_head_commit(repo)?
+}
+
+pub fn cmd_create_tag(repo: str, tag: str, message: Option<str>) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = if message is .Some(msg) {
+        git_in_dir(repo, ["tag", "-m", msg.clone(), tag.clone()])?
+    } else {
+        git_in_dir(repo, ["tag", tag.clone()])?
+    }
+}
+
+pub fn cmd_push(repo: str, remote: str, refspec: str, force: bool) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = if force {
+        git_in_dir(repo, ["push", remote.clone(), refspec.clone(), "--force-with-lease"])?
+    } else {
+        git_in_dir(repo, ["push", remote.clone(), refspec.clone()])?
+    }
+}
+
+pub fn cmd_add_worktree(repo: str, dir: str, git_ref: str) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = git_in_dir(repo, ["worktree", "add", "--detach", dir.clone(), git_ref.clone()])?
+}
+
+pub fn cmd_remove_worktree(repo: str, dir: str) -> () needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = git_in_dir(repo, ["worktree", "remove", "--force", dir.clone()])?
+}
+
+pub layer Git.Cmd: bloody_core.Git needs { bloody_core.Process } {
+    fn repo_root(path: str) -> str fails { bloody_core.GitError } { cmd_repo_root(path)? }
+    fn current_branch(repo: str) -> Option<str> fails { bloody_core.GitError } { cmd_current_branch(repo)? }
+    fn is_clean(repo: str) -> bool fails { bloody_core.GitError } { cmd_is_clean(repo)? }
+    fn head_commit(repo: str) -> str fails { bloody_core.GitError } { cmd_head_commit(repo)? }
+    fn remote_url(repo: str, remote: str) -> str fails { bloody_core.GitError } { cmd_remote_url(repo, remote)? }
+    fn list_tags(repo: str) -> Vec<str> fails { bloody_core.GitError } { cmd_list_tags(repo)? }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { bloody_core.GitError } { cmd_tag_commit(repo, tag)? }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<bloody_core.RawCommit> fails { bloody_core.GitError } {
+        cmd_commits_range(repo, from_ref, to_ref, paths, max_count)?
+    }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { bloody_core.GitError } {
+        cmd_commit_signatures(repo, shas)?
+    }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { bloody_core.GitError } {
+        cmd_file_at_ref(repo, git_ref, rel_path)?
+    }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { bloody_core.GitError } {
+        cmd_changed_files_between(repo, DiffRange { base_ref: base_ref.clone(), head_ref: head_ref.clone(), prefix: prefix.clone() })?
+    }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { bloody_core.GitError } {
+        cmd_checkout_branch(repo, branch, create)?
+    }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { bloody_core.GitError } {
+        cmd_add_all_and_commit(repo, message)?
+    }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { bloody_core.GitError } {
+        cmd_create_tag(repo, tag, message)?
+    }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { bloody_core.GitError } {
+        cmd_push(repo, remote, refspec, force)?
+    }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { bloody_core.GitError } {
+        cmd_add_worktree(repo, dir, git_ref)?
+    }
+    fn remove_worktree(repo: str, dir: str) -> () fails { bloody_core.GitError } {
+        cmd_remove_worktree(repo, dir)?
+    }
+}

@@ -1,0 +1,8 @@
+// Production HTTP adapter forwarding bloody_core.Http to bloody_http's audited C23 OS TLS layer.
+namespace bloody_host
+
+pub layer Http.Native: bloody_core.Http needs { bloody_http.NativeHttpSys } {
+    fn send(req: bloody_core.HttpRequest) -> bloody_core.HttpResponse fails { bloody_core.HttpError } {
+        bloody_http.send_native(req)?
+    }
+}

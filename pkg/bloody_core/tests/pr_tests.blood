@@ -1,0 +1,136 @@
+// Unit tests for pr.blood and pr_parser.blood (REQ-06).
+// Ports upstream pr.rs and pr_parser.rs tests.
+namespace bloody_core
+
+priv fn sample_update(name: str, prev: str, next: str) -> PlannedPackageUpdate {
+    PlannedPackageUpdate {
+        id: PackageId { raw: 0 }
+        name: name.clone()
+        manifest_path: "package.blood"
+        previous_version: prev.clone()
+        next_version: next.clone()
+        tag_name: "v${next}"
+        changelog_path: .Some("CHANGELOG.md")
+        changelog_entry: .Some("### Other\n\n- fixed a bug")
+        breaking_changes: .None
+        mode: .Enabled { git_tag: true, git_release: true }
+        is_first_release: false
+    }
+}
+
+// --- pr.rs tests ---
+
+test "pr: default pr body template renders" {
+    let releases: Vec<ReleaseInfo> = [
+        ReleaseInfo {
+            package: "my-package"
+            title: .Some("[0.1.1] - 2026-06-27")
+            changelog: .Some("### Other\n\n- fixed a bug")
+            previous_version: .Some("0.1.0")
+            next_version: "0.1.1"
+            breaking_changes: .None
+            semver_check: .Some("compatible")
+        }
+    ]
+    let body: str = render_pr_body(releases.view_of(), .None)?
+    assert body.contains("## 🤖 New release")
+    assert body.contains("* `my-package`: 0.1.0 -> 0.1.1 (✓ API compatible changes)")
+    assert body.contains("- fixed a bug")
+    assert body.contains("BloodyRelease")
+}
+
+test "pr: title rules for single, multi, and custom templates" {
+    let single: Vec<PlannedPackageUpdate> = [sample_update("pkg-a", "0.1.0", "0.2.0")]
+    assert render_pr_title(single.view_of(), false, .None)? == "chore: release v0.2.0"
+    assert render_pr_title(single.view_of(), true, .None)? == "chore(pkg-a): release v0.2.0"
+    assert render_pr_title(single.view_of(), true, .Some("release {{ package }} {{ version }}"))? == "release pkg-a 0.2.0"
+
+    let same_ver: Vec<PlannedPackageUpdate> = [
+        sample_update("pkg-a", "0.1.0", "0.2.0")
+        sample_update("pkg-b", "0.1.0", "0.2.0")
+    ]
+    assert render_pr_title(same_ver.view_of(), true, .None)? == "chore: release v0.2.0"
+
+    let diff_ver: Vec<PlannedPackageUpdate> = [
+        sample_update("pkg-a", "0.1.0", "0.2.0")
+        sample_update("pkg-b", "1.0.0", "1.1.0")
+    ]
+    assert render_pr_title(diff_ver.view_of(), true, .None)? == "chore: release"
+}
+
+test "pr: branch name formats UTC timestamp without colons" {
+    let branch: str = format_release_branch(DEFAULT_BRANCH_PREFIX, 1516991409)
+    assert branch == "bloody-release-2018-01-26T18-30-09Z"
+    assert !branch.contains(":")
+}
+
+test "pr: body over 65536 chars omits changelog cleanly" {
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70000)
+    for _ in 0..70000 {
+        chunk.push_byte('x')
+    }
+    let huge: str = chunk.to_str()?
+    let releases: Vec<ReleaseInfo> = [
+        ReleaseInfo {
+            package: "huge-pkg"
+            title: .Some("[1.0.0] - 2026-01-01")
+            changelog: .Some(huge)
+            previous_version: .Some("0.9.0")
+            next_version: "1.0.0"
+            breaking_changes: .None
+            semver_check: .None
+        }
+    ]
+    let body: str = render_pr_body(releases.view_of(), .None)?
+    assert body.len() <= MAX_PR_BODY_LEN
+    assert body.contains("huge-pkg")
+    assert !body.contains("xxxxxxxxxx")
+}
+
+test "pr: PrSpec.from_updates uses Clock service" {
+    let updates: Vec<PlannedPackageUpdate> = [sample_update("core", "0.1.0", "0.2.0")]
+    provide { Clock.Fixed(1516991409) } {
+        let spec: PrSpec = PrSpec.from_updates(
+            "main"
+            updates.view_of()
+            PrOptions {
+                branch_prefix: "release-"
+                draft: true
+                labels: ["release"]
+            }
+        )?
+        assert spec.branch == "release-2018-01-26T18-30-09Z"
+        assert spec.base_branch == "main"
+        assert spec.title == "chore: release v0.2.0"
+        assert spec.draft
+        assert spec.labels.len() == 1
+        assert spec.labels[0] == "release"
+        let req: NewPrRequest = spec.to_new_pr_request()
+        assert req.head_branch == spec.branch
+    }
+}
+
+// --- pr_parser.rs tests (2/2) ---
+
+test "pr_parser: parse PR links for all forges" {
+    let changelog: str = "- Change ([#1](https://github.com/owner/repo/pull/1))\n- Change ([#2](https://gitea.example.com/owner/repo/pulls/2))\n- Change ([#3](https://gitlab.com/owner/repo/-/merge_requests/3))\n- Change ([#4](https://git.company.com/group/subgroup/repo/-/merge_requests/4))"
+    let expected: Vec<ParsedPrLink> = [
+        ParsedPrLink { html_url: "https://github.com/owner/repo/pull/1", number: 1 }
+        ParsedPrLink { html_url: "https://gitea.example.com/owner/repo/pulls/2", number: 2 }
+        ParsedPrLink { html_url: "https://gitlab.com/owner/repo/-/merge_requests/3", number: 3 }
+        ParsedPrLink { html_url: "https://git.company.com/group/subgroup/repo/-/merge_requests/4", number: 4 }
+    ]
+    assert prs_from_text(changelog) == expected
+}
+
+test "pr_parser: parse PRs from changelog entry" {
+    let entry: str = "\n### Added\n- use sparse auth ([#1435](https://github.com/release-plz/release-plz/pull/1435))\n\n### Other\n- lint1 ([#1441](https://github.com/release-plz/release-plz/pull/1441))\n- lint2 ([#1440](https://github.com/release-plz/release-plz/pull/1440))\n- lint3 ([#1439](https://github.com/release-plz/release-plz/pull/1439))\n- lint4 ([#1438](https://github.com/release-plz/release-plz/pull/1438))\n- deps ([#1437](https://github.com/release-plz/release-plz/pull/1437))\n"
+    let prs: Vec<ParsedPrLink> = prs_from_text(entry)
+    assert prs.len() == 6
+    assert prs[0] == ParsedPrLink { html_url: "https://github.com/release-plz/release-plz/pull/1435", number: 1435 }
+    assert prs[1].number == 1441
+    assert prs[2].number == 1440
+    assert prs[3].number == 1439
+    assert prs[4].number == 1438
+    assert prs[5].number == 1437
+}

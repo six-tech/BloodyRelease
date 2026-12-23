@@ -1,0 +1,115 @@
+// Production Process adapter backed by std.sys.Process (native .exe binaries; avoids .bat/.cmd shims on Windows).
+namespace bloody_host
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        let la: u8 = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+priv fn env_key_matches(existing: str, override_key: str) -> bool {
+    if std.os.target() is .Windows {
+        ascii_eq_ci(existing, override_key)
+    } else {
+        existing == override_key
+    }
+}
+
+priv fn build_merged_env(base: [(str, str)], overrides: [bloody_core.HttpHeader]) -> Vec<str> {
+    let merged: Vec<str> = []
+    for i in 0..base.len() {
+        let (k, v): (str, str) = base[i]
+        let overridden: bool = for j in 0..overrides.len() {
+            if env_key_matches(k, overrides[j].name) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !overridden {
+            merged.push("${k}=${v}")
+        }
+    }
+    for j in 0..overrides.len() {
+        merged.push("${overrides[j].name}=${overrides[j].value}")
+    }
+    merged
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i32 {
+    match status {
+        .Code { code } => code.to_i32()
+        .Signal { number } => 128i32 + number.to_i32()
+        .Unknown => -1i32
+    }
+}
+
+pub fn run_process_with_base_env(
+    program: str,
+    args: [str],
+    cwd: Option<str>,
+    env: [bloody_core.HttpHeader],
+    base_env: [(str, str)],
+) -> bloody_core.ProcessOutput needs { std.sys.Process } fails { bloody_core.ProcessError } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    if cwd is .Some(dir) {
+        if !dir.is_empty() {
+            std.sys.in_dir(mut cmd, dir)
+        }
+    }
+    if !env.is_empty() {
+        cmd.env = .Some(build_merged_env(base_env, env))
+    }
+    let out: std.sys.BytesOutput = try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, path } => fail bloody_core.ProcessError.TimedOut { message: "timed out: ${path}" }
+        std.sys.IoError { kind, path } => fail bloody_core.ProcessError.SpawnFailed { message: "${kind.message()}: ${path}" }
+    }
+    if out.timed_out {
+        fail bloody_core.ProcessError.TimedOut { message: "timed out: ${program}" }
+    }
+    bloody_core.ProcessOutput {
+        exit_code: exit_code_of(out.status)
+        stdout: out.stdout
+        stderr: out.stderr
+    }
+}
+
+pub layer Process.SystemWithEnv(move base_env: Vec<(str, str)>): bloody_core.Process needs { std.sys.Process } {
+    fn run(
+        program: str,
+        args: [str],
+        cwd: Option<str>,
+        env: [bloody_core.HttpHeader],
+    ) -> bloody_core.ProcessOutput fails { bloody_core.ProcessError } {
+        run_process_with_base_env(program, args, cwd, env, base_env.view_of())?
+    }
+}
+
+pub layer Process.System: bloody_core.Process needs { std.sys.Process } {
+    fn run(
+        program: str,
+        args: [str],
+        cwd: Option<str>,
+        env: [bloody_core.HttpHeader],
+    ) -> bloody_core.ProcessOutput fails { bloody_core.ProcessError } {
+        if !env.is_empty() {
+            fail bloody_core.ProcessError.SpawnFailed { message: "use Process.SystemWithEnv(std.sys.Env.vars()) when passing env overrides" }
+        }
+        run_process_with_base_env(program, args, cwd, [], [])?
+    }
+}

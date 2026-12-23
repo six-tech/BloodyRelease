@@ -1,0 +1,354 @@
+// Precompiled changelog configuration matching release-plz changelog_config.rs.
+// All regex matchers are compiled once per CompiledChangelogConfig — never inside commit loops.
+namespace bloody_core
+
+pub const CHANGELOG_FILENAME: str = "CHANGELOG.md"
+
+pub const CHANGELOG_HEADER: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n"
+
+pub fn default_changelog_body() -> str {
+    "\n## [{{ version }}]{%- if release_link -%}({{ release_link }}){% endif %} - {{ timestamp | date(format=\"%Y-%m-%d\") }}\n{% for group, commits in commits | group_by(attribute=\"group\") %}\n### {{ group | upper_first }}\n\n{% for commit in commits %}\n{%- if commit.scope -%}\n- *({{commit.scope}})* {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}{%- if commit.links %} ({% for link in commit.links %}[{{link.text}}]({{link.href}}) {% endfor -%}){% endif %}\n{% else -%}\n- {% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}\n{% endif -%}\n{% endfor -%}\n{% endfor %}"
+}
+
+pub struct CompiledTextProcessor {
+    pub pattern: regex.Matcher
+    pub raw_pattern: str
+    pub replace: Option<str>
+    pub replace_command: Option<str>
+}
+
+pub struct CompiledLinkParser {
+    pub pattern: regex.Matcher
+    pub raw_pattern: str
+    pub href: str
+    pub text: Option<str>
+}
+
+pub struct CompiledCommitParser {
+    pub message: Option<regex.Matcher>
+    pub body: Option<regex.Matcher>
+    pub footer: Option<regex.Matcher>
+    pub pattern: Option<regex.Matcher>
+    pub group: Option<str>
+    pub default_scope: Option<str>
+    pub scope: Option<str>
+    pub skip: Option<bool>
+    pub continue_matching: Option<bool>
+    pub field: Option<str>
+    pub sha: Option<str>
+}
+
+pub struct CompiledChangelogConfig {
+    pub header: Option<str>
+    pub body: str
+    pub trim: bool
+    pub commit_preprocessors: Vec<CompiledTextProcessor>
+    pub postprocessors: Vec<CompiledTextProcessor>
+    pub sort_commits: CommitSorting
+    pub link_parsers: Vec<CompiledLinkParser>
+    pub commit_parsers: Vec<CompiledCommitParser>
+    pub protect_breaking_commits: bool
+    pub tag_pattern: Option<regex.Matcher>
+}
+
+priv fn compile_one_regex(pattern: str, field_name: str) -> regex.Matcher fails { ConfigError } {
+    try {
+        regex.Matcher.compile(pattern, regex.CompileOptions {})?
+    } catch {
+        err => fail ConfigError { message: "failed to parse `${field_name}` regex '${pattern}': $err" }
+    }
+}
+
+priv fn compile_opt_regex(opt: view Option<str>, field_name: str) -> Option<regex.Matcher> fails { ConfigError } {
+    match opt {
+        .Some(p) => .Some(compile_one_regex(p, field_name)?)
+        .None => .None
+    }
+}
+
+pub fn compile_text_processor(spec: TextProcessorConfig) -> CompiledTextProcessor fails { ConfigError } {
+    let matcher: regex.Matcher = compile_one_regex(spec.pattern, "pattern")?
+    CompiledTextProcessor {
+        pattern: move matcher
+        raw_pattern: spec.pattern.clone()
+        replace: spec.replace.clone()
+        replace_command: spec.replace_command.clone()
+    }
+}
+
+pub fn compile_link_parser(spec: LinkParserConfig) -> CompiledLinkParser fails { ConfigError } {
+    let matcher: regex.Matcher = compile_one_regex(spec.pattern, "pattern")?
+    CompiledLinkParser {
+        pattern: move matcher
+        raw_pattern: spec.pattern.clone()
+        href: spec.href.clone()
+        text: spec.text.clone()
+    }
+}
+
+pub fn compile_commit_parser(spec: CommitParserConfig) -> CompiledCommitParser fails { ConfigError } {
+    let msg_re: Option<regex.Matcher> = compile_opt_regex(spec.message, "message")?
+    let body_re: Option<regex.Matcher> = compile_opt_regex(spec.body, "body")?
+    let footer_re: Option<regex.Matcher> = compile_opt_regex(spec.footer, "footer")?
+    let pat_re: Option<regex.Matcher> = compile_opt_regex(spec.pattern, "pattern")?
+    CompiledCommitParser {
+        message: move msg_re
+        body: move body_re
+        footer: move footer_re
+        pattern: move pat_re
+        group: spec.group.clone()
+        default_scope: spec.default_scope.clone()
+        scope: spec.scope.clone()
+        skip: spec.skip
+        continue_matching: spec.continue_matching
+        field: spec.field.clone()
+        sha: spec.sha.clone()
+    }
+}
+
+priv fn make_kac_parser(raw_re: str, group: str) -> CompiledCommitParser {
+    let compiled: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(raw_re, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    CompiledCommitParser {
+        message: move compiled
+        body: .None
+        footer: .None
+        pattern: .None
+        group: .Some(group.clone())
+        default_scope: .None
+        scope: .None
+        skip: .None
+        continue_matching: .None
+        field: .None
+        sha: .None
+    }
+}
+
+/// Default Keep-a-Changelog commit parsers matching release-plz.
+pub fn default_kac_commit_parsers() -> Vec<CompiledCommitParser> {
+    let out: Vec<CompiledCommitParser> = []
+    out.push(make_kac_parser("^feat", "added"))
+    out.push(make_kac_parser("^changed", "changed"))
+    out.push(make_kac_parser("^deprecated", "deprecated"))
+    out.push(make_kac_parser("^removed", "removed"))
+    out.push(make_kac_parser("^fix", "fixed"))
+    out.push(make_kac_parser("^security", "security"))
+    out.push(make_kac_parser(".*", "other"))
+    out
+}
+
+/// Default commit preprocessors linking `(#123)` to `pr_link/123` when `pr_link` is set.
+pub fn default_commit_preprocessors(pr_link: Option<str>) -> Vec<CompiledTextProcessor> {
+    let .Some(link) = pr_link else {
+        return []
+    }
+    let pat: str = "\\(#([0-9]+)\\)"
+    let compiled_opt: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile(pat, regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    let .Some(matcher) = compiled_opt else {
+        return []
+    }
+    let out: Vec<CompiledTextProcessor> = []
+    out.push(CompiledTextProcessor {
+        pattern: move matcher
+        raw_pattern: pat
+        replace: .Some("([#$$1](${link}/$$1))")
+        replace_command: .None
+    })
+    out
+}
+
+/// Parses a standalone `[changelog]` TOML snippet strictly, rejecting unknown fields.
+pub fn parse_changelog_config_toml(text: str) -> ChangelogSectionConfig fails { ConfigError } {
+    let parsed: Config = Config.parse_toml(text)?
+    parsed.changelog
+}
+
+/// Compiles a `ChangelogSectionConfig` with release-plz defaults applied.
+pub fn compile_changelog_config(
+    section: ChangelogSectionConfig
+    header_override: Option<str>
+    pr_link: Option<str>
+) -> CompiledChangelogConfig fails { ConfigError } {
+    let preprocessors: Vec<CompiledTextProcessor> = match section.commit_preprocessors {
+        .Some(list) => {
+            let acc: Vec<CompiledTextProcessor> = Vec.with_capacity<CompiledTextProcessor>(list.len())
+            for i in 0..list.len() {
+                acc.push(compile_text_processor(list[i])?)
+            }
+            move acc
+        }
+        .None => default_commit_preprocessors(pr_link)
+    }
+    let postprocessors: Vec<CompiledTextProcessor> = match section.postprocessors {
+        .Some(list) => {
+            let acc: Vec<CompiledTextProcessor> = Vec.with_capacity<CompiledTextProcessor>(list.len())
+            for i in 0..list.len() {
+                acc.push(compile_text_processor(list[i])?)
+            }
+            move acc
+        }
+        .None => []
+    }
+    let link_parsers: Vec<CompiledLinkParser> = match section.link_parsers {
+        .Some(list) => {
+            let acc: Vec<CompiledLinkParser> = Vec.with_capacity<CompiledLinkParser>(list.len())
+            for i in 0..list.len() {
+                acc.push(compile_link_parser(list[i])?)
+            }
+            move acc
+        }
+        .None => []
+    }
+    let commit_parsers: Vec<CompiledCommitParser> = match section.commit_parsers {
+        .Some(list) => {
+            let acc: Vec<CompiledCommitParser> = Vec.with_capacity<CompiledCommitParser>(list.len())
+            for i in 0..list.len() {
+                acc.push(compile_commit_parser(list[i])?)
+            }
+            move acc
+        }
+        .None => default_kac_commit_parsers()
+    }
+    let tag_pattern: Option<regex.Matcher> = compile_opt_regex(section.tag_pattern, "tag_pattern")?
+    let header: Option<str> = match section.header {
+        .Some(h) => .Some(h.clone())
+        .None => match header_override {
+            .Some(ho) => .Some(ho.clone())
+            .None => .Some(CHANGELOG_HEADER)
+        }
+    }
+    let body: str = match section.body {
+        .Some(b) => {
+            if b.is_empty() {
+                default_changelog_body()
+            } else {
+                b.clone()
+            }
+        }
+        .None => default_changelog_body()
+    }
+    CompiledChangelogConfig {
+        header: header
+        body: body
+        trim: section.trim ?? true
+        commit_preprocessors: move preprocessors
+        postprocessors: move postprocessors
+        sort_commits: section.sort_commits ?? .Newest
+        link_parsers: move link_parsers
+        commit_parsers: move commit_parsers
+        protect_breaking_commits: section.protect_breaking_commits ?? false
+        tag_pattern: move tag_pattern
+    }
+}
+
+/// Builds the default compiled changelog config with release-plz Keep-a-Changelog settings.
+pub fn default_compiled_changelog_config(
+    header_override: Option<str>
+    pr_link: Option<str>
+) -> CompiledChangelogConfig {
+    let header: str = match header_override {
+        .Some(h) => h.clone()
+        .None => CHANGELOG_HEADER
+    }
+    CompiledChangelogConfig {
+        header: .Some(header)
+        body: default_changelog_body()
+        trim: true
+        commit_preprocessors: default_commit_preprocessors(pr_link)
+        postprocessors: []
+        sort_commits: .Newest
+        link_parsers: []
+        commit_parsers: default_kac_commit_parsers()
+        protect_breaking_commits: false
+        tag_pattern: .None
+    }
+}
+
+/// Applies a precompiled regex replace-all pass, appending the result into `out`.
+pub fn apply_regex_replace_all_into(
+    matcher: regex.Matcher
+    replacement: str
+    input: str
+    mut out: std.bytes.Bytes
+) {
+    let hay: [u8] = input
+    let pos: u64 = 0
+    let guard_steps: u64 = 0
+    while pos <= hay.len() {
+        let caps_opt: Option<regex.Captures> = matcher.captures_at(input, pos)
+        let .Some(caps) = caps_opt else {
+            if pos < hay.len() {
+                out.push_bytes(hay[pos..hay.len()])
+            }
+            break
+        }
+        let .Some(whole) = caps.get(0) else {
+            if pos < hay.len() {
+                out.push_bytes(hay[pos..hay.len()])
+            }
+            break
+        }
+        if whole.lo > pos {
+            out.push_bytes(hay[pos..whole.lo])
+        }
+        regex.expand_template_into(replacement, hay, caps, mut out)
+        if whole.hi == whole.lo {
+            if whole.hi >= hay.len() {
+                break
+            }
+            let step: u64 = std.text.scalar_len(hay[whole.hi])
+            let next_pos: u64 = if whole.hi + step <= hay.len() { whole.hi + step } else { hay.len() }
+            out.push_bytes(hay[whole.hi..next_pos])
+            pos = next_pos
+        } else {
+            pos = whole.hi
+        }
+        guard_steps += 1
+        if guard_steps > hay.len() + 1 {
+            break
+        }
+    }
+}
+
+/// Applies a precompiled regex replace-all pass and returns the resulting string.
+pub fn apply_regex_replace_all(matcher: regex.Matcher, replacement: str, input: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    apply_regex_replace_all_into(matcher, replacement, input, mut out)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => input.clone()
+    }
+}
+
+/// Applies all compiled text processors sequentially to `input`.
+pub fn apply_text_processors(processors: [CompiledTextProcessor], input: str) -> str {
+    if processors.len() == 0 {
+        return input.clone()
+    }
+    let current: str = input.clone()
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len() + 32)
+    for i in 0..processors.len() {
+        match processors[i].replace {
+            .Some(repl) => {
+                scratch.clear()
+                apply_regex_replace_all_into(processors[i].pattern, repl, current, mut scratch)
+                let next_s: str = try {
+                    scratch.to_str()?
+                } catch {
+                    std.Malformed { .. } => current.clone()
+                }
+                current = move next_s
+            }
+            .None => ()
+        }
+    }
+    current
+}

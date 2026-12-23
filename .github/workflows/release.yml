@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing Git tag to release (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  release:
+    name: Verify, build CLI & publish GitHub Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Resolve release tag
+        id: meta
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::Invalid tag '$TAG' (expected vX.Y.Z)"; exit 1 ;;
+          esac
+          VER="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify package.blood version matches tag
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          for manifest in pkg/bloody_core/package.blood pkg/bloody_blood/package.blood pkg/bloody_http/package.blood pkg/bloody_host/package.blood pkg/bloody_cli/package.blood; do
+            PKG_VER=$(awk -F'"' '/^[[:space:]]*version:[[:space:]]*"/ { print $2; exit }' "$manifest")
+            if [ "$PKG_VER" != "$VER" ]; then
+              echo "::error::$manifest version '$PKG_VER' does not match tag '${{ steps.meta.outputs.tag }}'"
+              exit 1
+            fi
+            echo "Verified $manifest version == $PKG_VER"
+          done
+
+      - name: Install Clang 16+ & libcurl dev headers
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+          clang --version
+          curl-config --version
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Full release gate (check, scoped lint, release tests)
+        run: |
+          set -euo pipefail
+          blood check
+          out=$(blood lint --json \
+            pkg/bloody_core/src/ pkg/bloody_core/tests/ \
+            pkg/bloody_blood/src/ pkg/bloody_blood/tests/ \
+            pkg/bloody_http/src/ pkg/bloody_http/tests/ \
+            pkg/bloody_host/src/ pkg/bloody_host/tests/ \
+            pkg/bloody_cli/src/ pkg/bloody_cli/tests/)
+          echo "$out"
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const count = Number(data.count ?? (Array.isArray(data.findings) ? data.findings.length : 0));
+            const warnings = Number(data.warnings ?? 0);
+            const advice = Number(data.advice ?? 0);
+            if (count !== 0 || warnings !== 0 || advice !== 0) {
+              console.error(`Lint failed: count=${count} warnings=${warnings} advice=${advice}`);
+              process.exit(1);
+            }
+          ' "$out"
+          blood test --release --all-reaching
+
+      - name: Build release CLI binary, source archive & SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          mkdir -p dist
+          blood build --opt 3 pkg/bloody_cli -o dist/bloody-release
+          git archive --format=tar.gz --prefix="bloody-release-${VER}/" -o "dist/bloody-release-${VER}.tar.gz" HEAD
+          (cd dist && sha256sum "bloody-release" "bloody-release-${VER}.tar.gz" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version }}"
+          BIN="dist/bloody-release"
+          ARCHIVE="dist/bloody-release-${VER}.tar.gz"
+          SUMS="dist/SHA256SUMS.txt"
+
+          cat > dist/release-notes.md <<EOF
+          ## Install in Blood
+
+          \`\`\`sh
+          blood pkg add github:${{ github.repository }}@${TAG} --path pkg/bloody_core
+          \`\`\`
+
+          Or in \`package.blood\`:
+
+          \`\`\`blood
+          Dep {
+              name: "bloody_core"
+              source: .Git { url: "https://github.com/${{ github.repository }}", tag: "${TAG}", path: "pkg/bloody_core" }
+          }
+          \`\`\`
+
+          ## Assets
+
+          - \`bloody-release\` — optimized \`ubuntu-24.04\` CLI binary (\`blood build --opt 3 pkg/bloody_cli\`)
+          - \`bloody-release-${VER}.tar.gz\` — tagged source archive
+          - \`SHA256SUMS.txt\` — SHA-256 checksums
+
+          Verified with Blood \`v${BLOOD_VERSION}\`: \`blood check\`, scoped \`blood lint --json\` (0 findings), and full \`blood test --release --all-reaching\`.
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$BIN" "$ARCHIVE" "$SUMS" --clobber
+          else
+            gh release create "$TAG" "$BIN" "$ARCHIVE" "$SUMS" \
+              --title "BloodyRelease ${TAG}" \
+              --notes-file dist/release-notes.md \
+              --generate-notes
+          fi

@@ -1,4 +1,4 @@
-// Wave 1 stub: implemented by http-host.
+// Audited OS TLS HTTP client backed by C23 extern service (WinHTTP / NSURLSession / libcurl).
 namespace bloody_http
 
 pub fn transport_version() -> str {

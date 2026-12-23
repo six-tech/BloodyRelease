@@ -1,0 +1,156 @@
+// Parity tests proving Git.Hybrid (pkg/git + pkg/walk reads, git_cmd writes) matches Git.Cmd.
+namespace bloody_host_tests
+
+priv fn norm_path_sep(p: str) -> str {
+    p.replace("\\", "/")
+}
+
+priv fn setup_parity_repo(dir: str) -> (str, str, str) needs { bloody_core.Process, std.sys.Fs } fails { bloody_core.GitError, std.sys.IoError } {
+    let _ = bloody_host.git_in_dir(dir, ["init"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "user.name", "parity_author"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "user.email", "parity@example.com"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "commit.gpgsign", "false"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "tag.gpgsign", "false"])?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "pkg/alpha"))?
+    std.sys.write_text(std.path.join(dir, ".gitignore"), "ignored.tmp\n")?
+    std.sys.write_text(std.path.join(dir, "pkg/alpha/package.blood"), "Package { name: \"alpha\" version: \"0.1.0\" }\n")?
+    let _ = bloody_host.git_in_dir(dir, ["add", "."])?
+    let _ = bloody_host.git_in_dir(dir, ["commit", "-m", "chore: init alpha"])?
+    let c1: str = bloody_host.git_in_dir(dir, ["rev-parse", "HEAD"])?
+    let _ = bloody_host.git_in_dir(dir, ["tag", "-m", "release v0.1.0", "v0.1.0"])?
+
+    std.sys.write_text(std.path.join(dir, "pkg/alpha/package.blood"), "Package { name: \"alpha\" version: \"0.2.0\" }\n")?
+    std.sys.write_text(std.path.join(dir, "pkg/alpha/extra.blood"), "// extra\n")?
+    let _ = bloody_host.git_in_dir(dir, ["add", "."])?
+    let _ = bloody_host.git_in_dir(dir, ["commit", "-m", "feat(alpha): bump to 0.2.0"])?
+    let c2: str = bloody_host.git_in_dir(dir, ["rev-parse", "HEAD"])?
+    let _ = bloody_host.git_in_dir(dir, ["tag", "light-v0.2.0"])?
+
+    std.sys.write_text(std.path.join(dir, "README.md"), "# hybrid parity\n")?
+    let _ = bloody_host.git_in_dir(dir, ["add", "."])?
+    let _ = bloody_host.git_in_dir(dir, ["commit", "-m", "docs: add readme"])?
+    let c3: str = bloody_host.git_in_dir(dir, ["rev-parse", "HEAD"])?
+    (c1, c2, c3)
+}
+
+priv fn sort_copy(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len {
+        out.push(xs[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn snapshot_reads(repo: str, c1: str, c2: str, c3: str) -> (str, Option<str>, bool, str, Vec<str>, Option<str>, Option<str>, Option<str>, Option<str>, Vec<str>, Vec<str>, Vec<str>) needs { bloody_core.Git } fails { bloody_core.GitError } {
+    let root = norm_path_sep(bloody_core.Git.repo_root(repo)?)
+    let branch = bloody_core.Git.current_branch(repo)?
+    let clean = bloody_core.Git.is_clean(repo)?
+    let head = bloody_core.Git.head_commit(repo)?
+    let tags = sort_copy(bloody_core.Git.list_tags(repo)?.view_of())
+    let t_ann = bloody_core.Git.tag_commit(repo, "v0.1.0")?
+    let t_light = bloody_core.Git.tag_commit(repo, "light-v0.2.0")?
+    let t_miss = bloody_core.Git.tag_commit(repo, "does-not-exist")?
+    let file_ok = bloody_core.Git.file_at_ref(repo, "v0.1.0", "pkg/alpha/package.blood")?
+    let file_miss = bloody_core.Git.file_at_ref(repo, "v0.1.0", "pkg/alpha/nope.blood")?
+    let changed_all = sort_copy(bloody_core.Git.changed_files_between(repo, c1, c3, "")?.view_of())
+    let changed_pfx = sort_copy(bloody_core.Git.changed_files_between(repo, c1, c2, "pkg/alpha")?.view_of())
+    let _ = file_miss
+    let ids_all: Vec<str> = []
+    let commits = bloody_core.Git.commits_range(repo, .Some(c1.clone()), c3, [], 0u64)?
+    for i in 0..commits.len() {
+        ids_all.push(commits[i].id.clone())
+    }
+    (root, branch, clean, head, tags, t_ann, t_light, t_miss, file_ok, changed_all, changed_pfx, ids_all)
+}
+
+test "git_hybrid read parity against git_cmd" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-hybrid-read")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (c1, c2, c3) = setup_parity_repo(dir.path())?
+
+        let cmd_snap = provide { bloody_host.Git.Cmd } { snapshot_reads(dir.path(), c1, c2, c3)? }
+        let hyb_snap = provide { bloody_host.Git.Hybrid } { snapshot_reads(dir.path(), c1, c2, c3)? }
+
+        assert hyb_snap.0 == cmd_snap.0
+        assert hyb_snap.1 == cmd_snap.1
+        assert hyb_snap.2 == true
+        assert hyb_snap.2 == cmd_snap.2
+        assert hyb_snap.3 == cmd_snap.3
+        assert hyb_snap.4 == ["light-v0.2.0", "v0.1.0"]
+        assert hyb_snap.4 == cmd_snap.4
+        assert hyb_snap.5 == .Some(c1.clone())
+        assert hyb_snap.5 == cmd_snap.5
+        assert hyb_snap.6 == .Some(c2.clone())
+        assert hyb_snap.6 == cmd_snap.6
+        assert hyb_snap.7 == .None
+        assert hyb_snap.8 == cmd_snap.8
+        assert hyb_snap.9 == cmd_snap.9
+        assert hyb_snap.10 == cmd_snap.10
+        assert hyb_snap.11.len() == 2u64
+        assert hyb_snap.11 == cmd_snap.11
+        // Ignored file does not make repo dirty; unignored file does; walk respects .gitignore.
+        std.sys.write_text(dir.join("ignored.tmp")?, "skip me")?
+        let walk_files = sort_copy(bloody_host.list_unignored_files(dir.path()).view_of())
+        let has_ignored: bool = for i in 0..walk_files.len() {
+            if walk_files[i].contains("ignored.tmp") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert(!has_ignored)
+        let clean_with_ignored = provide { bloody_host.Git.Hybrid } { bloody_core.Git.is_clean(dir.path())? }
+        assert(clean_with_ignored)
+
+        std.sys.write_text(dir.join("dirty.blood")?, "untracked")?
+        let clean_with_dirty = provide { bloody_host.Git.Hybrid } { bloody_core.Git.is_clean(dir.path())? }
+        assert(!clean_with_dirty)
+        let cmd_dirty = provide { bloody_host.Git.Cmd } { bloody_core.Git.is_clean(dir.path())? }
+        assert clean_with_dirty == cmd_dirty
+        // Missing file at ref returns None on both.
+        let hyb_miss = provide { bloody_host.Git.Hybrid } { bloody_core.Git.file_at_ref(dir.path(), "v0.1.0", "nope.blood")? }
+        let cmd_miss = provide { bloody_host.Git.Cmd } { bloody_core.Git.file_at_ref(dir.path(), "v0.1.0", "nope.blood")? }
+        assert hyb_miss == .None
+        assert hyb_miss == cmd_miss
+    }
+    }
+}
+
+test "git_hybrid writes tags worktrees and local bare push" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env), bloody_host.Git.Hybrid } {
+        let dir = std.r#test.TempDir.with_prefix("br-hybrid-write")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let bare = std.r#test.TempDir.with_prefix("br-hybrid-bare")?
+        defer std.r#test.TempDir.close_quiet(move bare)
+        let wt = std.r#test.TempDir.with_prefix("br-hybrid-wt")?
+        defer std.r#test.TempDir.close_quiet(move wt)
+        let _ = bloody_host.git_in_dir(bare.path(), ["init", "--bare"])?
+        let _ = setup_parity_repo(dir.path())?
+        let _ = bloody_host.git_in_dir(dir.path(), ["remote", "add", "origin", bare.path()])?
+
+        bloody_core.Git.checkout_branch(dir.path(), "release-test", true)?
+        assert bloody_core.Git.current_branch(dir.path())? == .Some("release-test")
+        std.sys.write_text(dir.join("release.txt")?, "v0.3.0")?
+        let new_sha = bloody_core.Git.add_all_and_commit(dir.path(), "chore: release 0.3.0")?
+        bloody_core.Git.create_tag(dir.path(), "v0.3.0", .Some("tag 0.3.0"))?
+        assert bloody_core.Git.tag_commit(dir.path(), "v0.3.0")? == .Some(new_sha.clone())
+        bloody_core.Git.push(dir.path(), "origin", "refs/tags/v0.3.0", false)?
+        assert bloody_core.Git.remote_url(dir.path(), "origin")? == bare.path()
+        // Verify pushed tag landed in bare remote.
+        let bare_tags = bloody_host.git_in_dir(bare.path(), ["tag", "--list"])?
+        assert(bare_tags.contains("v0.3.0"))
+
+        // Worktree add and remove cleanly.
+        let wt_sub = wt.join("checkout")?
+        bloody_core.Git.add_worktree(dir.path(), wt_sub, "v0.1.0")?
+        assert(std.sys.Fs.exists(std.path.join(wt_sub, "pkg/alpha/package.blood"))?)
+        bloody_core.Git.remove_worktree(dir.path(), wt_sub)?
+    }
+    }
+}

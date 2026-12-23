@@ -1,0 +1,357 @@
+// Single-package and workspace discovery over service Fs into dense WorkspaceGraph.
+namespace bloody_blood
+
+pub fn norm_rel_path(raw: str) -> str {
+    let replaced: str = raw.replace("\\", "/")
+    let norm: str = std.path.normalize_in(.Posix, replaced)
+    if norm.is_empty() {
+        "."
+    } else if norm.len() > 1 && norm.ends_with("/") {
+        let trimmed: view str = norm[0..norm.len() - 1]
+        trimmed.to_owned()
+    } else {
+        norm
+    }
+}
+
+pub fn join_norm_path(base: str, child: str) -> str {
+    let b: str = norm_rel_path(base)
+    let c: str = norm_rel_path(child)
+    if b == "." || b.is_empty() {
+        c
+    } else if c == "." || c.is_empty() {
+        b
+    } else {
+        norm_rel_path("${b}/${c}")
+    }
+}
+
+pub fn manifest_dir(manifest_path: str) -> str {
+    let norm: str = norm_rel_path(manifest_path)
+    match std.path.parent_view_in(.Posix, norm) {
+        .Some(p) => {
+            if p.is_empty() {
+                "."
+            } else {
+                p.to_owned()
+            }
+        }
+        .None => "."
+    }
+}
+
+pub fn package_path(pkg: bloody_core.PackageSpec) -> str {
+    pkg.root_dir.clone()
+}
+
+pub fn path_file_name(path: str) -> str {
+    let norm: str = norm_rel_path(path)
+    match std.path.file_name_view_in(.Posix, norm) {
+        .Some(name) => name.to_owned()
+        .None => norm
+    }
+}
+
+priv fn is_skipped_walk_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "target" || name == "node_modules"
+}
+
+pub fn sort_strings_lex(mut xs: Vec<str>) {
+    for i in 1..xs.len() {
+        let key: str = xs[i].clone()
+        let j: u64 = loop (k: u64 = i) {
+            if k == 0 {
+                break 0
+            }
+            if xs[k - 1] <= key {
+                break k
+            }
+            let prev: str = xs[k - 1].clone()
+            let _ = std.mem.replace(mut xs[k], prev)
+            continue(k - 1)
+        }
+        let _ = std.mem.replace(mut xs[j], key)
+    }
+}
+
+priv fn collect_recursive_manifests(dir: str, mut out: Vec<str>, mut seen: Set<str>) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let entries: Vec<str> = bloody_core.Fs.list_dir(dir) catch {
+        err => fail .Io { message: "failed to list directory '${dir}': $err" }
+    }
+    sort_strings_lex(mut entries)
+    let pkg_manifest: str = join_norm_path(dir, "package.blood")
+    if bloody_core.Fs.exists(pkg_manifest) && !bloody_core.Fs.is_dir(pkg_manifest) {
+        if seen.insert(pkg_manifest.clone()) {
+            out.push(pkg_manifest)
+        }
+    }
+    for i in 0..entries.len() {
+        let name_owned: str = entries[i].clone()
+        if is_skipped_walk_dir(name_owned) {
+            continue
+        }
+        let child: str = join_norm_path(dir, name_owned)
+        if bloody_core.Fs.is_dir(child) {
+            collect_recursive_manifests(child, mut out, mut seen)?
+        }
+    }
+}
+
+priv fn expand_member_pattern(
+    ws_root: str
+    pattern: str
+    mut out: Vec<str>
+    mut seen: Set<str>
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let norm_pat: str = norm_rel_path(pattern)
+    if norm_pat.ends_with("/**") {
+        let prefix_len: u64 = norm_pat.len() - 3
+        let prefix_v: view str = norm_pat[0..prefix_len]
+        let base_dir: str = if prefix_v.is_empty() {
+            ws_root.clone()
+        } else {
+            join_norm_path(ws_root, prefix_v.to_owned())
+        }
+        if !bloody_core.Fs.is_dir(base_dir) {
+            return
+        }
+        collect_recursive_manifests(base_dir, mut out, mut seen)?
+        return
+    }
+    if norm_pat.ends_with("/*") {
+        let prefix_len: u64 = norm_pat.len() - 2
+        let prefix_v: view str = norm_pat[0..prefix_len]
+        let base_dir: str = if prefix_v.is_empty() {
+            ws_root.clone()
+        } else {
+            join_norm_path(ws_root, prefix_v.to_owned())
+        }
+        if !bloody_core.Fs.is_dir(base_dir) {
+            return
+        }
+        let entries: Vec<str> = bloody_core.Fs.list_dir(base_dir) catch {
+            err => fail .Io { message: "failed to list directory '${base_dir}': $err" }
+        }
+        sort_strings_lex(mut entries)
+        for i in 0..entries.len() {
+            let name_owned: str = entries[i].clone()
+            if is_skipped_walk_dir(name_owned) {
+                continue
+            }
+            let child_dir: str = join_norm_path(base_dir, name_owned)
+            if bloody_core.Fs.is_dir(child_dir) {
+                let candidate: str = join_norm_path(child_dir, "package.blood")
+                if bloody_core.Fs.exists(candidate) && !bloody_core.Fs.is_dir(candidate) {
+                    if seen.insert(candidate.clone()) {
+                        out.push(candidate)
+                    }
+                }
+            }
+        }
+        return
+    }
+    let member_dir: str = join_norm_path(ws_root, norm_pat)
+    let candidate: str = if norm_pat.ends_with("package.blood") {
+        member_dir
+    } else {
+        join_norm_path(member_dir, "package.blood")
+    }
+    if !bloody_core.Fs.exists(candidate) || bloody_core.Fs.is_dir(candidate) {
+        fail .Manifest { path: candidate, message: "workspace member manifest not found" }
+    }
+    if seen.insert(candidate.clone()) {
+        out.push(candidate)
+    }
+}
+
+priv fn git_path_matches_member(git_path_opt: Option<StringField>, pkg_root: str) -> bool {
+    match git_path_opt {
+        .None => true
+        .Some(pf) => {
+            let want: str = norm_rel_path(pf.value)
+            let have: str = norm_rel_path(pkg_root)
+            have == want || have.ends_with("/${want}")
+        }
+    }
+}
+
+priv fn add_edge_if_member(
+    from_id: bloody_core.PackageId
+    dep: view ParsedDep
+    pkg_root: str
+    name_to_id: Map<str, bloody_core.PackageId>
+    manifest_to_id: Map<str, bloody_core.PackageId>
+    packages: [bloody_core.PackageSpec]
+    mut edges: Vec<bloody_core.DepEdge>
+) {
+    match dep.source {
+        .Blood => ()
+        .Workspace => {
+            match name_to_id.lookup(dep.name.value) {
+                .Some(to_id) => {
+                    if to_id.raw != from_id.raw {
+                        edges.push(bloody_core.DepEdge {
+                            from: from_id
+                            to: to_id
+                            kind: .Workspace
+                            is_dev: dep.is_test_dep
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+        .Path { path } => {
+            let dep_manifest: str = join_norm_path(join_norm_path(pkg_root, path.value), "package.blood")
+            let target_opt: Option<bloody_core.PackageId> = match manifest_to_id.lookup(dep_manifest) {
+                .Some(id) => .Some(id)
+                .None => name_to_id.lookup(dep.name.value)
+            }
+            match target_opt {
+                .Some(to_id) => {
+                    if to_id.raw != from_id.raw {
+                        edges.push(bloody_core.DepEdge {
+                            from: from_id
+                            to: to_id
+                            kind: .Path
+                            is_dev: dep.is_test_dep
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+        .Git { path, .. } => {
+            match name_to_id.lookup(dep.name.value) {
+                .Some(to_id) => {
+                    let target_root: str = packages[to_id.raw.to_u64()].root_dir.clone()
+                    if to_id.raw != from_id.raw && git_path_matches_member(path, target_root) {
+                        edges.push(bloody_core.DepEdge {
+                            from: from_id
+                            to: to_id
+                            kind: .Git
+                            is_dev: dep.is_test_dep
+                        })
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+}
+
+priv fn build_graph_from_manifests(
+    root_dir: str
+    ws_manifest_path: str
+    ws_version: Option<str>
+    mut member_paths: Vec<str>
+) -> bloody_core.WorkspaceGraph needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    sort_strings_lex(mut member_paths)
+    let parsed_list: Vec<ParsedPackage> = Vec.with_capacity<ParsedPackage>(member_paths.len())
+    let packages: Vec<bloody_core.PackageSpec> = Vec.with_capacity<bloody_core.PackageSpec>(member_paths.len())
+    let name_to_id: Map<str, bloody_core.PackageId> = Map.new()
+    let manifest_to_id: Map<str, bloody_core.PackageId> = Map.new()
+
+    for i in 0..member_paths.len() {
+        let mp: str = member_paths[i].clone()
+        let text: str = bloody_core.Fs.read_text(mp) catch {
+            err => fail .Io { message: "failed to read manifest '${mp}': $err" }
+        }
+        let parsed: ParsedPackage = parse_package_manifest(text) catch {
+            err => fail .Manifest { path: mp, message: err.message }
+        }
+        if name_to_id.contains(parsed.name.value) {
+            fail .Manifest { path: mp, message: "duplicate workspace package name '${parsed.name.value}'" }
+        }
+        let id: bloody_core.PackageId = bloody_core.PackageId { raw: i.to_u32() }
+        let inherited: bool = parsed.version_is_inherited()
+        let resolved_version: str = if inherited {
+            match ws_version {
+                .Some(ref_v) => ref_v.clone()
+                .None => "0.1.0"
+            }
+        } else {
+            parsed.version_or_default()
+        }
+        let pkg_caps: Vec<str> = match parsed.caps {
+            .Some(cs) => cs.clone()
+            .None => []
+        }
+        let has_entry: bool = parsed.entry.is_some()
+        let pkg_root: str = manifest_dir(mp)
+        name_to_id.insert(parsed.name.value.clone(), id)
+        manifest_to_id.insert(norm_rel_path(mp), id)
+        packages.push(bloody_core.PackageSpec {
+            id: id
+            name: parsed.name.value.clone()
+            version: resolved_version
+            manifest_path: norm_rel_path(mp)
+            root_dir: pkg_root
+            version_inherited: inherited
+            has_entry: has_entry
+            is_lib: !has_entry
+            caps: move pkg_caps
+        })
+        parsed_list.push(move parsed)
+    }
+
+    let edges: Vec<bloody_core.DepEdge> = []
+    for i in 0..parsed_list.len() {
+        let from_id: bloody_core.PackageId = bloody_core.PackageId { raw: i.to_u32() }
+        let pkg_root: str = packages[i].root_dir.clone()
+        for j in 0..parsed_list[i].deps.len() {
+            add_edge_if_member(from_id, parsed_list[i].deps[j], pkg_root, name_to_id, manifest_to_id, packages.view_of(), mut edges)
+        }
+        for j in 0..parsed_list[i].test_deps.len() {
+            add_edge_if_member(from_id, parsed_list[i].test_deps[j], pkg_root, name_to_id, manifest_to_id, packages.view_of(), mut edges)
+        }
+    }
+
+    bloody_core.WorkspaceGraph.new(
+        norm_rel_path(root_dir)
+        norm_rel_path(ws_manifest_path)
+        ws_version
+        move packages
+        move edges
+    )
+}
+
+/// Discovers a single package.blood or workspace.blood (or directory containing one) via service Fs.
+pub fn discover_workspace(manifest_path: str) -> bloody_core.WorkspaceGraph needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let norm: str = norm_rel_path(manifest_path)
+    let resolved_manifest: str = if bloody_core.Fs.is_dir(norm) {
+        let ws_cand: str = join_norm_path(norm, "workspace.blood")
+        let pkg_cand: str = join_norm_path(norm, "package.blood")
+        if bloody_core.Fs.exists(ws_cand) && !bloody_core.Fs.is_dir(ws_cand) {
+            ws_cand
+        } else if bloody_core.Fs.exists(pkg_cand) && !bloody_core.Fs.is_dir(pkg_cand) {
+            pkg_cand
+        } else {
+            fail .Manifest { path: norm, message: "no workspace.blood or package.blood found" }
+        }
+    } else {
+        norm
+    }
+    let root_dir: str = manifest_dir(resolved_manifest)
+    let text: str = bloody_core.Fs.read_text(resolved_manifest) catch {
+        err => fail .Io { message: "failed to read manifest '${resolved_manifest}': $err" }
+    }
+    if path_file_name(resolved_manifest) == "workspace.blood" {
+        let ws: ParsedWorkspace = parse_workspace_manifest(text) catch {
+            err => fail .Manifest { path: resolved_manifest, message: err.message }
+        }
+        let member_paths: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for i in 0..ws.members.len() {
+            expand_member_pattern(root_dir, ws.members[i].value, mut member_paths, mut seen)?
+        }
+        let ws_version: Option<str> = match ws.version {
+            .Some(sf) => .Some(sf.value)
+            .None => .None
+        }
+        build_graph_from_manifests(root_dir, resolved_manifest, ws_version, mut member_paths)?
+    } else {
+        let members: Vec<str> = [resolved_manifest.clone()]
+        build_graph_from_manifests(root_dir, resolved_manifest, .None, mut members)?
+    }
+}

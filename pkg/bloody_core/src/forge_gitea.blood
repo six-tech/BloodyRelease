@@ -1,0 +1,306 @@
+// Pure `caps: []` Gitea REST protocol codec implementing `service Forge` over `service Http`.
+namespace bloody_core
+
+pub struct GiteaClient {
+    pub owner: str
+    pub repo: str
+    pub base_url: str
+    pub token: SecretToken
+}
+
+pub fn GiteaClient.from_repo_url(url: RepoUrl, move token: SecretToken) -> GiteaClient fails { ForgeError } {
+    if url.scheme != "http" && url.scheme != "https" {
+        fail .Protocol { message: "invalid scheme for gitea url '${url.scheme}', only `http` and `https` are supported" }
+    }
+    let api_url: str = url.gitea_api_url()
+    GiteaClient {
+        owner: url.owner.clone()
+        repo: url.name.clone()
+        base_url: api_url
+        token: move token
+    }
+}
+
+pub fn GiteaClient.with_base_url(move client: GiteaClient, base_url: str) -> GiteaClient {
+    let normalized: str = if base_url.ends_with("/") { base_url.clone() } else { "${base_url}/" }
+    GiteaClient {
+        owner: move client.owner
+        repo: move client.repo
+        base_url: normalized
+        token: move client.token
+    }
+}
+
+priv fn gt_repo_url(client: GiteaClient) -> str {
+    "${client.base_url}repos/${client.owner}/${client.repo}"
+}
+
+priv fn gt_headers(client: GiteaClient) -> Vec<HttpHeader> {
+    let tok: view str = client.token.expose_str()
+    [
+        HttpHeader { name: "Authorization", value: "token ${tok}" }
+        HttpHeader { name: "Content-Type", value: "application/json" }
+        HttpHeader { name: "User-Agent", value: "bloody-release/0.1.0" }
+    ]
+}
+
+priv fn gt_request(
+    client: GiteaClient
+    method: HttpMethod
+    url: str
+    body_text: str
+) -> HttpRequest {
+    HttpRequest {
+        method: method
+        url: url.clone()
+        headers: gt_headers(client)
+        body: std.bytes.of_str(body_text)
+        timeout_ms: 30000
+    }
+}
+
+priv struct GiteaLabel {
+    id: u64
+    name: str
+}
+
+priv fn parse_gitea_labels_json(body: str) -> Vec<GiteaLabel> fails { ForgeError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let out: Vec<GiteaLabel> = []
+    try {
+        while cur.next_elem()? is .Some(elem) {
+            let id: u64 = elem.field("id")?.as_u64()?
+            let name: str = elem.field("name")?.as_str()?
+            out.push(GiteaLabel { id: id, name: name })
+        }
+    } catch {
+        err => fail .Protocol { message: "failed to parse Gitea labels JSON: $err" }
+    }
+    out
+}
+
+priv fn gt_opened_prs(client: GiteaClient, branch_prefix: str) -> Vec<PullRequest> needs { Http } fails { ForgeError } {
+    let page: u64 = 1
+    let page_size: u64 = 30
+    let out: Vec<PullRequest> = []
+    loop {
+        let url: str = "${gt_repo_url(client)}/pulls?state=open&page=${page}&limit=${page_size}"
+        let resp: HttpResponse = successful_status(forge_http_send(gt_request(client, .Get, url, ""))?)?
+        let page_prs: Vec<PullRequest> = parse_github_prs_json(response_body_text(resp)?)?
+        let count: u64 = page_prs.len()
+        for i in 0..count {
+            if page_prs[i].branch.starts_with(branch_prefix) {
+                out.push(page_prs[i].clone())
+            }
+        }
+        if count < page_size {
+            break
+        }
+        page += 1
+    }
+    out
+}
+
+priv fn gt_associated_prs(client: GiteaClient, commit_sha: str) -> Vec<PullRequest> needs { Http } fails { ForgeError } {
+    let url: str = "${gt_repo_url(client)}/commits/${commit_sha}/pull"
+    let resp: HttpResponse = forge_http_send(gt_request(client, .Get, url, ""))?
+    if resp.status == 404 {
+        return []
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    let single: PullRequest = parse_github_pr_json(response_body_text(ok_resp)?)?
+    let out: Vec<PullRequest> = []
+    out.push(move single)
+    out
+}
+
+priv fn gt_create_repo_label(client: GiteaClient, label: str) -> u64 needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "name", label.trim(), false)
+    json_push_str_field(mut buf, "color", "#FFFFFF", true)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gt_repo_url(client)}/labels"
+    let resp: HttpResponse = successful_status(forge_http_send(gt_request(client, .Post, url, payload))?)?
+    let body: str = response_body_text(resp)?
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        cur.field("id")?.as_u64()?
+    } catch {
+        err => fail .Protocol { message: "failed to extract id from created label '${label}': $err" }
+    }
+}
+
+priv fn gt_add_labels(client: GiteaClient, number: u64, labels: [str]) -> () needs { Http } fails { ForgeError } {
+    if labels.len() == 0 {
+        return ()
+    }
+    validate_labels(labels)?
+    let repo_labels_url: str = "${gt_repo_url(client)}/labels"
+    let labels_resp: HttpResponse = successful_status(forge_http_send(gt_request(client, .Get, repo_labels_url, ""))?)?
+    let existing: Vec<GiteaLabel> = parse_gitea_labels_json(response_body_text(labels_resp)?)?
+
+    let pr_url: str = "${gt_repo_url(client)}/pulls/${number}"
+    let pr_resp: HttpResponse = successful_status(forge_http_send(gt_request(client, .Get, pr_url, ""))?)?
+    let pr_info: PullRequest = parse_github_pr_json(response_body_text(pr_resp)?)?
+
+    let to_create: Vec<str> = []
+    let label_ids: Vec<u64> = []
+    for i in 0..labels.len() {
+        let want: str = labels[i]
+        let found_id: Option<u64> = .None
+        for j in 0..existing.len() {
+            if existing[j].name == want {
+                found_id = .Some(existing[j].id)
+                break
+            }
+        }
+        match found_id {
+            .Some(id) => {
+                if !pr_info.labels.contains(want) {
+                    label_ids.push(id)
+                }
+            }
+            .None => {
+                if !to_create.contains(want) {
+                    to_create.push(want.clone())
+                }
+            }
+        }
+    }
+    for i in 0..to_create.len() {
+        label_ids.push(gt_create_repo_label(client, to_create[i])?)
+    }
+    if label_ids.is_empty() {
+        return ()
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    buf.push_str("{\"labels\":[")
+    for i in 0..label_ids.len() {
+        if i > 0 {
+            buf.push_byte(',')
+        }
+        buf.push_u64(label_ids[i])
+    }
+    buf.push_str("]}")
+    let payload: str = bytes_to_str(buf)?
+    let post_url: str = "${gt_repo_url(client)}/issues/${number}/labels"
+    let _ = successful_status(forge_http_send(gt_request(client, .Post, post_url, payload))?)?
+}
+
+priv fn gt_open_pr(client: GiteaClient, req: NewPrRequest) -> PullRequest needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "title", req.title, false)
+    json_push_str_field(mut buf, "body", req.body, true)
+    json_push_str_field(mut buf, "base", req.base_branch, true)
+    json_push_str_field(mut buf, "head", req.head_branch, true)
+    json_push_bool_field(mut buf, "draft", req.draft, .Next)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gt_repo_url(client)}/pulls"
+    let resp: HttpResponse = successful_status(forge_http_send(gt_request(client, .Post, url, payload))?)?
+    let pr: PullRequest = parse_github_pr_json(response_body_text(resp)?)?
+    gt_add_labels(client, pr.number, req.labels.view_of())?
+    pr
+}
+
+priv fn gt_update_pr(client: GiteaClient, number: u64, title: str, body: str) -> PullRequest needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "title", title, false)
+    json_push_str_field(mut buf, "body", body, true)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gt_repo_url(client)}/pulls/${number}"
+    let resp: HttpResponse = successful_status(forge_http_send(gt_request(client, .Patch, url, payload))?)?
+    parse_github_pr_json(response_body_text(resp)?)?
+}
+
+priv fn gt_close_pr(client: GiteaClient, number: u64) -> () needs { Http } fails { ForgeError } {
+    let url: str = "${gt_repo_url(client)}/pulls/${number}"
+    let _ = successful_status(forge_http_send(gt_request(client, .Patch, url, "{\"state\":\"closed\"}"))?)?
+}
+
+priv fn gt_create_release(client: GiteaClient, req: NewReleaseRequest) -> GitRelease needs { Http } fails { ForgeError } {
+    if req.generate_release_notes {
+        fail .Unsupported { message: "The `git_release_generate_notes` option is only supported by GitHub" }
+    }
+    if req.make_latest.is_some() {
+        fail .Unsupported { message: "Gitea does not support the `git_release_latest` option" }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "tag_name", req.tag_name, false)
+    json_push_str_field(mut buf, "name", req.name, true)
+    json_push_str_field(mut buf, "body", req.body, true)
+    json_push_bool_field(mut buf, "draft", req.draft, .Next)
+    json_push_bool_field(mut buf, "prerelease", req.prerelease, .Next)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gt_repo_url(client)}/releases"
+    let resp: HttpResponse = forge_http_send(gt_request(client, .Post, url, payload))?
+    if resp.status == 403 {
+        let body: str = response_body_text(resp)?
+        fail .Http {
+            status: 403
+            message: "Make sure your token has sufficient permissions.\nResponse body:\n${body}"
+        }
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    parse_release_response_json(response_body_text(ok_resp)?, req.tag_name, ReleaseFlags { draft: req.draft, prerelease: req.prerelease })?
+}
+
+priv fn gt_commit_author_login(client: GiteaClient, commit_sha: str) -> Option<str> needs { Http } fails { ForgeError } {
+    let url: str = "${gt_repo_url(client)}/git/commits/${commit_sha}"
+    let resp: HttpResponse = forge_http_send(gt_request(client, .Get, url, ""))?
+    if resp.status == 404 || resp.status == 422 {
+        return .None
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    let body: str = response_body_text(ok_resp)?
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        match cur.opt_field("author")? {
+            .Some(author) => author.opt_str("login")?
+            .None => .None
+        }
+    } catch {
+        err => fail .Protocol { message: "can't parse Gitea commit JSON: $err" }
+    }
+}
+
+pub layer Forge.Gitea(move client: GiteaClient): Forge needs { Http } {
+    fn forge_kind() -> ForgeKind {
+        .Gitea
+    }
+    fn opened_prs(branch_prefix: str) -> Vec<PullRequest> fails { ForgeError } {
+        gt_opened_prs(client, branch_prefix)?
+    }
+    fn associated_prs(commit_sha: str) -> Vec<PullRequest> fails { ForgeError } {
+        gt_associated_prs(client, commit_sha)?
+    }
+    fn open_pr(req: NewPrRequest) -> PullRequest fails { ForgeError } {
+        gt_open_pr(client, req)?
+    }
+    fn update_pr(number: u64, title: str, body: str) -> PullRequest fails { ForgeError } {
+        gt_update_pr(client, number, title, body)?
+    }
+    fn close_pr(number: u64) -> () fails { ForgeError } {
+        gt_close_pr(client, number)?
+    }
+    fn add_labels(number: u64, labels: [str]) -> () fails { ForgeError } {
+        gt_add_labels(client, number, labels)?
+    }
+    fn create_commit_on_branch(req: VerifiedCommitRequest) -> str fails { ForgeError } {
+        let _ = req
+        fail .Unsupported { message: "create_commit_on_branch is only supported by GitHub" }
+    }
+    fn create_release(req: NewReleaseRequest) -> GitRelease fails { ForgeError } {
+        gt_create_release(client, req)?
+    }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { ForgeError } {
+        gt_commit_author_login(client, commit_sha)?
+    }
+}

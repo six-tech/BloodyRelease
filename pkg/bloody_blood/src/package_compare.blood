@@ -1,0 +1,225 @@
+// Blood package file listing, byte comparison, README comparison, and git-ref diffing.
+namespace bloody_blood
+
+pub fn is_generated_package_file(rel_path: str) -> bool {
+    let norm: str = norm_rel_path(rel_path)
+    let name: str = path_file_name(norm)
+    if name == "package.lock"
+        || name == "package.blood.orig"
+        || name == ".blood_vcs_info.json"
+        || name == ".blood-ok"
+    {
+        return true
+    }
+    norm == ".git"
+        || norm.starts_with(".git/")
+        || norm.contains("/.git/")
+        || norm == ".blood"
+        || norm.starts_with(".blood/")
+        || norm.contains("/.blood/")
+        || norm == "target"
+        || norm.starts_with("target/")
+        || norm.contains("/target/")
+}
+
+priv fn list_filtered_recursive(
+    root_dir: str
+    rel_dir: str
+    rules: GitIgnoreRules
+    mut out: Vec<str>
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let cur: str = if rel_dir == "." { root_dir.clone() } else { join_norm_path(root_dir, rel_dir) }
+    let local_rules: GitIgnoreRules = GitIgnoreRules { rules: rules.rules.clone() }
+    let gi_path: str = join_norm_path(cur, ".gitignore")
+    if bloody_core.Fs.exists(gi_path) && !bloody_core.Fs.is_dir(gi_path) {
+        let gi_opt: Option<str> = try {
+            .Some(bloody_core.Fs.read_text(gi_path)?)
+        } catch {
+            bloody_core.FsError.NotFound { .. } => .None
+            err => fail .Io { message: "failed to read '${gi_path}': $err" }
+        }
+        match gi_opt {
+            .Some(text) => local_rules.add_file(rel_dir, text)
+            .None => ()
+        }
+    }
+    let entries: Vec<str> = bloody_core.Fs.list_dir(cur) catch {
+        err => fail .Io { message: "failed to list '${cur}': $err" }
+    }
+    sort_strings_lex(mut entries)
+    for i in 0..entries.len() {
+        let name: str = entries[i].clone()
+        let child_rel: str = if rel_dir == "." { name.clone() } else { join_norm_path(rel_dir, name) }
+        if is_generated_package_file(child_rel) {
+            continue
+        }
+        let child_abs: str = join_norm_path(cur, name)
+        if bloody_core.Fs.is_dir(child_abs) {
+            if local_rules.is_ignored(child_rel, true) {
+                continue
+            }
+            list_filtered_recursive(root_dir, child_rel, local_rules, mut out)?
+        } else {
+            if local_rules.is_ignored(child_rel, false) {
+                continue
+            }
+            out.push(child_rel)
+        }
+    }
+}
+
+/// Lists comparable packaged Blood files under `package_dir`, sorted canonically.
+/// Always excludes `.git/`, `.blood/`, `target/`, `package.lock`, and packaging markers.
+pub fn list_packaged_files(package_dir: str) -> Vec<str> needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let norm: str = norm_rel_path(package_dir)
+    if !bloody_core.Fs.is_dir(norm) {
+        fail .Io { message: "package directory not found: '${norm}'" }
+    }
+    let out: Vec<str> = []
+    let rules: GitIgnoreRules = GitIgnoreRules.new()
+    list_filtered_recursive(norm, ".", rules, mut out)?
+    sort_strings_lex(mut out)
+    out
+}
+
+/// Compares two files byte-for-byte via service Fs, reporting missing files as BackendError.Io.
+pub fn are_files_equal(first: str, second: str) -> bool needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let a: Vec<u8> = bloody_core.Fs.read_bytes(first) catch {
+        err => fail .Io { message: "failed to read '${first}': $err" }
+    }
+    let b: Vec<u8> = bloody_core.Fs.read_bytes(second) catch {
+        err => fail .Io { message: "failed to read '${second}': $err" }
+    }
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_lists_equal(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Compares two package trees (manifest, file list, and raw file contents), ignoring generated metadata.
+pub fn are_packages_equal(
+    local_package: str
+    released_package: str
+) -> bool needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let loc_manifest: str = join_norm_path(local_package, "package.blood")
+    let rel_manifest: str = join_norm_path(released_package, "package.blood")
+    if !bloody_core.Fs.exists(loc_manifest) || !bloody_core.Fs.exists(rel_manifest) {
+        return false
+    }
+    if !are_files_equal(loc_manifest, rel_manifest)? {
+        return false
+    }
+    let loc_files: Vec<str> = list_packaged_files(local_package)?
+    let rel_files: Vec<str> = list_packaged_files(released_package)?
+    if !str_lists_equal(loc_files.view_of(), rel_files.view_of()) {
+        return false
+    }
+    for i in 0..loc_files.len() {
+        let rel: view str = loc_files[i]
+        if rel == "package.blood" {
+            continue
+        }
+        let p_loc: str = join_norm_path(local_package, rel.to_owned())
+        let p_rel: str = join_norm_path(released_package, rel.to_owned())
+        if !are_files_equal(p_loc, p_rel)? {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_readme_in(dir: str) -> Option<str> needs { bloody_core.Fs } {
+    let candidates: Vec<str> = ["README.md", "README.txt", "README", "readme.md"]
+    for i in 0..candidates.len() {
+        let cand: str = join_norm_path(dir, candidates[i])
+        if bloody_core.Fs.exists(cand) && !bloody_core.Fs.is_dir(cand) {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Checks whether a package's README differs from the released baseline package directory.
+pub fn is_readme_updated(
+    local_package: str
+    released_package: str
+    readme_override: Option<str>
+) -> bool needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let loc_readme: Option<str> = match readme_override {
+        .Some(ov) => {
+            if bloody_core.Fs.exists(ov) && !bloody_core.Fs.is_dir(ov) {
+                .Some(ov.clone())
+            } else {
+                .None
+            }
+        }
+        .None => find_readme_in(local_package)
+    }
+    let rel_readme: Option<str> = find_readme_in(released_package)
+    match (loc_readme, rel_readme) {
+        (.None, .None) => false
+        (.Some(_), .None) => true
+        (.None, .Some(_)) => true
+        (.Some(lp), .Some(rp)) => !are_files_equal(lp, rp)?
+    }
+}
+
+priv fn pkg_rel_prefix(repo: str, pkg_root: str) -> str {
+    let norm_repo: str = norm_rel_path(repo)
+    let norm_pkg: str = norm_rel_path(pkg_root)
+    if norm_pkg == norm_repo || norm_pkg == "." || norm_pkg.is_empty() {
+        ""
+    } else if norm_repo != "." && norm_pkg.starts_with("${norm_repo}/") {
+        let rest: view str = norm_pkg[norm_repo.len() + 1..norm_pkg.len()]
+        rest.to_owned()
+    } else {
+        norm_pkg
+    }
+}
+
+/// Diffs packaged Blood source/manifest files for `pkg` between `baseline_ref` and HEAD via Git.
+pub fn diff_package_against_ref(
+    repo: str
+    pkg: bloody_core.PackageSpec
+    baseline_ref: Option<str>
+) -> bloody_core.PackageDiff needs { bloody_core.Git } fails { bloody_core.BackendError } {
+    let .Some(ref_name) = baseline_ref else {
+        return bloody_core.PackageDiff.new(true, .None, .Untagged)
+    }
+    let prefix: str = pkg_rel_prefix(repo, pkg.root_dir)
+    let changed: Vec<str> = bloody_core.Git.changed_files_between(repo, ref_name, "HEAD", prefix) catch {
+        err => fail .Io { message: "failed to diff '${pkg.name}' against '${ref_name}': $err" }
+    }
+    let any_relevant: bool = for i in 0..changed.len() {
+        let rel: str = norm_rel_path(changed[i])
+        let local_rel: str = if !prefix.is_empty() && rel.starts_with("${prefix}/") {
+            let v: view str = rel[prefix.len() + 1..rel.len()]
+            v.to_owned()
+        } else {
+            rel
+        }
+        if !is_generated_package_file(local_rel) {
+            break true
+        }
+    } else {
+        false
+    }
+    bloody_core.PackageDiff.new(any_relevant, .Some(ref_name.clone()), .Tagged)
+}

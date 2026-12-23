@@ -1,0 +1,182 @@
+// Unit tests for template.blood (REQ-05).
+// Ports all 8 upstream tera.rs tests plus flat-AST control flow, filters, trimming, and zero-alloc reuse.
+namespace bloody_core
+
+priv fn sample_remote() -> Remote {
+    Remote {
+        owner: "owner"
+        repo: "repo"
+        link: "link"
+        contributors: []
+    }
+}
+
+// --- tera.rs upstream tests (8/8) ---
+
+test "tera: default body template is rendered" {
+    let body: str = release_body_from_template("my_package", "0.1.0", "my changes", sample_remote(), .None)?
+    assert body == "my changes"
+}
+
+test "tera: default body preserves changelog verbatim" {
+    let cl: str = "## Changes\n\n- <details>& {{ literal }} {% syntax %}</details>\n"
+    let body: str = release_body_from_template("pkg", "1.0.0", cl, sample_remote(), .None)?
+    assert body == cl
+}
+
+test "tera: custom body template has release context" {
+    let body: str = release_body_from_template(
+        "pkg"
+        "1.0.0"
+        "my changes"
+        sample_remote()
+        .Some("{{ package }} {{ version }} {{ remote.owner }}/{{ remote.repo }}: {{ changelog }}")
+    )?
+    assert body == "pkg 1.0.0 owner/repo: my changes"
+}
+
+test "tera: default tag template single package" {
+    assert default_tag_name_template(false) == "v{{ version }}"
+    assert default_tag_name(false, "pkg", "1.0.0") == "v1.0.0"
+}
+
+test "tera: default tag template multi package" {
+    assert default_tag_name_template(true) == "{{ package }}-v{{ version }}"
+    assert default_tag_name(true, "pkg", "1.0.0") == "pkg-v1.0.0"
+}
+
+test "tera: renders package and version" {
+    let ctx: TemplateContext = tera_context("mylib", "1.2.3")
+    assert render_template("{{ package }}-v{{ version }}", ctx)? == "mylib-v1.2.3"
+}
+
+test "tera: renders version only" {
+    let ctx: TemplateContext = tera_context("ignored", "0.5.0")
+    assert render_template("v{{ version }}", ctx)? == "v0.5.0"
+}
+
+test "tera: renders custom format" {
+    let ctx: TemplateContext = tera_context("api", "2.0.0")
+    assert render_template("release-{{ package }}-{{ version }}-prod", ctx)? == "release-api-2.0.0-prod"
+}
+
+// --- Control flow, expressions, set, comments, whitespace trimming ---
+
+test "template: if elif else and boolean/comparison/concat ops" {
+    let tpl: str = "{% if n == 1 %}one{% elif n == 2 and ok %}two{% elif not ok or n > 5 %}many{% else %}other{% endif %}|{{ 'a' ~ '-' ~ 'b' }}|{{ n + 3 - 1 }}"
+    let c1: TemplateContext = TemplateContext.new()
+    c1.insert_int("n", 1)
+    c1.insert_bool("ok", false)
+    assert render_template(tpl, c1)? == "one|a-b|3"
+
+    let c2: TemplateContext = TemplateContext.new()
+    c2.insert_int("n", 2)
+    c2.insert_bool("ok", true)
+    assert render_template(tpl, c2)? == "two|a-b|4"
+
+    let c3: TemplateContext = TemplateContext.new()
+    c3.insert_int("n", 6)
+    c3.insert_bool("ok", true)
+    assert render_template(tpl, c3)? == "many|a-b|8"
+
+    let c4: TemplateContext = TemplateContext.new()
+    c4.insert_int("n", 3)
+    c4.insert_bool("ok", true)
+    assert render_template(tpl, c4)? == "other|a-b|5"
+}
+
+test "template: for loop metadata and set expression/block" {
+    let ctx: TemplateContext = TemplateContext.new()
+    ctx.insert("items", .List { items: [.Str { v: "alpha" }, .Str { v: "beta" }, .Str { v: "gamma" }] })
+    let tpl: str = "{% set prefix = 'item' %}{% set out %}{%- for x in items %}{{ prefix }}:{{ loop.index }}/{{ loop.index0 }}:{{ x }}{% if loop.first %}(F){% endif %}{% if loop.last %}(L){% else %},{% endif %}{% endfor -%}{% endset %}[{{ out }}]"
+    assert render_template(tpl, ctx)? == "[item:1/0:alpha(F),item:2/1:beta,item:3/2:gamma(L)]"
+}
+
+test "template: comments and whitespace trim markers" {
+    let ctx: TemplateContext = TemplateContext.new()
+    ctx.insert_str("x", "hi")
+    assert render_template("a  {# ignored #}  {{- x -}}  b", ctx)? == "ahib"
+}
+
+// --- All git-cliff / release-plz filters ---
+
+test "template: string and list filters" {
+    let ctx: TemplateContext = TemplateContext.new()
+    ctx.insert_str("s", "  hello world  ")
+    ctx.insert("empty_v", .Null)
+    ctx.insert("tags", .List { items: [.Str { v: "c" }, .Str { v: "a" }, .Str { v: "b" }] })
+
+    assert render_template("{{ s | trim | upper_first }}", ctx)? == "Hello world"
+    assert render_template("{{ s | trim | upper | lower }}", ctx)? == "hello world"
+    assert render_template("{{ s | trim | replace(from='world', to='blood') }}", ctx)? == "hello blood"
+    assert render_template("{{ 'a,b,c' | split(pat=',') | reverse | join(sep='-') }}", ctx)? == "c-b-a"
+    assert render_template("{{ empty_v | default(value='fb') }}", ctx)? == "fb"
+    assert render_template("{{ tags | sort | join(sep=',') }}", ctx)? == "a,b,c"
+    assert render_template("{{ tags | length }}|{{ 'hello' | length }}", ctx)? == "3|5"
+    assert render_template("{{ 'abcdefgh' | truncate(length=4, end='...') }}", ctx)? == "abcd..."
+    assert render_template("{{ 'abc' | truncate(length=4, end='...') }}", ctx)? == "abc"
+}
+
+test "template: group_by and filter filters" {
+    let i1: TemplateValue = .Object { fields: [] }
+    i1.object_set("group", .Str { v: "fixed" })
+    i1.object_set("msg", .Str { v: "b1" })
+    i1.object_set("keep", .Bool { v: true })
+    let i2: TemplateValue = .Object { fields: [] }
+    i2.object_set("group", .Str { v: "added" })
+    i2.object_set("msg", .Str { v: "f1" })
+    i2.object_set("keep", .Bool { v: false })
+    let i3: TemplateValue = .Object { fields: [] }
+    i3.object_set("group", .Str { v: "fixed" })
+    i3.object_set("msg", .Str { v: "b2" })
+    i3.object_set("keep", .Bool { v: true })
+    let ctx: TemplateContext = TemplateContext.new()
+    ctx.insert("commits", .List { items: [move i1, move i2, move i3] })
+
+    let tpl: str = "{% for g, cs in commits | filter(attribute='keep', value=true) | group_by(attribute='group') %}{{ g }}:{% for c in cs %}{{ c.msg }},{% endfor %};{% endfor %}"
+    assert render_template(tpl, ctx)? == "fixed:b1,b2,;"
+
+    let tpl2: str = "{% for g, cs in commits | group_by(attribute='group') %}{{ g }}({{ cs | length }}){% endfor %}"
+    assert render_template(tpl2, ctx)? == "added(1)fixed(2)"
+}
+
+test "template: pure UTC date filter handles epoch, leap year, and rfc3339" {
+    let ctx: TemplateContext = TemplateContext.new()
+    ctx.insert_int("epoch", 0)
+    // 2024-02-29T23:59:59Z
+    ctx.insert_int("leap", 1709251199)
+    assert render_template("{{ epoch | date(format='%Y-%m-%d %H:%M:%S %a %b') }}", ctx)? == "1970-01-01 00:00:00 Thu Jan"
+    assert render_template("{{ leap | date(format='%F %T %A %B %%') }}", ctx)? == "2024-02-29 23:59:59 Thursday February %"
+    assert format_utc_rfc3339(1516991409) == "2018-01-26T18:30:09Z"
+}
+
+test "template: render_into reuses preallocated Bytes and TemplateScratch" {
+    let tpl: Template = Template.compile("{{ package }}-v{{ version }}", false)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let sc: TemplateScratch = TemplateScratch.new()
+    let c1: TemplateContext = tera_context("alpha", "1.0.0")
+    render_into(tpl, c1, mut out, mut sc)?
+    assert out.to_str()? == "alpha-v1.0.0"
+
+    out.clear()
+    let c2: TemplateContext = tera_context("beta", "2.3.4")
+    render_into(tpl, c2, mut out, mut sc)?
+    assert out.to_str()? == "beta-v2.3.4"
+}
+
+test "template: errors on unclosed tag and unknown filter" {
+    let e1: bool = try {
+        let _ = Template.compile("{{ unclosed", false)?
+        false
+    } catch {
+        TemplateError { .. } => true
+    }
+    assert e1
+    let e2: bool = try {
+        let _ = render_template("{{ 'x' | nope }}", TemplateContext.new())?
+        false
+    } catch {
+        TemplateError { .. } => true
+    }
+    assert e2
+}

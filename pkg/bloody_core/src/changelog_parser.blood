@@ -1,0 +1,374 @@
+// Zero-allocation Keep-a-Changelog byte-slice scanner and shared-changelog coordinator.
+// Preserves exact CRLF (`\r\n`) vs LF (`\n`) line endings.
+namespace bloody_core
+
+@derive(Copy, Eq, Show)
+pub struct ChangelogReleaseSpan {
+    pub title: ByteSpan
+    pub version: ByteSpan
+    pub notes: ByteSpan
+}
+
+@derive(Eq, Show)
+pub struct ChangelogRelease {
+    pub title: str
+    pub version: str
+    pub notes: str
+}
+
+priv fn is_hws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_ascii_ci(bytes: [u8], start: u64, end: u64, needle_lower: [u8]) -> bool {
+    if end - start != needle_lower.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        if ascii_lower_byte(bytes[start + i]) != needle_lower[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ascii_ci(bytes: [u8], start: u64, end: u64, needle_lower: [u8]) -> bool {
+    let nlen: u64 = needle_lower.len()
+    if nlen == 0 {
+        return true
+    }
+    if end - start < nlen {
+        return false
+    }
+    let last: u64 = end - nlen
+    let i: u64 = start
+    while i <= last {
+        if eq_ascii_ci(bytes, i, i + nlen, needle_lower) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+/// Returns `(content_end_without_cr, line_end_with_lf)` for the line starting at `start`.
+priv fn scan_line(bytes: [u8], start: u64) -> (u64, u64) {
+    let n: u64 = bytes.len()
+    let i: u64 = start
+    while i < n && bytes[i] != '\n' {
+        i += 1
+    }
+    let content_end: u64 = if i > start && bytes[i - 1] == '\r' {
+        i - 1
+    } else {
+        i
+    }
+    let next_start: u64 = if i < n { i + 1 } else { n }
+    (content_end, next_start)
+}
+
+priv fn is_changelog_h1(bytes: [u8], start: u64, content_end: u64) -> bool {
+    if start >= content_end || bytes[start] != '#' {
+        return false
+    }
+    let i: u64 = start + 1
+    while i < content_end && is_hws(bytes[i]) {
+        i += 1
+    }
+    let word_start: u64 = i
+    while i < content_end && bytes[i] != ' ' && bytes[i] != '\t' {
+        i += 1
+    }
+    eq_ascii_ci(bytes, word_start, i, "changelog")
+}
+
+priv fn is_h2_heading(bytes: [u8], start: u64, content_end: u64) -> bool {
+    if content_end - start < 3 {
+        return false
+    }
+    bytes[start] == '#' && bytes[start + 1] == '#' && is_hws(bytes[start + 2])
+}
+
+priv fn is_unreleased_h2(bytes: [u8], start: u64, content_end: u64) -> bool {
+    if !is_h2_heading(bytes, start, content_end) {
+        return false
+    }
+    let i: u64 = start + 2
+    while i < content_end && is_hws(bytes[i]) {
+        i += 1
+    }
+    let j: u64 = content_end
+    while j > i && is_hws(bytes[j - 1]) {
+        j -= 1
+    }
+    if j - i >= 2 && bytes[i] == '[' && bytes[j - 1] == ']' {
+        return eq_ascii_ci(bytes, i + 1, j - 1, "unreleased")
+    }
+    eq_ascii_ci(bytes, i, j, "unreleased")
+}
+
+/// Zero-allocation scanner returning the byte span of a Keep-a-Changelog header.
+/// Preserves exact `\r\n` vs `\n` line endings inside the returned span.
+pub fn parse_header_span(bytes: [u8]) -> Option<ByteSpan> {
+    let n: u64 = bytes.len()
+    if n == 0 {
+        return .None
+    }
+    let (first_end, first_next) = scan_line(bytes, 0)
+    if !is_changelog_h1(bytes, 0, first_end) {
+        return .None
+    }
+
+    let first_h2_start: Option<u64> = .None
+    let last_unreleased_end: Option<u64> = .None
+    let prev_was_blank: bool = false
+    let prev_line_start: u64 = 0
+
+    let pos: u64 = first_next
+    while pos < n {
+        let (line_end, next_pos) = scan_line(bytes, pos)
+        if is_unreleased_h2(bytes, pos, line_end) {
+            last_unreleased_end = .Some(next_pos)
+        } else if first_h2_start.is_none() && is_h2_heading(bytes, pos, line_end) {
+            let cut: u64 = if prev_was_blank { prev_line_start } else { pos }
+            first_h2_start = .Some(cut)
+        }
+        prev_was_blank = line_end == pos
+        prev_line_start = pos
+        pos = next_pos
+    }
+
+    match last_unreleased_end {
+        .Some(end_pos) => .Some(ByteSpan { start: 0, end: end_pos })
+        .None => match first_h2_start {
+            .Some(cut) => .Some(ByteSpan { start: 0, end: cut })
+            .None => .None
+        }
+    }
+}
+
+/// Returns a borrowed view of the parsed changelog header.
+pub fn parse_header_view(changelog: str) -> Option<view str> {
+    let .Some(sp) = parse_header_span(changelog) else {
+        return .None
+    }
+    .Some(changelog[sp.start..sp.end])
+}
+
+/// Parses and returns the changelog header string if present.
+pub fn parse_header(changelog: str) -> Option<str> {
+    let .Some(sp) = parse_header_span(changelog) else {
+        return .None
+    }
+    let v: view str = changelog[sp.start..sp.end]
+    .Some(v.to_owned())
+}
+
+priv fn trim_span_ws(bytes: [u8], lo: u64, hi: u64) -> ByteSpan {
+    let l: u64 = lo
+    let h: u64 = hi
+    while l < h && (bytes[l] == ' ' || bytes[l] == '\t' || bytes[l] == '\r' || bytes[l] == '\n') {
+        l += 1
+    }
+    while h > l && (bytes[h - 1] == ' ' || bytes[h - 1] == '\t' || bytes[h - 1] == '\r' || bytes[h - 1] == '\n') {
+        h -= 1
+    }
+    ByteSpan { start: l, end: h }
+}
+
+priv fn extract_version_span(bytes: [u8], title_lo: u64, title_hi: u64) -> ByteSpan {
+    let i: u64 = title_lo
+    if i < title_hi && bytes[i] == '[' {
+        let j: u64 = i + 1
+        while j < title_hi && bytes[j] != ']' {
+            j += 1
+        }
+        if j < title_hi && j > i + 1 {
+            return ByteSpan { start: i + 1, end: j }
+        }
+    }
+    let k: u64 = title_lo
+    while k < title_hi && !is_hws(bytes[k]) {
+        k += 1
+    }
+    ByteSpan { start: title_lo, end: k }
+}
+
+/// Zero-allocation scanner returning the latest non-Unreleased release section spans.
+pub fn last_release_span(bytes: [u8]) -> Option<ChangelogReleaseSpan> {
+    let n: u64 = bytes.len()
+    let pos: u64 = 0
+    while pos < n {
+        let (line_end, next_pos) = scan_line(bytes, pos)
+        if is_h2_heading(bytes, pos, line_end) {
+            let t_start: u64 = pos + 2
+            while t_start < line_end && is_hws(bytes[t_start]) {
+                t_start += 1
+            }
+            let t_end: u64 = line_end
+            while t_end > t_start && is_hws(bytes[t_end - 1]) {
+                t_end -= 1
+            }
+            let ver_sp: ByteSpan = extract_version_span(bytes, t_start, t_end)
+            if !contains_ascii_ci(bytes, ver_sp.start, ver_sp.end, "unreleased") {
+                let body_start: u64 = next_pos
+                let scan: u64 = next_pos
+                let body_end: u64 = n
+                while scan < n {
+                    let (bline_end, bnext) = scan_line(bytes, scan)
+                    if is_h2_heading(bytes, scan, bline_end) {
+                        body_end = scan
+                        break
+                    }
+                    scan = bnext
+                }
+                let notes_sp: ByteSpan = trim_span_ws(bytes, body_start, body_end)
+                return .Some(ChangelogReleaseSpan {
+                    title: ByteSpan { start: t_start, end: t_end }
+                    version: ver_sp
+                    notes: notes_sp
+                })
+            }
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+/// Returns the latest non-Unreleased release entry.
+pub fn last_release_from_str(changelog: str) -> Option<ChangelogRelease> {
+    let .Some(sp) = last_release_span(changelog) else {
+        return .None
+    }
+    let title_v: view str = changelog[sp.title.start..sp.title.end]
+    let ver_v: view str = changelog[sp.version.start..sp.version.end]
+    let notes_v: view str = changelog[sp.notes.start..sp.notes.end]
+    .Some(ChangelogRelease {
+        title: title_v.to_owned()
+        version: ver_v.to_owned()
+        notes: notes_v.to_owned()
+    })
+}
+
+/// Returns the latest non-Unreleased release notes body.
+pub fn last_changes_from_str(changelog: str) -> Option<str> {
+    let .Some(rel) = last_release_from_str(changelog) else {
+        return .None
+    }
+    .Some(rel.notes)
+}
+
+/// Returns the latest non-Unreleased version string.
+pub fn last_version_from_str(changelog: str) -> Option<str> {
+    let .Some(rel) = last_release_from_str(changelog) else {
+        return .None
+    }
+    .Some(rel.version)
+}
+
+/// Strips `prefix` from `text` if present, otherwise returns `text` unchanged.
+priv fn strip_prefix_view(text: str, prefix: str) -> view str {
+    if text.starts_with(prefix) {
+        text[prefix.len()..text.len()]
+    } else {
+        text[0..text.len()]
+    }
+}
+
+/// Composes an updated changelog preserving `old_header` formatting and exact line endings.
+pub fn compose_changelog(old_changelog: str, generated: str, old_header: str) -> str {
+    let header_to_strip: str = match parse_header(generated) {
+        .Some(h) => h
+        .None => old_header.clone()
+    }
+    let gen_body: view str = strip_prefix_view(generated, header_to_strip)
+    let old_body: view str = strip_prefix_view(old_changelog, old_header)
+    let eol: str = if old_header.ends_with("\r\n") { "\r\n" } else { "\n" }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        old_header.len() + gen_body.len() + old_body.len() + 4
+    )
+    out.push_str(old_header)
+    let gen_bytes: [u8] = gen_body
+    let old_bytes: [u8] = old_body
+    if eol == "\r\n" {
+        push_with_eol(mut out, gen_bytes, true)
+    } else {
+        out.push_bytes(gen_bytes)
+    }
+    if old_bytes.len() > 0 && gen_bytes.len() > 0 {
+        let gen_ends_nl: bool = gen_bytes[gen_bytes.len() - 1] == '\n'
+        let old_starts_nl: bool = old_bytes[0] == '\n' || old_bytes[0] == '\r'
+        if gen_ends_nl && !old_starts_nl {
+            out.push_str(eol)
+        } else if !gen_ends_nl && !old_starts_nl {
+            out.push_str(eol)
+            out.push_str(eol)
+        }
+    }
+    out.push_bytes(old_bytes)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "${old_header}${gen_body}${old_body}"
+    }
+}
+
+priv fn push_with_eol(mut out: std.bytes.Bytes, bytes: [u8], use_crlf: bool) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '\n' && use_crlf {
+            if i == 0 || bytes[i - 1] != '\r' {
+                out.push_byte('\r')
+            }
+            out.push_byte('\n')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+}
+
+/// Shared-changelog coordinator preventing packages sharing one `CHANGELOG.md` from overwriting each other.
+pub struct OldChangelogs {
+    priv contents: Map<str, str>
+}
+
+pub fn OldChangelogs.new() -> OldChangelogs {
+    OldChangelogs {
+        contents: Map.new()
+    }
+}
+
+pub fn OldChangelogs.get(oc: OldChangelogs, path: str) -> Option<str> {
+    oc.contents.lookup(path)
+}
+
+pub fn OldChangelogs.insert(mut oc: OldChangelogs, path: str, content: str) {
+    oc.contents.insert(path.clone(), content.clone())
+}
+
+pub fn OldChangelogs.get_or_load(
+    mut oc: OldChangelogs
+    path: str
+) -> Option<str> needs { Fs } fails { FsError } {
+    match oc.contents.lookup(path) {
+        .Some(existing) => .Some(existing)
+        .None => {
+            if !Fs.exists(path) {
+                return .None
+            }
+            let text: str = Fs.read_text(path)?
+            oc.contents.insert(path.clone(), text.clone())
+            .Some(text)
+        }
+    }
+}
+
+pub fn OldChangelogs.len(oc: OldChangelogs) -> u64 {
+    oc.contents.len()
+}

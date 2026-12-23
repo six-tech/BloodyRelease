@@ -1,0 +1,317 @@
+// Pure `caps: []` GitLab REST & GraphQL protocol codec implementing `service Forge` over `service Http`.
+namespace bloody_core
+
+pub const GITLAB_COMMIT_AUTHOR_QUERY: str = "query($$fullPath: ID!, $$ref: String!) {\n  project(fullPath: $$fullPath) {\n    repository {\n      commit(ref: $$ref) {\n        author {\n          username\n        }\n      }\n    }\n  }\n}"
+
+pub struct GitLabClient {
+    pub owner: str
+    pub repo: str
+    pub full_path: str
+    pub base_url: str
+    pub token: SecretToken
+}
+
+pub fn GitLabClient.from_repo_url(url: RepoUrl, move token: SecretToken) -> GitLabClient {
+    let api_url: str = url.gitlab_api_url()
+    let full_path: str = "${url.owner}/${url.name}"
+    GitLabClient {
+        owner: url.owner.clone()
+        repo: url.name.clone()
+        full_path: full_path
+        base_url: api_url
+        token: move token
+    }
+}
+
+pub fn gitlab_graphql_endpoint(rest_base: str) -> str {
+    url_with_path(rest_base, "/api/graphql")
+}
+
+priv fn gl_headers(client: GitLabClient) -> Vec<HttpHeader> {
+    let tok: view str = client.token.expose_str()
+    [
+        HttpHeader { name: "Content-Type", value: "application/json" }
+        HttpHeader { name: "PRIVATE-TOKEN", value: "${tok}" }
+        HttpHeader { name: "User-Agent", value: "bloody-release/0.1.0" }
+    ]
+}
+
+priv fn gl_request(
+    client: GitLabClient
+    method: HttpMethod
+    url: str
+    body_text: str
+) -> HttpRequest {
+    HttpRequest {
+        method: method
+        url: url.clone()
+        headers: gl_headers(client)
+        body: std.bytes.of_str(body_text)
+        timeout_ms: 30000
+    }
+}
+
+pub fn parse_gitlab_mr_cursor(cur: std.json.Cursor) -> PullRequest fails { ForgeError } {
+    try {
+        let number: u64 = cur.field("iid")?.as_u64()?
+        let html_url: str = cur.field("web_url")?.as_str()?
+        let sha: str = cur.field("sha")?.as_str()?
+        let branch: str = cur.field("source_branch")?.as_str()?
+        let title: str = cur.field("title")?.as_str()?
+        let desc: str = cur.str_or("description", "")?
+        let body: Option<str> = if desc.is_empty() { .None } else { .Some(desc) }
+        let author_login: str = match cur.opt_field("author")? {
+            .Some(a) => a.str_or("username", "")?
+            .None => ""
+        }
+        let labels: Vec<str> = []
+        match cur.opt_field("labels")? {
+            .Some(lcur) => {
+                let mut_lcur: std.json.Cursor = lcur
+                while mut_lcur.next_elem()? is .Some(lelem) {
+                    labels.push(lelem.as_str()?)
+                }
+            }
+            .None => ()
+        }
+        PullRequest {
+            number: number
+            html_url: html_url
+            branch: branch
+            sha: sha
+            title: title
+            body: body
+            author_login: author_login
+            labels: move labels
+        }
+    } catch {
+        err => fail .Protocol { message: "failed to parse GitLab MR JSON: $err" }
+    }
+}
+
+pub fn parse_gitlab_mrs_json(body: str) -> Vec<PullRequest> fails { ForgeError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let out: Vec<PullRequest> = []
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            jb => fail .Protocol { message: "failed to parse GitLab MR array JSON: $jb" }
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        out.push(parse_gitlab_mr_cursor(elem)?)
+    }
+    out
+}
+
+priv fn gl_opened_prs(client: GitLabClient, branch_prefix: str) -> Vec<PullRequest> needs { Http } fails { ForgeError } {
+    let page: u64 = 1
+    let page_size: u64 = 30
+    let out: Vec<PullRequest> = []
+    loop {
+        let url: str = "${client.base_url}/merge_requests?state=opened&page=${page}&per_page=${page_size}"
+        let resp: HttpResponse = successful_status(forge_http_send(gl_request(client, .Get, url, ""))?)?
+        let page_prs: Vec<PullRequest> = parse_gitlab_mrs_json(response_body_text(resp)?)?
+        let count: u64 = page_prs.len()
+        for i in 0..count {
+            if page_prs[i].branch.starts_with(branch_prefix) {
+                out.push(page_prs[i].clone())
+            }
+        }
+        if count < page_size {
+            break
+        }
+        page += 1
+    }
+    out
+}
+
+priv fn gl_associated_prs(client: GitLabClient, commit_sha: str) -> Vec<PullRequest> needs { Http } fails { ForgeError } {
+    let url: str = "${client.base_url}/repository/commits/${commit_sha}/merge_requests"
+    let resp: HttpResponse = forge_http_send(gl_request(client, .Get, url, ""))?
+    if resp.status == 404 {
+        return []
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    parse_gitlab_mrs_json(response_body_text(ok_resp)?)?
+}
+
+priv fn gl_add_labels(client: GitLabClient, number: u64, labels: [str]) -> () needs { Http } fails { ForgeError } {
+    if labels.len() == 0 {
+        return ()
+    }
+    validate_labels(labels)?
+    let parts: Vec<str> = Vec.with_capacity<str>(labels.len())
+    for i in 0..labels.len() {
+        parts.push(labels[i].clone())
+    }
+    let joined: str = std.text.join(parts, ",")
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(joined.len() + 32)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "add_labels", joined, false)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${client.base_url}/merge_requests/${number}"
+    let _ = successful_status(forge_http_send(gl_request(client, .Put, url, payload))?)?
+}
+
+priv fn gl_open_pr(client: GitLabClient, req: NewPrRequest) -> PullRequest needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "title", req.title, false)
+    json_push_str_field(mut buf, "description", req.body, true)
+    json_push_str_field(mut buf, "target_branch", req.base_branch, true)
+    json_push_str_field(mut buf, "source_branch", req.head_branch, true)
+    json_push_bool_field(mut buf, "draft", req.draft, .Next)
+    json_push_bool_field(mut buf, "remove_source_branch", true, .Next)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${client.base_url}/merge_requests"
+    let resp: HttpResponse = successful_status(forge_http_send(gl_request(client, .Post, url, payload))?)?
+    let pr: PullRequest = parse_gitlab_mr_cursor(std.json.Cursor.new(response_body_text(resp)?))?
+    gl_add_labels(client, pr.number, req.labels.view_of())?
+    pr
+}
+
+priv fn gl_update_pr(client: GitLabClient, number: u64, title: str, body: str) -> PullRequest needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "title", title, false)
+    json_push_str_field(mut buf, "description", body, true)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${client.base_url}/merge_requests/${number}"
+    let resp: HttpResponse = successful_status(forge_http_send(gl_request(client, .Put, url, payload))?)?
+    parse_gitlab_mr_cursor(std.json.Cursor.new(response_body_text(resp)?))?
+}
+
+priv fn gl_close_pr(client: GitLabClient, number: u64) -> () needs { Http } fails { ForgeError } {
+    let url: str = "${client.base_url}/merge_requests/${number}"
+    let _ = successful_status(forge_http_send(gl_request(client, .Put, url, "{\"state_event\":\"close\"}"))?)?
+}
+
+priv fn gl_create_release(client: GitLabClient, req: NewReleaseRequest) -> GitRelease needs { Http } fails { ForgeError } {
+    if req.generate_release_notes {
+        fail .Unsupported { message: "The `git_release_generate_notes` option is only supported by GitHub" }
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "name", req.name, false)
+    json_push_str_field(mut buf, "tag_name", req.tag_name, true)
+    json_push_str_field(mut buf, "description", req.body, true)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${client.base_url}/releases"
+    let resp: HttpResponse = forge_http_send(gl_request(client, .Post, url, payload))?
+    if resp.status == 403 {
+        let body: str = response_body_text(resp)?
+        fail .Http {
+            status: 403
+            message: "Make sure your token has sufficient permissions.\nResponse body:\n${body}"
+        }
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    parse_release_response_json(response_body_text(ok_resp)?, req.tag_name, ReleaseFlags { draft: req.draft, prerelease: req.prerelease })?
+}
+
+/// Queries the GitLab GraphQL API for the username matching the commit author's email.
+pub fn gitlab_commit_author_username(
+    client: GitLabClient
+    commit_sha: str
+) -> Option<str> needs { Http } fails { ForgeError } {
+    let endpoint: str = gitlab_graphql_endpoint(client.base_url)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "query", GITLAB_COMMIT_AUTHOR_QUERY, false)
+    buf.push_str(",\"variables\":{")
+    json_push_str_field(mut buf, "fullPath", client.full_path, false)
+    json_push_str_field(mut buf, "ref", commit_sha, true)
+    buf.push_str("}}")
+    let payload: str = bytes_to_str(buf)?
+    let resp: HttpResponse = successful_status(forge_http_send(gl_request(client, .Post, endpoint, payload))?)?
+    let body: str = response_body_text(resp)?
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let (err_kind, err_detail, login_opt): (u8, str, Option<str>) = try {
+        let gerr: Option<str> = match cur.opt_field("errors")? {
+            .Some(errs) => {
+                let raw_errs: [u8] = errs.raw()?
+                let err_txt: str = try {
+                    std.text.from_utf8_slice(raw_errs)?
+                } catch {
+                    std.Malformed { .. } => "graphql error"
+                }
+                if err_txt != "null" && err_txt != "[]" {
+                    .Some(err_txt)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        match gerr {
+            .Some(txt) => (1, txt, .None)
+            .None => match cur.opt_field("data")? {
+                .None => (2, "", .None)
+                .Some(data) => match data.opt_field("project")? {
+                    .None => (2, "", .None)
+                    .Some(project) => match project.opt_field("repository")? {
+                        .None => (3, "", .None)
+                        .Some(repository) => match repository.opt_field("commit")? {
+                            .None => (0, "", .None)
+                            .Some(commit_obj) => match commit_obj.opt_field("author")? {
+                                .Some(author) => (0, "", author.opt_str("username")?)
+                                .None => (0, "", .None)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        jb => fail .Protocol { message: "can't parse GitLab GraphQL response: $jb" }
+    }
+    if err_kind == 1 {
+        fail .Protocol { message: "GitLab GraphQL commit query returned errors: ${err_detail}" }
+    } else if err_kind == 2 {
+        fail .NotFound { message: "GitLab project `${client.full_path}` not found. Make sure your token has access to the project." }
+    } else if err_kind == 3 {
+        fail .Protocol { message: "can't read the repository of GitLab project `${client.full_path}`. Make sure your token has permission to read the repository." }
+    }
+    login_opt
+}
+
+pub layer Forge.GitLab(move client: GitLabClient): Forge needs { Http } {
+    fn forge_kind() -> ForgeKind {
+        .GitLab
+    }
+    fn opened_prs(branch_prefix: str) -> Vec<PullRequest> fails { ForgeError } {
+        gl_opened_prs(client, branch_prefix)?
+    }
+    fn associated_prs(commit_sha: str) -> Vec<PullRequest> fails { ForgeError } {
+        gl_associated_prs(client, commit_sha)?
+    }
+    fn open_pr(req: NewPrRequest) -> PullRequest fails { ForgeError } {
+        gl_open_pr(client, req)?
+    }
+    fn update_pr(number: u64, title: str, body: str) -> PullRequest fails { ForgeError } {
+        gl_update_pr(client, number, title, body)?
+    }
+    fn close_pr(number: u64) -> () fails { ForgeError } {
+        gl_close_pr(client, number)?
+    }
+    fn add_labels(number: u64, labels: [str]) -> () fails { ForgeError } {
+        gl_add_labels(client, number, labels)?
+    }
+    fn create_commit_on_branch(req: VerifiedCommitRequest) -> str fails { ForgeError } {
+        let _ = req
+        fail .Unsupported { message: "create_commit_on_branch is only supported by GitHub" }
+    }
+    fn create_release(req: NewReleaseRequest) -> GitRelease fails { ForgeError } {
+        gl_create_release(client, req)?
+    }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { ForgeError } {
+        gitlab_commit_author_username(client, commit_sha)?
+    }
+}

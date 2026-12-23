@@ -1,0 +1,25 @@
+// Production Diagnostics adapter routing bloody_core.Diagnostics events to std.Log (configurable via pkg/log).
+namespace bloody_host
+
+priv fn to_std_level(level: bloody_core.LogLevel) -> std.log.Level {
+    match level {
+        .Error => .Error
+        .Warn => .Warn
+        .Info => .Info
+        .Debug => .Debug
+        .Trace => .Trace
+    }
+}
+
+pub fn stderr_log_config(min_level: bloody_core.LogLevel) -> log.Stderr.Config {
+    log.Stderr.Config {
+        format: .Text
+        min_level: to_std_level(min_level)
+    }
+}
+
+pub layer Diagnostics.Log: bloody_core.Diagnostics needs { std.Log } {
+    fn emit(level: bloody_core.LogLevel, message: str) -> () {
+        std.Log.log(to_std_level(level), "bloody_release", message)
+    }
+}

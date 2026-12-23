@@ -1,0 +1,117 @@
+// Optional pre-release Blood verification gate over service Process and service Diagnostics.
+namespace bloody_blood
+
+priv fn truncate_diag(raw: [u8], max_len: u64) -> str {
+    let take: u64 = if raw.len() < max_len { raw.len() } else { max_len }
+    if take == 0 {
+        return ""
+    }
+    // Trim trailing UTF-8 continuation bytes so slicing never splits a scalar.
+    let valid_end: u64 = loop (i: u64 = take) {
+        if i > 0 && i < raw.len() && (raw[i] & 192) == 128 {
+            continue(i - 1)
+        }
+        break i
+    }
+    std.text.from_utf8_slice(raw[0..valid_end]) catch {
+        std.Malformed { .. } => "<non-utf8 output>"
+    }
+}
+
+priv fn format_step_failure(step: str, pkg_name: str, out: bloody_core.ProcessOutput) -> str {
+    let stderr_txt: str = truncate_diag(out.stderr.view_of(), 512)
+    let stdout_txt: str = truncate_diag(out.stdout.view_of(), 512)
+    let detail: str = if !stderr_txt.is_empty() {
+        stderr_txt
+    } else {
+        stdout_txt
+    }
+    if detail.is_empty() {
+        "verify step '${step}' failed for '${pkg_name}' with exit code ${out.exit_code}"
+    } else {
+        "verify step '${step}' failed for '${pkg_name}' (exit ${out.exit_code}): ${detail}"
+    }
+}
+
+priv fn relative_pkg_arg(repo: str, pkg_root: str) -> str {
+    let norm_repo: str = norm_rel_path(repo)
+    let norm_pkg: str = norm_rel_path(pkg_root)
+    if norm_pkg == norm_repo || norm_pkg == "." || norm_pkg.is_empty() {
+        "."
+    } else if norm_repo != "." && norm_pkg.starts_with("${norm_repo}/") {
+        let rest: view str = norm_pkg[norm_repo.len() + 1..norm_pkg.len()]
+        rest.to_owned()
+    } else {
+        norm_pkg
+    }
+}
+
+priv fn run_verify_step(
+    step: str
+    repo: str
+    pkg_name: str
+    args: [str]
+) needs { bloody_core.Process, bloody_core.Diagnostics } fails { bloody_core.BackendError } {
+    bloody_core.Diagnostics.emit(.Info, "running ${step} for ${pkg_name}")
+    let empty_env: Vec<bloody_core.HttpHeader> = []
+    let out: bloody_core.ProcessOutput = bloody_core.Process.run(
+        "blood"
+        args
+        .Some(repo.clone())
+        empty_env.view_of()
+    ) catch {
+        err => {
+            let msg: str = "failed to spawn '${step}' for '${pkg_name}': $err"
+            bloody_core.Diagnostics.emit(.Error, msg)
+            fail .VerifyFailed { message: msg }
+        }
+    }
+    if out.exit_code != 0 {
+        let msg: str = format_step_failure(step, pkg_name, out)
+        bloody_core.Diagnostics.emit(.Error, msg)
+        fail .VerifyFailed { message: msg }
+    }
+}
+
+/// Runs optional blood check, lint --json, and test steps according to VerifyConfig.
+pub fn verify_package_with_blood(
+    repo: str
+    pkg: bloody_core.PackageSpec
+    settings: bloody_core.VerifyConfig
+) needs { bloody_core.Process, bloody_core.Diagnostics } fails { bloody_core.BackendError } {
+    let target: str = relative_pkg_arg(repo, pkg.root_dir)
+    if settings.check {
+        let check_args: Vec<str> = ["check", target.clone()]
+        run_verify_step("blood check", repo, pkg.name, check_args.view_of())?
+    }
+    if settings.lint {
+        let src_target: str = if target == "." { "src/" } else { "${target}/src/" }
+        let lint_args: Vec<str> = ["lint", "--json", src_target]
+        run_verify_step("blood lint", repo, pkg.name, lint_args.view_of())?
+    }
+    if settings.run_tests {
+        let tests_target: str = if target == "." { "tests/" } else { "${target}/tests/" }
+        let test_args: Vec<str> = if settings.release_mode {
+            ["test", "--release", "--all-reaching", tests_target]
+        } else {
+            ["test", "--all-reaching", tests_target]
+        }
+        run_verify_step("blood test", repo, pkg.name, test_args.view_of())?
+    }
+}
+
+/// Ensures the repository working tree is clean unless allow_dirty is set.
+pub fn ensure_clean_if_required(
+    repo: str
+    allow_dirty: bool
+) needs { bloody_core.Git } fails { bloody_core.BackendError } {
+    if allow_dirty {
+        return
+    }
+    let clean: bool = bloody_core.Git.is_clean(repo) catch {
+        err => fail .VerifyFailed { message: "failed to check repository cleanliness: $err" }
+    }
+    if !clean {
+        fail .VerifyFailed { message: "working tree in '${repo}' has uncommitted changes" }
+    }
+}

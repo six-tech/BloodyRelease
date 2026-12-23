@@ -1,0 +1,223 @@
+// Unit tests for manifest_parser and manifest_patch (lossless span patching & zero-alloc planner).
+namespace bloody_blood
+
+priv fn expect_patch_ok(src: str, new_ver: str) -> str fails { PatchError } {
+    let plan: VersionPatchPlan = plan_version_patch(src, new_ver)?
+    apply_version_patch(src, plan, new_ver)?
+}
+
+priv fn expect_git_patch_ok(src: str, dep_name: str, new_tag: str, new_ver: str) -> str fails { PatchError } {
+    let plan: GitDepPatchPlan = plan_git_dep_patch(src, GitDepUpdate { dep_name: dep_name.clone(), new_tag: new_tag.clone(), new_version: new_ver.clone() })?
+    apply_git_dep_patch(src, plan, new_tag, new_ver)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_plan_version(src: str, new_ver: str) -> VersionPatchPlan fails { PatchError } {
+    plan_version_patch(src, new_ver)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_plan_git_dep(src: str, target: GitDepUpdate) -> GitDepPatchPlan fails { PatchError } {
+    plan_git_dep_patch(src, target)?
+}
+
+test "parse_minimal_package_defaults_version" {
+    let pkg: ParsedPackage = parse_package_manifest("Package { name: \"app\" }")?
+    assert pkg.name.value == "app"
+    assert pkg.version_or_default() == "0.1.0"
+    assert !pkg.version_is_inherited()
+    assert pkg.deps.is_empty()
+    assert pkg.test_deps.is_empty()
+}
+
+test "parse_full_package_all_sources_strings_and_comments" {
+    let lines: Vec<str> = [
+        "/// Package doc comment"
+        "Package {"
+        "    // Keep this comment"
+        "    name: \"demo\","
+        "    version: \"1.2.3-rc.1+build.7\","
+        "    entry: r\"demo.main\","
+        "    src: r#\"src/alt\"#,"
+        "    caps: [.Fs, .Net],"
+        "    test_caps: [.Stdio],"
+        "    deps: ["
+        "        Dep { name: \"regex\", source: .Blood },"
+        "        Dep { name: \"shared\", source: .Path { path: \"../shared\" } },"
+        "        Dep { name: \"ws_lib\" },"
+        "        Dep { name: \"remote\", source: .Git { url: \"https://example.com/r.git\", tag: \"v0.4.0\", version: \"0.4.0\", path: \"pkg/r\" }, allow_ffi: true, caps: [.Net] },"
+        "    ],"
+        "    test_deps: ["
+        "        Dep { name: \"verify\", source: Source.Blood },"
+        "    ],"
+        "    batches: [Batch { name: \"tests\", marks: [.Test], include: [\"tests/*.blood\"] }],"
+        "    trust: .Standard,"
+        "    description: \"\"\"line1\nline2\"\"\","
+        "}"
+    ]
+    let src: str = std.text.join(lines, "\n")
+    let pkg: ParsedPackage = parse_package_manifest(src)?
+    assert pkg.name.value == "demo"
+    assert pkg.version_or_default() == "1.2.3-rc.1+build.7"
+    match pkg.entry {
+        .Some(ef) => assert ef.value == "demo.main"
+        .None => assert false
+    }
+    assert pkg.src.is_some()
+    assert pkg.deps.len() == 4
+    assert pkg.test_deps.len() == 1
+    assert pkg.test_deps[0].is_test_dep
+    assert pkg.deps[3].allow_ffi
+    match pkg.deps[3].source {
+        .Git { url, tag, version, path, .. } => {
+            assert url.is_some()
+            assert tag.is_some()
+            assert version.is_some()
+            assert path.is_some()
+        }
+        _ => assert false
+    }
+}
+
+test "parse_package_rejects_overlap_and_malformed_manifests" {
+    let overlap: str = "Package { name: \"bad\", deps: [Dep { name: \"x\" }], test_deps: [Dep { name: \"x\" }] }"
+    assert (try parse_package_manifest(overlap)).is_err()
+    assert (try parse_package_manifest("Workspace { members: [\"pkg/*\"] }")).is_err()
+    assert (try parse_package_manifest("Package { version: \"0.1.0\" }")).is_err()
+    assert (try parse_package_manifest("Package { name: \"unclosed\"")).is_err()
+    assert (try parse_package_manifest("Package { name: \"bad\nline\" }")).is_err()
+    assert (try parse_package_manifest("Package { name: \"ok\" } trailing")).is_err()
+    assert (try parse_package_manifest("Package { name: \"x\", deps: [Dep { name: \"p\", source: .Path {} }] }")).is_err()
+}
+
+test "parse_workspace_and_lock_manifests" {
+    let ws: ParsedWorkspace = parse_workspace_manifest(
+        "/// WS\nWorkspace {\n    members: [\"pkg/*\", \"tools/**\"],\n    default: [\"pkg/cli\"],\n    version: \"2.0.0\",\n}\n"
+    )?
+    assert ws.members.len() == 2
+    assert ws.default_members.len() == 1
+    assert ws.version.is_some()
+    assert (try parse_workspace_manifest("Workspace { default: [\"a\"] }")).is_err()
+
+    let lock_real: str = "Lock {\n  deps: [\n    LockedDep {\n      name: \"regex\"\n      url: \"https://github.com/anomalyco/blood.git\"\n      version: \"0.1.0\"\n      ref: \"refs/tags/v0.0.19\"\n      commit: \"2d107f137191b2c89b36998034017627a48fbf34\"\n      hash: \"blake3:414ca27c\"\n      path: \"pkg/regex\"\n    }\n  ]\n}\n"
+    let parsed_lock: ParsedLock = parse_lock_manifest(lock_real)?
+    assert parsed_lock.deps.len() == 1
+    assert parsed_lock.deps[0].name == "regex"
+    assert parsed_lock.deps[0].ref_name == .Some("refs/tags/v0.0.19")
+
+    let lock_v2: str = "PackageLock {\n  schema_version: 2\n  root_digest: \"abc\"\n  deps: [LockedDep { name: \"a\", version: \"1.0.0\", deps: [\"b\"] }]\n}\n"
+    let parsed_v2: ParsedLock = parse_lock_manifest(lock_v2)?
+    assert parsed_v2.schema_version == .Some(2)
+    assert parsed_v2.root_digest == .Some("abc")
+    assert parsed_v2.deps[0].deps.len() == 1
+}
+
+test "patch_version_preserves_comments_indent_commas_and_dep_versions" {
+    let orig_lines: Vec<str> = [
+        "/// Header doc"
+        "Package {"
+        "    name: \"demo\", // was version \"0.1.0\""
+        "    version: \"0.1.0\", // bump target"
+        "    src: \"v0.1.0\","
+        "    deps: ["
+        "        // Must not change dep version \"0.1.0\""
+        "        Dep { name: \"other\", source: .Git { url: \"https://ex.test/o\", version: \"0.1.0\", tag: \"v0.1.0\" } },"
+        "    ],"
+        "}"
+        ""
+    ]
+    let exp_lines: Vec<str> = [
+        "/// Header doc"
+        "Package {"
+        "    name: \"demo\", // was version \"0.1.0\""
+        "    version: \"1.2.3\", // bump target"
+        "    src: \"v0.1.0\","
+        "    deps: ["
+        "        // Must not change dep version \"0.1.0\""
+        "        Dep { name: \"other\", source: .Git { url: \"https://ex.test/o\", version: \"0.1.0\", tag: \"v0.1.0\" } },"
+        "    ],"
+        "}"
+        ""
+    ]
+    let orig: str = std.text.join(orig_lines, "\n")
+    let expected: str = std.text.join(exp_lines, "\n")
+    assert expect_patch_ok(orig, "1.2.3")? == expected
+}
+
+test "patch_version_preserves_crlf_and_inserts_omitted_version" {
+    let orig_crlf: str = "/// CRLF\r\nPackage {\r\n\tname: \"win\"\r\n\tversion: \"0.1.0\"\r\n}\r\n"
+    let expected_crlf: str = "/// CRLF\r\nPackage {\r\n\tname: \"win\"\r\n\tversion: \"0.2.0\"\r\n}\r\n"
+    assert expect_patch_ok(orig_crlf, "0.2.0")? == expected_crlf
+
+    let omit_lf: str = "Package {\n    name: \"app\"\n    caps: []\n}\n"
+    assert expect_patch_ok(omit_lf, "0.3.0")? == "Package {\n    name: \"app\"\n    version: \"0.3.0\"\n    caps: []\n}\n"
+
+    let omit_crlf: str = "Package {\r\n\tname: \"app\",\r\n\tcaps: [],\r\n}\r\n"
+    assert expect_patch_ok(omit_crlf, "0.3.0")? == "Package {\r\n\tname: \"app\",\r\n\tversion: \"0.3.0\",\r\n\tcaps: [],\r\n}\r\n"
+
+    assert expect_patch_ok("Package { name: \"app\" }", "0.4.0")? == "Package { name: \"app\", version: \"0.4.0\" }"
+    assert expect_patch_ok("Package { name: \"app\", }", "0.4.0")? == "Package { name: \"app\", version: \"0.4.0\", }"
+}
+
+test "patch_git_dep_and_workspace_version_and_rejections" {
+    let lines: Vec<str> = [
+        "Package {"
+        "    name: \"app\""
+        "    version: \"0.1.0\""
+        "    deps: ["
+        "        // keep comment"
+        "        Dep { name: \"core\", source: .Git { url: \"github:six-tech/repo\", tag: \"v0.1.0\", version: \"0.1.0\" } }"
+        "        Dep { name: \"util\", source: .Git { url: \"github:six-tech/u\", branch: \"main\" } }"
+        "    ]"
+        "}"
+        ""
+    ]
+    let src: str = std.text.join(lines, "\n")
+    let patched_core: str = expect_git_patch_ok(src, "core", "v0.2.0", "0.2.0")?
+    assert patched_core.contains("tag: \"v0.2.0\", version: \"0.2.0\"")
+    assert patched_core.contains("// keep comment")
+    assert patched_core.contains("version: \"0.1.0\"")
+
+    let patched_util: str = expect_git_patch_ok(src, "util", "v1.0.0", "")?
+    assert patched_util.contains("branch: \"main\", tag: \"v1.0.0\"")
+
+    let ws_src: str = "Workspace {\n    version: \"0.1.0\"\n    members: [\"pkg/*\"]\n}\n"
+    let ws_plan: VersionPatchPlan = plan_workspace_version_patch(ws_src, "0.9.0")?
+    let ws_patched: str = apply_workspace_version_patch(ws_src, ws_plan, "0.9.0")?
+    assert ws_patched == "Workspace {\n    version: \"0.9.0\"\n    members: [\"pkg/*\"]\n}\n"
+
+    assert (try plan_version_patch("Package { name: \"x\", version: .Workspace }", "1.0.0")).is_err()
+    assert (try plan_git_dep_patch(src, GitDepUpdate { dep_name: "missing", new_tag: "v1.0.0", new_version: "1.0.0" })).is_err()
+    assert (try plan_git_dep_patch("Package { name: \"x\", deps: [Dep { name: \"p\", source: .Path { path: \"../p\" } }] }", GitDepUpdate { dep_name: "p", new_tag: "v1.0.0", new_version: "1.0.0" })).is_err()
+}
+
+test "semver_validation_and_apply_patches_safety" {
+    assert is_valid_semver("0.0.0")
+    assert is_valid_semver("1.2.3")
+    assert is_valid_semver("1.2.3-alpha.1+build.42")
+    assert !is_valid_semver("")
+    assert !is_valid_semver("v1.2.3")
+    assert !is_valid_semver("1.2")
+    assert !is_valid_semver("01.2.3")
+    assert !is_valid_semver("1.2.3-01")
+    assert !is_valid_semver("1.2.3\"")
+    assert (try plan_version_patch("Package { name: \"a\", version: \"0.1.0\" }", "not-semver")).is_err()
+
+    let overlap: Vec<PatchOp> = [
+        PatchOp { start: 0, end: 5, replacement: "a" }
+        PatchOp { start: 3, end: 7, replacement: "b" }
+    ]
+    assert (try apply_patches("0123456789", overlap.view_of())).is_err()
+    let oob: Vec<PatchOp> = [PatchOp { start: 0, end: 99, replacement: "a" }]
+    assert (try apply_patches("short", oob.view_of())).is_err()
+}
+
+test "zero_alloc_manifest_patch_planning" {
+    let manifest: str = "/// Doc\nPackage {\n    name: \"z\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"c\", source: .Git { url: \"u\", tag: \"v0.1.0\", version: \"0.1.0\" } }]\n}\n"
+    let vp: VersionPatchPlan = zero_alloc_plan_version(manifest, "0.2.0")?
+    assert vp.kind == .ReplaceValue
+    let gp: GitDepPatchPlan = zero_alloc_plan_git_dep(manifest, GitDepUpdate { dep_name: "c", new_tag: "v0.2.0", new_version: "0.2.0" })?
+    assert gp.tag_edit.is_some()
+    assert gp.version_edit.is_some()
+    assert backend_version() == "0.1.0"
+}

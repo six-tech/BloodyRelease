@@ -1,0 +1,469 @@
+// Full port of all 20 upstream release-plz git_cmd unit tests using real local temp git repos.
+namespace bloody_host_tests
+
+priv fn init_test_repo(dir: str) -> bloody_host.GitRepo needs { bloody_core.Process, std.sys.Fs } fails { bloody_core.GitError, std.sys.IoError } {
+    let _ = bloody_host.git_in_dir(dir, ["init"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "user.name", "author_name"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "user.email", "author@example.com"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "commit.gpgsign", "false"])?
+    let _ = bloody_host.git_in_dir(dir, ["config", "tag.gpgsign", "false"])?
+    std.sys.write_text(std.path.join(dir, "README.md"), "# my awesome project")?
+    let _ = bloody_host.git_in_dir(dir, ["add", "."])?
+    let _ = bloody_host.git_in_dir(dir, ["commit", "-m", "add README"])?
+    bloody_host.GitRepo.open(dir)?
+}
+
+priv fn commit_file_at(repo: bloody_host.GitRepo, subdir: str, name: str, date: str) needs { bloody_core.Process, std.sys.Fs } fails { bloody_core.GitError, std.sys.IoError } {
+    let file_path: str = std.path.join(std.path.join(repo.directory, subdir), name)
+    std.sys.write_text(file_path, name)?
+    let _ = repo.git(["add", "."])?
+    let _ = repo.git_at(["commit", "-m", name.clone()], date)?
+}
+
+priv fn commit_merge_at(repo: bloody_host.GitRepo, branch: str, date: str) needs { bloody_core.Process } fails { bloody_core.GitError } {
+    let _ = repo.git_at(["merge", "--no-ff", "-m", "merge ${branch}", branch.clone()], date)?
+}
+
+priv struct KeepMine {
+    base: str
+    discarded: str
+    mine: str
+}
+
+priv fn keep_mine_merge(repo: bloody_host.GitRepo, subdir: str) -> KeepMine needs { bloody_core.Process, std.sys.Fs } fails { bloody_core.GitError, std.sys.IoError } {
+    let main_branch: str = repo.original_branch.clone()
+    commit_file_at(repo, subdir, "base", "2024-01-01T00:00:00 +0000")?
+    let base: str = repo.current_commit_hash()?
+    let _ = repo.git(["checkout", "-b", "feature"])?
+    commit_file_at(repo, subdir, "discarded", "2024-01-01T00:00:01 +0000")?
+    let discarded: str = repo.current_commit_hash()?
+    let _ = repo.git(["checkout", main_branch])?
+    commit_file_at(repo, subdir, "mine", "2024-01-01T00:00:02 +0000")?
+    let mine: str = repo.current_commit_hash()?
+    let _ = repo.git_at(["merge", "-s", "ours", "-m", "merge feature", "feature"], "2024-01-01T00:00:03 +0000")?
+    KeepMine { base: base, discarded: discarded, mine: mine }
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for i in 0..xs.len {
+        if xs[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+test "1 commit_limit_keeps_the_newest_commit_of_every_branch" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("br-gitcmd-1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.Fs.make_dir_all(dir.join("pkg")?)?
+        let main_branch = repo.original_branch.clone()
+        commit_file_at(repo, "pkg", "base", "2024-01-01T00:00:00 +0000")?
+        let _ = repo.git(["branch", "other"])?
+        commit_file_at(repo, "pkg", "a1", "2024-01-01T00:00:01 +0000")?
+        commit_file_at(repo, "pkg", "a2", "2024-01-01T00:00:03 +0000")?
+        commit_file_at(repo, "pkg", "a3", "2024-01-01T00:00:05 +0000")?
+        let a3 = repo.current_commit_hash()?
+        let _ = repo.git(["checkout", "other"])?
+        commit_file_at(repo, "pkg", "b1", "2024-01-01T00:00:02 +0000")?
+        commit_file_at(repo, "pkg", "b2", "2024-01-01T00:00:04 +0000")?
+        commit_file_at(repo, "pkg", "b3", "2024-01-01T00:00:06 +0000")?
+        let b3 = repo.current_commit_hash()?
+        let _ = repo.git(["checkout", main_branch])?
+        commit_merge_at(repo, "other", "2024-01-01T00:00:07 +0000")?
+        let merge = repo.current_commit_hash()?
+        let got = repo.commits_at_paths("HEAD", [], ["pkg"], .Some(3u64))?
+        assert got == [merge, b3, a3]
+    }
+    }
+}
+
+test "2 full_history_ancestors_keep_the_parent_a_simplified_walk_drops" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.Fs.make_dir_all(dir.join("pkg")?)?
+        let km = keep_mine_merge(repo, "pkg")?
+        assert(repo.is_ancestor(km.discarded, "HEAD"))
+        let full = repo.ancestors_at_paths("HEAD", [], ["pkg"])?
+        assert(vec_contains_str(full.view_of(), km.discarded))
+        let simplified = repo.commits_at_paths("HEAD", [], ["pkg"], .None)?
+        assert(!vec_contains_str(simplified.view_of(), km.discarded))
+    }
+    }
+}
+
+test "3 simplified_parents_start_at_the_first_kept_commit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-3")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.Fs.make_dir_all(dir.join("pkg")?)?
+        let km = keep_mine_merge(repo, "pkg")?
+        let all = repo.parents_at_paths("HEAD", [], ["pkg"], .None)?
+        assert all.len() == 2u64
+        assert all[0].id == km.mine
+        assert all[0].parents == [km.base.clone()]
+        assert all[1].id == km.base
+        assert all[1].parents.len() == 0u64
+        let excl = repo.parents_at_paths("HEAD", [km.base.clone()], ["pkg"], .None)?
+        assert excl.len() == 1u64
+        assert excl[0].id == km.mine
+        assert excl[0].parents == [km.base]
+    }
+    }
+}
+
+test "4 history_messages_equal_the_messages_of_checked_out_commits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-4")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let messages: [str] = [
+            "feat: first\n\ncommit 0000000000000000000000000000000000000000\n",
+            "  fix: second  \n\n",
+            "",
+        ]
+        for i in 0..messages.len {
+            std.sys.write_text(dir.join("file")?, messages[i])?
+            let _ = repo.git(["add", "."])?
+            let _ = repo.git_output_with_input(
+                ["commit", "--cleanup=verbatim", "--allow-empty-message", "-F", "-"],
+                std.bytes.of_str(messages[i]).view_of(),
+            )?
+        }
+        let commits = repo.parents_at_paths("HEAD", [], ["file"], .None)?
+        assert commits.len() == 3u64
+        for i in 0..commits.len() {
+            repo.checkout(commits[i].id)?
+            assert commits[i].message()? == repo.current_commit_message()?
+        }
+    }
+    }
+}
+
+test "5 input_that_git_does_not_read_is_not_an_error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-5")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_097_152)
+        for _ in 0..131_072 {
+            big.push_bytes(b"x\nx\nx\nx\nx\nx\nx\nx\n")
+        }
+        let _ = repo.git_output_with_input(["rev-parse", "HEAD"], big.view_of())?
+    }
+    }
+}
+
+test "6 git_error_is_reported_after_invalid_utf8_output" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-6")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let blob = repo.git(["rev-parse", "HEAD:README.md"])?
+        let entry: std.bytes.Bytes = std.bytes.Bytes.new()
+        entry.push_str("100644 ${blob}\tinvalid-")
+        entry.push_byte(0xFFu8)
+        entry.push_byte('\n')
+        let _ = repo.git_output_with_input(["update-index", "--index-info"], entry.view_of())?
+        let _ = repo.git(["commit", "-m", "add invalid UTF-8 path"])?
+        let commit = repo.current_commit_hash()?
+        let missing = "0000000000000000000000000000000000000001"
+        let input_str = "${commit}\n${commit} ${missing}\n"
+        let err_msg: str = try {
+            let _ = repo.git_output_with_input(["diff-tree", "-r", "-z", "--always", "--stdin"], std.bytes.of_str(input_str).view_of())?
+            ""
+        } catch {
+            bloody_core.GitError.CommandFailed { message } => message
+            bloody_core.GitError.NotARepo { .. } => "unexpected NotARepo"
+            bloody_core.GitError.DirtyWorktree { .. } => "unexpected DirtyWorktree"
+            bloody_core.GitError.RefNotFound { .. } => "unexpected RefNotFound"
+            bloody_core.GitError.InvalidState { .. } => "unexpected InvalidState"
+        }
+        assert(err_msg.contains("fatal: unable to parse commit ${missing}"))
+    }
+    }
+}
+
+test "7 full_history_ancestors_exclude_each_release_boundary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-7")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.Fs.make_dir_all(dir.join("pkg")?)?
+        let main_branch = repo.original_branch.clone()
+        commit_file_at(repo, "pkg", "base", "2024-01-01T00:00:00 +0000")?
+        let _ = repo.git(["branch", "feature"])?
+        commit_file_at(repo, "pkg", "tagged", "2024-01-01T00:00:01 +0000")?
+        let tagged = repo.current_commit_hash()?
+        commit_file_at(repo, "pkg", "mine", "2024-01-01T00:00:02 +0000")?
+        let mine = repo.current_commit_hash()?
+        let _ = repo.git(["checkout", "feature"])?
+        commit_file_at(repo, "pkg", "published", "2024-01-01T00:00:03 +0000")?
+        let published = repo.current_commit_hash()?
+        commit_file_at(repo, "pkg", "discarded", "2024-01-01T00:00:04 +0000")?
+        let discarded = repo.current_commit_hash()?
+        let _ = repo.git(["checkout", main_branch])?
+        let _ = repo.git_at(["merge", "-s", "ours", "-m", "merge feature", "feature"], "2024-01-01T00:00:05 +0000")?
+        let merge = repo.current_commit_hash()?
+        let missing = "0000000000000000000000000000000000000000"
+        assert repo.ancestors_at_paths("HEAD", [missing.clone()], ["pkg"])? == repo.ancestors_at_paths("HEAD", [], ["pkg"])?
+        let ancestors = repo.ancestors_at_paths("HEAD", [tagged, published, missing], ["pkg"])?
+        assert ancestors.len() == 3u64
+        assert(vec_contains_str(ancestors.view_of(), merge))
+        assert(vec_contains_str(ancestors.view_of(), mine))
+        assert(vec_contains_str(ancestors.view_of(), discarded))
+    }
+    }
+}
+
+test "8 detached_head_is_restored_after_checking_out_history" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-8")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let prev = repo.current_commit_hash()?
+        let _ = repo.git(["checkout", "--detach"])?
+        let _ = repo.git(["commit", "--allow-empty", "-m", "detached commit"])?
+        let orig = repo.current_commit_hash()?
+        let _ = repo.git(["remote", "add", "origin", "https://github.com/test/project.git"])?
+        let reopened = bloody_host.GitRepo.open(dir.path())?
+        assert reopened.original_branch == orig
+        assert reopened.original_remote == "origin"
+        assert reopened.original_remote_url()? == "https://github.com/test/project.git"
+        reopened.checkout(prev)?
+        reopened.checkout_head()?
+        assert reopened.current_commit_hash()? == orig
+        assert(reopened.is_head_detached()?)
+    }
+    }
+}
+
+test "9 configured_upstream_is_used" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-9")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let _ = repo.git(["remote", "add", "upstream", "https://github.com/test/project.git"])?
+        let _ = repo.git(["update-ref", "refs/remotes/upstream/release/stable", "HEAD"])?
+        let _ = repo.git(["branch", "--set-upstream-to=upstream/release/stable"])?
+        let reopened = bloody_host.GitRepo.open(dir.path())?
+        assert reopened.original_remote == "upstream"
+        assert reopened.original_branch == "release/stable"
+    }
+    }
+}
+
+test "10 inexistent_previous_commit_detected" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-10")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let f1 = dir.join("file1.txt")?
+        let failed: bool = try {
+            repo.checkout_previous_commit_at_paths([f1])?
+            false
+        } catch {
+            bloody_core.GitError.CommandFailed { .. } => true
+            bloody_core.GitError.NotARepo { .. } => false
+            bloody_core.GitError.DirtyWorktree { .. } => false
+            bloody_core.GitError.RefNotFound { .. } => false
+            bloody_core.GitError.InvalidState { .. } => false
+        }
+        assert(failed)
+    }
+    }
+}
+
+test "11 previous_commit_is_retrieved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-11")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let f1 = dir.join("file1.txt")?
+        let f2 = dir.join("file2.txt")?
+        std.sys.write_text(f2, "Hello, file2!-1")?
+        repo.add_all_and_commit("file2-1")?
+        std.sys.write_text(f1, "Hello, file1!")?
+        repo.add_all_and_commit("file1")?
+        std.sys.write_text(f2, "Hello, file2!-2")?
+        repo.add_all_and_commit("file2-2")?
+        repo.checkout_previous_commit_at_paths([f2])?
+        assert repo.current_commit_message()? == "file2-1"
+    }
+    }
+}
+
+test "12 commit_range_ignores_missing_but_not_unreachable_boundaries" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-12")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let rel = "file.blood"
+        std.sys.write_text(dir.join(rel)?, "shared")?
+        repo.add_all_and_commit("shared change")?
+        let shared = repo.current_commit_hash()?
+        let _ = repo.git(["checkout", "-b", "release"])?
+        std.sys.write_text(dir.join(rel)?, "other branch")?
+        repo.add_all_and_commit("release on another branch")?
+        let release = repo.current_commit_hash()?
+        repo.checkout_head()?
+        std.sys.write_text(dir.join(rel)?, "local change")?
+        repo.add_all_and_commit("local change")?
+        let local = repo.current_commit_hash()?
+        assert repo.commits_at_paths("HEAD", ["0000000000000000000000000000000000000000"], [rel.clone()], .None)? == [local.clone(), shared]
+        assert repo.commits_at_paths("HEAD", [release], [rel], .None)? == [local]
+    }
+    }
+}
+
+test "13 commit_range_uses_the_given_tip_and_exclusions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-13")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let rel = "file.blood"
+        let msgs: [str] = ["tagged", "published", "unreleased"]
+        let commits: Vec<str> = []
+        for i in 0..msgs.len {
+            std.sys.write_text(dir.join(rel)?, msgs[i])?
+            repo.add_all_and_commit(msgs[i])?
+            commits.push(repo.current_commit_hash()?)
+        }
+        repo.checkout(commits[0])?
+        assert repo.commits_at_paths(commits[2], [commits[0].clone(), commits[1].clone()], [rel], .None)? == [commits[2].clone()]
+    }
+    }
+}
+
+test "14 current_commit_is_retrieved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-14")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let msg = "feat: my feature\n\n        message\n\n        footer: small note"
+        std.sys.write_text(dir.join("file1.txt")?, "Hello, file1!")?
+        repo.add_all_and_commit(msg)?
+        assert repo.current_commit_message()? == msg
+    }
+    }
+}
+
+test "15 clean_project_is_recognized" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-15")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        repo.is_clean()?
+    }
+    }
+}
+
+test "16 dirty_project_is_recognized" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-16")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.write_text(dir.join("file1.txt")?, "Hello, file1!")?
+        let is_dirty: bool = try {
+            repo.is_clean()?
+            false
+        } catch {
+            bloody_core.GitError.DirtyWorktree { .. } => true
+            bloody_core.GitError.CommandFailed { .. } => false
+            bloody_core.GitError.NotARepo { .. } => false
+            bloody_core.GitError.RefNotFound { .. } => false
+            bloody_core.GitError.InvalidState { .. } => false
+        }
+        assert(is_dirty)
+    }
+    }
+}
+
+test "17 changes_files_except_typechanges_are_detected" {
+    let status_out = "T CHANGELOG.md\nM README.md\nA  crates\nD  crates/git_cmd/CHANGELOG.md\n"
+    let got = bloody_host.changed_files_from_porcelain(status_out, true)
+    assert got == ["README.md", "crates", "crates/git_cmd/CHANGELOG.md"]
+}
+
+test "18 existing_tag_is_recognized" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-18")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.write_text(dir.join("file1.txt")?, "Hello, file1!")?
+        repo.add_all_and_commit("file1")?
+        let _ = repo.tag("v1.0.0", "test")?
+        assert(repo.tag_exists("v1.0.0")?)
+    }
+    }
+}
+
+test "19 non_existing_tag_is_recognized" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-19")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        std.sys.write_text(dir.join("file1.txt")?, "Hello, file1!")?
+        repo.add_all_and_commit("file1")?
+        let _ = repo.tag("v1.0.0", "test")?
+        assert(!repo.tag_exists("v2.0.0")?)
+    }
+    }
+}
+
+test "20 tags_are_retrieved" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let base_env = std.sys.Env.vars()
+        provide { bloody_host.Process.SystemWithEnv(move base_env) } {
+        let dir = std.r#test.TempDir.with_prefix("br-gitcmd-20")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = init_test_repo(dir.path())?
+        let _ = repo.tag("v1.0.0", "test")?
+        std.sys.write_text(dir.join("file1.txt")?, "Hello, file1!")?
+        repo.add_all_and_commit("file1")?
+        let _ = repo.tag("v1.0.1", "test2")?
+        assert repo.get_all_tags() == ["v1.0.0", "v1.0.1"]
+    }
+    }
+}

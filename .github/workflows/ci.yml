@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+
+jobs:
+  test:
+    name: Blood check, lint, build & tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Clang 16+ & libcurl dev headers (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+          clang --version
+          curl-config --version
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ runner.arch }}-v${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH & print version
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Type-check workspace
+        run: blood check
+
+      - name: Lint workspace sources & tests (zero findings)
+        run: |
+          set -euo pipefail
+          out=$(blood lint --json \
+            pkg/bloody_core/src/ pkg/bloody_core/tests/ \
+            pkg/bloody_blood/src/ pkg/bloody_blood/tests/ \
+            pkg/bloody_http/src/ pkg/bloody_http/tests/ \
+            pkg/bloody_host/src/ pkg/bloody_host/tests/ \
+            pkg/bloody_cli/src/ pkg/bloody_cli/tests/)
+          echo "$out"
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const count = Number(data.count ?? (Array.isArray(data.findings) ? data.findings.length : 0));
+            const warnings = Number(data.warnings ?? 0);
+            const advice = Number(data.advice ?? 0);
+            if (count !== 0 || warnings !== 0 || advice !== 0) {
+              console.error(`Lint failed: count=${count} warnings=${warnings} advice=${advice}`);
+              process.exit(1);
+            }
+          ' "$out"
+
+      - name: Build bloody-release CLI
+        run: blood build pkg/bloody_cli
+
+      - name: Run full dev test suite
+        run: blood test --all-reaching
+
+      - name: Run full release test suite (incl. @budget proofs)
+        run: blood test --release --all-reaching

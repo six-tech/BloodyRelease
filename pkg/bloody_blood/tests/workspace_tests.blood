@@ -1,0 +1,423 @@
+// Scoped integration tests for workspace_discovery, verify_gate, BloodBackend, and Wave 0 fixtures.
+namespace bloody_blood
+
+priv struct WsFsState {
+    pub files: Map<str, Vec<u8>>
+    pub dirs: Set<str>
+}
+
+priv fn ws_fs_new() -> WsFsState {
+    let dirs: Set<str> = Set.new()
+    let _ = dirs.insert(".")
+    WsFsState { files: Map.new(), dirs: move dirs }
+}
+
+priv fn ws_fs_put_text(mut st: WsFsState, path: str, content: str) {
+    let norm: str = norm_rel_path(path)
+    st.files.insert(norm.clone(), std.bytes.of_str(content))
+    let p: str = manifest_dir(norm)
+    loop (cur: str = p) {
+        let _ = st.dirs.insert(cur.clone())
+        if cur == "." || cur.is_empty() {
+            break
+        }
+        let next: str = manifest_dir(cur)
+        if next == cur {
+            break
+        }
+        continue(next)
+    }
+}
+
+priv fn ws_fs_read_text(state: view Shared<Mutex<WsFsState>>, path: str) -> str fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let opt: Option<Vec<u8>> = Shared.with_mutex(state) { mut st =>
+        match st.files.get_view(norm) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    }
+    let .Some(bytes) = opt else { fail .NotFound { path: path.clone() } }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail .Io { message: "invalid utf8" }
+    }
+}
+
+priv fn ws_fs_read_bytes(state: view Shared<Mutex<WsFsState>>, path: str) -> Vec<u8> fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let opt: Option<Vec<u8>> = Shared.with_mutex(state) { mut st =>
+        match st.files.get_view(norm) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    }
+    let .Some(bytes) = opt else { fail .NotFound { path: path.clone() } }
+    bytes
+}
+
+priv fn ws_fs_write_bytes(state: view Shared<Mutex<WsFsState>>, path: str, content: [u8]) {
+    let norm: str = norm_rel_path(path)
+    let owned: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    for i in 0..content.len() {
+        owned.push(content[i])
+    }
+    Shared.with_mutex(state) { mut st =>
+        st.files.insert(norm.clone(), move owned)
+        let _ = st.dirs.insert(manifest_dir(norm))
+    }
+}
+
+priv fn ws_fs_exists(state: view Shared<Mutex<WsFsState>>, path: str) -> bool {
+    let norm: str = norm_rel_path(path)
+    Shared.with_mutex(state) { mut st => st.files.contains(norm) || st.dirs.contains(norm) }
+}
+
+priv fn ws_fs_is_dir(state: view Shared<Mutex<WsFsState>>, path: str) -> bool {
+    let norm: str = norm_rel_path(path)
+    Shared.with_mutex(state) { mut st => st.dirs.contains(norm) }
+}
+
+priv fn ws_fs_list_dir(state: view Shared<Mutex<WsFsState>>, path: str) -> Vec<str> fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let prefix: str = if norm == "." { "" } else { "${norm}/" }
+    let (found, names): (bool, Vec<str>) = Shared.with_mutex(state) { mut st =>
+        if !st.dirs.contains(norm) {
+            (false, [])
+        } else {
+            let seen: Set<str> = Set.new()
+            let out: Vec<str> = []
+            let keys: [str] = st.files.keys_view()
+            for i in 0..keys.len() {
+                let k: view str = keys[i]
+                if prefix.is_empty() || k.starts_with(prefix) {
+                    let rest: view str = k[prefix.len()..k.len()]
+                    let rb: [u8] = rest
+                    let stop: u64 = for j in 0..rb.len() {
+                        if rb[j] == '/' { break j }
+                    } else { rb.len() }
+                    let child_v: view str = rest[0..stop]
+                    let child: str = child_v.to_owned()
+                    if !child.is_empty() && seen.insert(child.clone()) {
+                        out.push(child)
+                    }
+                }
+            }
+            let dir_items: [str] = st.dirs.items_view()
+            for i in 0..dir_items.len() {
+                let d: view str = dir_items[i]
+                if prefix.is_empty() || d.starts_with(prefix) {
+                    let rest: view str = d[prefix.len()..d.len()]
+                    if !rest.is_empty() {
+                        let rb: [u8] = rest
+                        let stop: u64 = for j in 0..rb.len() {
+                            if rb[j] == '/' { break j }
+                        } else { rb.len() }
+                        let child_v: view str = rest[0..stop]
+                        let child: str = child_v.to_owned()
+                        if !child.is_empty() && seen.insert(child.clone()) {
+                            out.push(child)
+                        }
+                    }
+                }
+            }
+            (true, out)
+        }
+    }
+    if !found { fail .NotFound { path: path.clone() } }
+    names
+}
+
+priv layer WsFs(move state: Shared<Mutex<WsFsState>>): bloody_core.Fs {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } { ws_fs_read_text(state, path)? }
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } { ws_fs_read_bytes(state, path)? }
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } { ws_fs_write_bytes(state, path, content) }
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } { ws_fs_write_bytes(state, path, content) }
+    fn exists(path: str) -> bool { ws_fs_exists(state, path) }
+    fn is_dir(path: str) -> bool { ws_fs_is_dir(state, path) }
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } { ws_fs_list_dir(state, path)? }
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => let _ = st.dirs.insert(norm.clone()) }
+    }
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => let _ = st.files.remove(norm) }
+    }
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => let _ = st.dirs.remove(norm) }
+    }
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } { "tmp/${prefix}" }
+}
+
+priv struct WsGitState {
+    pub clean: bool
+    pub changed: Vec<str>
+}
+
+priv layer WsGit(move state: Shared<Mutex<WsGitState>>): bloody_core.Git {
+    fn repo_root(path: str) -> str fails { bloody_core.GitError } { path.clone() }
+    fn current_branch(repo: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        .Some("main")
+    }
+    fn is_clean(repo: str) -> bool fails { bloody_core.GitError } {
+        let _ = repo
+        Shared.with_mutex(state) { mut st => st.clean }
+    }
+    fn head_commit(repo: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        "abc"
+    }
+    fn remote_url(repo: str, remote: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = remote
+        ""
+    }
+    fn list_tags(repo: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo
+        []
+    }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = tag
+        .None
+    }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<bloody_core.RawCommit> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = from_ref
+        let _ = to_ref
+        let _ = paths
+        let _ = max_count
+        []
+    }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = shas
+        Map.new()
+    }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = git_ref
+        let _ = rel_path
+        .None
+    }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = base_ref
+        let _ = head_ref
+        let _ = prefix
+        Shared.with_mutex(state) { mut st => st.changed.clone() }
+    }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = branch
+        let _ = create
+    }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = message
+        "sha"
+    }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = tag
+        let _ = message
+    }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = remote
+        let _ = refspec
+        let _ = force
+    }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = dir
+        let _ = git_ref
+    }
+    fn remove_worktree(repo: str, dir: str) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = dir
+    }
+}
+
+priv struct WsProcState {
+    pub calls: Vec<str>
+    pub next_exit: i32
+    pub fail_spawn: bool
+}
+
+priv fn ws_proc_run(
+    state: view Shared<Mutex<WsProcState>>
+    program: str
+    args: [str]
+) -> bloody_core.ProcessOutput fails { bloody_core.ProcessError } {
+    let joined: Vec<str> = [program.clone()]
+    for i in 0..args.len() {
+        joined.push(args[i].clone())
+    }
+    let cmd_line: str = std.text.join(joined, " ")
+    let (should_fail, code): (bool, i32) = Shared.with_mutex(state) { mut st =>
+        st.calls.push(cmd_line)
+        (st.fail_spawn, st.next_exit)
+    }
+    if should_fail {
+        fail .SpawnFailed { message: "blood not found" }
+    }
+    let err_bytes: Vec<u8> = if code != 0 { std.bytes.of_str("lint error") } else { [] }
+    bloody_core.ProcessOutput { exit_code: code, stdout: [], stderr: err_bytes }
+}
+
+priv layer WsProc(move state: Shared<Mutex<WsProcState>>): bloody_core.Process {
+    fn run(program: str, args: [str], cwd: Option<str>, env: [bloody_core.HttpHeader]) -> bloody_core.ProcessOutput fails { bloody_core.ProcessError } {
+        let _ = cwd
+        let _ = env
+        ws_proc_run(state, program, args)?
+    }
+}
+
+priv fn load_fixture_into_mem(mut st: WsFsState, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for i in 0..entries.len() {
+        let entry: view std.sys.DirEntry = entries[i]
+        let child: str = "${dir}/${entry.name}"
+        if entry.kind == .Dir {
+            load_fixture_into_mem(mut st, child)?
+        } else {
+            let raw: Vec<u8> = std.sys.Fs.read(child)?
+            let txt_opt: Option<str> = try { .Some(std.text.from_utf8(raw)?) } catch { std.Malformed { .. } => .None }
+            match txt_opt {
+                .Some(txt) => ws_fs_put_text(mut st, child, txt)
+                .None => continue
+            }
+        }
+    }
+}
+
+test "discover_single_and_recursive_workspace_globs" {
+    let st: WsFsState = ws_fs_new()
+    ws_fs_put_text(mut st, "single/package.blood", "Package { name: \"solo\", entry: \"solo.main\" }")
+    ws_fs_put_text(mut st, "ws/workspace.blood", "Workspace { members: [\"pkg/**\", \"pkg/core\"] }")
+    ws_fs_put_text(mut st, "ws/pkg/core/package.blood", "Package { name: \"core\", version: \"0.2.0\", caps: [] }")
+    ws_fs_put_text(mut st, "ws/pkg/group/mid/package.blood", "Package { name: \"mid\", version: \"0.1.0\", deps: [Dep { name: \"core\" }] }")
+    ws_fs_put_text(mut st, "ws/pkg/group/sub/app/package.blood", "Package { name: \"app\", version: \"0.1.0\", entry: \"app.main\", deps: [Dep { name: \"mid\", source: .Path { path: \"../../mid\" } }], test_deps: [Dep { name: \"core\", source: .Git { url: \"github:o/r\", path: \"pkg/core\" } }] }")
+    ws_fs_put_text(mut st, "ws/pkg/target/ignored/package.blood", "Package { name: \"should_ignore\" }")
+
+    let sh: Shared<Mutex<WsFsState>> = Shared.new(Mutex.new(move st))
+    provide { WsFs(move sh) } {
+        let solo: bloody_core.WorkspaceGraph = discover_workspace("single")?
+        assert solo.len() == 1
+        assert solo.packages[0].has_entry
+        assert solo.packages[0].version == "0.1.0"
+
+        let g: bloody_core.WorkspaceGraph = discover_workspace("ws/workspace.blood")?
+        assert g.len() == 3
+        assert g.find_id("should_ignore").is_none()
+        assert g.edges.len() == 3
+        let order: Vec<bloody_core.PackageId> = g.release_order()?
+        assert order.len() == 3
+        assert g.packages[order[0].raw.to_u64()].name == "core"
+    }
+}
+
+test "discover_rejects_missing_member_and_duplicate_names" {
+    let st: WsFsState = ws_fs_new()
+    ws_fs_put_text(mut st, "bad_missing/workspace.blood", "Workspace { members: [\"nope\"] }")
+    ws_fs_put_text(mut st, "bad_dup/workspace.blood", "Workspace { members: [\"pkg/*\"] }")
+    ws_fs_put_text(mut st, "bad_dup/pkg/a/package.blood", "Package { name: \"same\" }")
+    ws_fs_put_text(mut st, "bad_dup/pkg/b/package.blood", "Package { name: \"same\" }")
+    let sh: Shared<Mutex<WsFsState>> = Shared.new(Mutex.new(move st))
+    provide { WsFs(move sh) } {
+        assert (try discover_workspace("bad_missing/workspace.blood")).is_err()
+        assert (try discover_workspace("bad_dup/workspace.blood")).is_err()
+    }
+}
+
+test "blood_backend_end_to_end_and_verify_gate" {
+    let fs_st: WsFsState = ws_fs_new()
+    ws_fs_put_text(mut fs_st, "repo/workspace.blood", "Workspace { members: [\"pkg/*\"] }")
+    ws_fs_put_text(mut fs_st, "repo/pkg/a/package.blood", "/// doc\nPackage {\n    name: \"a\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"g\", source: .Git { url: \"github:o/g\", tag: \"v0.1.0\", version: \"0.1.0\" } }]\n}\n")
+    let git_st: WsGitState = WsGitState { clean: true, changed: ["pkg/a/package.lock", "pkg/a/target/out"] }
+    let proc_st: WsProcState = WsProcState { calls: [], next_exit: 0, fail_spawn: false }
+
+    let fs_sh: Shared<Mutex<WsFsState>> = Shared.new(Mutex.new(move fs_st))
+    let git_sh: Shared<Mutex<WsGitState>> = Shared.new(Mutex.new(move git_st))
+    let proc_sh: Shared<Mutex<WsProcState>> = Shared.new(Mutex.new(move proc_st))
+    let proc_check: Shared<Mutex<WsProcState>> = proc_sh.share()
+    defer Shared.release_mutex(move proc_check)
+    let git_dirty: Shared<Mutex<WsGitState>> = git_sh.share()
+    defer Shared.release_mutex(move git_dirty)
+
+    provide {
+        WsFs(move fs_sh)
+        WsGit(move git_sh)
+        WsProc(move proc_sh)
+        bloody_core.Diagnostics.Noop
+        BloodBackend
+    } {
+        let g: bloody_core.WorkspaceGraph = bloody_core.PackageBackend.discover("repo/workspace.blood")?
+        assert g.len() == 1
+        assert (bloody_core.PackageBackend.read_package_version("repo/pkg/a/package.blood")?) == "0.1.0"
+        bloody_core.PackageBackend.patch_version("repo/pkg/a/package.blood", "0.2.0")?
+        assert (bloody_core.PackageBackend.read_package_version("repo/pkg/a/package.blood")?) == "0.2.0"
+        bloody_core.PackageBackend.patch_git_dep_version("repo/pkg/a/package.blood", "g", "v0.3.0", "0.3.0")?
+
+        let diff_untagged: bloody_core.PackageDiff = bloody_core.PackageBackend.diff_package("repo", g.packages[0], .None)?
+        assert diff_untagged.files_changed
+        assert !diff_untagged.is_version_tagged
+        let diff_ignored: bloody_core.PackageDiff = bloody_core.PackageBackend.diff_package("repo", g.packages[0], .Some("v0.1.0"))?
+        assert !diff_ignored.files_changed
+        assert diff_ignored.is_version_tagged
+
+        let cfg_rel: bloody_core.VerifyConfig = bloody_core.VerifyConfig {
+            check: true
+            lint: true
+            run_tests: true
+            release_mode: true
+            allow_dirty: false
+        }
+        bloody_core.PackageBackend.verify_package("repo", g.packages[0], cfg_rel)?
+
+        Shared.with_mutex(git_dirty) { mut gs => gs.clean = false }
+        assert (try bloody_core.PackageBackend.verify_package("repo", g.packages[0], cfg_rel)).is_err()
+        let cfg_dirty: bloody_core.VerifyConfig = bloody_core.VerifyConfig {
+            check: true
+            lint: false
+            run_tests: false
+            release_mode: false
+            allow_dirty: true
+        }
+        bloody_core.PackageBackend.verify_package("repo", g.packages[0], cfg_dirty)?
+    }
+    let recorded: Vec<str> = Shared.with_mutex(proc_check) { mut ps => ps.calls.clone() }
+    assert recorded.len() == 4
+    assert recorded[0] == "blood check pkg/a"
+    assert recorded[1] == "blood lint --json pkg/a/src/"
+    assert recorded[2] == "blood test --release --all-reaching pkg/a/tests/"
+}
+
+test "discover_all_wave0_fixtures" {
+    let st: WsFsState = ws_fs_new()
+    provide { std.sys.SystemFs } {
+        load_fixture_into_mem(mut st, "tests/fixtures")?
+    }
+    let sh: Shared<Mutex<WsFsState>> = Shared.new(Mutex.new(move st))
+    provide { WsFs(move sh) } {
+        let f1: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/set-version-in-package")?
+        assert f1.len() == 1
+        let f2: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/set-version-in-workspace")?
+        assert f2.len() == 2
+        let f3: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/set-version-inherited-workspace")?
+        assert f3.len() == 3
+        let f4: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/set-version-shared-changelog")?
+        assert f4.len() == 2
+        let f5: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/set-version-without-workspace-version")?
+        assert f5.len() == 2
+        let f6: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/non-standard-license")?
+        assert f6.len() == 1
+        let f7: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/typo-in-overrides")?
+        assert f7.len() == 1
+        let f8: bloody_core.WorkspaceGraph = discover_workspace("tests/fixtures/set-version-inherited-package")?
+        assert f8.len() == 1
+    }
+}

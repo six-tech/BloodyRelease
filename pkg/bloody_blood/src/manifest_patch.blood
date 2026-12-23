@@ -1,0 +1,969 @@
+// Zero-alloc patch planner and lossless surgical byte-span patcher for Blood manifests.
+namespace bloody_blood
+
+@derive(Eq, Show)
+pub struct PatchError {
+    pub message: str
+    pub offset: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum VersionPatchKind {
+    ReplaceValue
+    InsertField {
+        indent_start: u64
+        indent_end: u64
+        use_crlf: bool
+        needs_comma_before: bool
+        trailing_comma: bool
+        multiline: bool
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct VersionPatchPlan {
+    pub start: u64
+    pub end: u64
+    pub kind: VersionPatchKind
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpanEdit {
+    pub start: u64
+    pub end: u64
+    pub kind: VersionPatchKind
+}
+
+@derive(Eq, Show)
+pub struct GitDepUpdate {
+    pub dep_name: str
+    pub new_tag: str
+    pub new_version: str
+}
+
+@derive(Eq, Show)
+pub struct GitDepPatchPlan {
+    pub tag_edit: Option<SpanEdit>
+    pub version_edit: Option<SpanEdit>
+}
+
+pub struct PatchOp {
+    pub start: u64
+    pub end: u64
+    pub replacement: str
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_semver_ident_char(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-'
+}
+
+priv fn scan_semver_number(bytes: [u8], pos: u64) -> Option<u64> {
+    let n: u64 = bytes.len()
+    if pos >= n || !is_ascii_digit(bytes[pos]) {
+        return .None
+    }
+    if bytes[pos] == '0' {
+        if pos + 1 < n && is_ascii_digit(bytes[pos + 1]) {
+            return .None
+        }
+        return .Some(pos + 1)
+    }
+    let end: u64 = loop (i: u64 = pos + 1) {
+        if i < n && is_ascii_digit(bytes[i]) {
+            continue(i + 1)
+        }
+        break i
+    }
+    .Some(end)
+}
+
+priv fn scan_dot_identifiers(bytes: [u8], pos: u64, forbid_leading_zero_numeric: bool) -> Option<u64> {
+    let n: u64 = bytes.len()
+    loop (cur: u64 = pos) {
+        if cur >= n || !is_semver_ident_char(bytes[cur]) {
+            break .None
+        }
+        let (end, all_digits): (u64, bool) = loop (i: u64 = cur, digits: bool = true) {
+            if i < n && is_semver_ident_char(bytes[i]) {
+                continue(i + 1, digits && is_ascii_digit(bytes[i]))
+            }
+            break (i, digits)
+        }
+        if forbid_leading_zero_numeric && all_digits && end - cur > 1 && bytes[cur] == '0' {
+            break .None
+        }
+        if end < n && bytes[end] == '.' {
+            continue(end + 1)
+        }
+        break .Some(end)
+    }
+}
+
+pub fn is_valid_semver(version: str) -> bool {
+    let bytes: [u8] = version
+    let n: u64 = bytes.len()
+    if n == 0 {
+        return false
+    }
+    let .Some(after_major) = scan_semver_number(bytes, 0) else { return false }
+    if after_major >= n || bytes[after_major] != '.' {
+        return false
+    }
+    let .Some(after_minor) = scan_semver_number(bytes, after_major + 1) else { return false }
+    if after_minor >= n || bytes[after_minor] != '.' {
+        return false
+    }
+    let .Some(after_patch) = scan_semver_number(bytes, after_minor + 1) else { return false }
+    let pos: u64 = after_patch
+    if pos < n && bytes[pos] == '-' {
+        let .Some(after_pre) = scan_dot_identifiers(bytes, pos + 1, true) else { return false }
+        pos = after_pre
+    }
+    if pos < n && bytes[pos] == '+' {
+        let .Some(after_build) = scan_dot_identifiers(bytes, pos + 1, false) else { return false }
+        pos = after_build
+    }
+    pos == n
+}
+
+priv fn is_safe_tag_text(tag: str) -> bool {
+    let bytes: [u8] = tag
+    if bytes.len() == 0 {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 32 || b == 127 || b == '"' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zp_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn zp_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn zp_is_ident_cont(b: u8) -> bool {
+    zp_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn zp_skip_trivia(bytes: [u8], start: u64) -> u64 {
+    let n: u64 = bytes.len()
+    loop (i: u64 = start) {
+        if i >= n {
+            break i
+        }
+        let b: u8 = bytes[i]
+        if zp_is_ws(b) {
+            continue(i + 1)
+        }
+        if b == '/' && i + 1 < n && bytes[i + 1] == '/' {
+            let eol: u64 = loop (j: u64 = i + 2) {
+                if j >= n || bytes[j] == '\n' {
+                    break j
+                }
+                continue(j + 1)
+            }
+            if eol < n {
+                continue(eol + 1)
+            }
+            break eol
+        }
+        break i
+    }
+}
+
+priv fn zp_scan_ident(bytes: [u8], pos: u64) -> Option<(u64, u64)> {
+    let p: u64 = zp_skip_trivia(bytes, pos)
+    let n: u64 = bytes.len()
+    if p >= n {
+        return .None
+    }
+    let start: u64 = if p + 2 < n && bytes[p] == 'r' && bytes[p + 1] == '#' && zp_is_ident_start(bytes[p + 2]) {
+        p + 2
+    } else {
+        p
+    }
+    if !zp_is_ident_start(bytes[start]) {
+        return .None
+    }
+    let end: u64 = loop (i: u64 = start + 1) {
+        if i < n && zp_is_ident_cont(bytes[i]) {
+            continue(i + 1)
+        }
+        break i
+    }
+    .Some((start, end))
+}
+
+priv fn zp_span_eq(bytes: [u8], start: u64, end: u64, target: str) -> bool {
+    let tb: [u8] = target
+    if end - start != tb.len() {
+        return false
+    }
+    for i in 0..tb.len() {
+        if bytes[start + i] != tb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn zp_scan_string_end(bytes: [u8], pos: u64) -> Option<u64> fails { PatchError } {
+    let n: u64 = bytes.len()
+    if pos >= n {
+        return .None
+    }
+    if bytes[pos] == 'r' {
+        let (hashes, after): (u64, u64) = loop (i: u64 = pos + 1, h: u64 = 0) {
+            if i < n && bytes[i] == '#' {
+                continue(i + 1, h + 1)
+            }
+            break (h, i)
+        }
+        if after < n && bytes[after] == '"' {
+            let end: u64 = loop (i: u64 = after + 1) {
+                if i >= n {
+                    fail PatchError { message: "unterminated raw string", offset: pos }
+                }
+                if bytes[i] == '"' {
+                    let ok: bool = loop (h: u64 = 0) {
+                        if h >= hashes {
+                            break true
+                        }
+                        if i + 1 + h >= n || bytes[i + 1 + h] != '#' {
+                            break false
+                        }
+                        continue(h + 1)
+                    }
+                    if ok {
+                        break i + 1 + hashes
+                    }
+                }
+                continue(i + 1)
+            }
+            return .Some(end)
+        }
+    }
+    if bytes[pos] != '"' {
+        return .None
+    }
+    if pos + 2 < n && bytes[pos + 1] == '"' && bytes[pos + 2] == '"' {
+        let end: u64 = loop (i: u64 = pos + 3) {
+            if i + 2 >= n {
+                fail PatchError { message: "unterminated triple-quoted string", offset: pos }
+            }
+            if bytes[i] == '\\' {
+                continue(i + 2)
+            }
+            if bytes[i] == '"' && bytes[i + 1] == '"' && bytes[i + 2] == '"' {
+                break i + 3
+            }
+            continue(i + 1)
+        }
+        return .Some(end)
+    }
+    let end: u64 = loop (i: u64 = pos + 1) {
+        if i >= n {
+            fail PatchError { message: "unterminated string literal", offset: pos }
+        }
+        let b: u8 = bytes[i]
+        if b == '\n' {
+            fail PatchError { message: "newline in string literal", offset: i }
+        }
+        if b == '\\' {
+            continue(i + 2)
+        }
+        if b == '"' {
+            break i + 1
+        }
+        continue(i + 1)
+    }
+    .Some(end)
+}
+
+priv fn zp_skip_balanced(bytes: [u8], pos: u64, close_ch: u8) -> u64 fails { PatchError } {
+    let n: u64 = bytes.len()
+    loop (i: u64 = pos) {
+        let p: u64 = zp_skip_trivia(bytes, i)
+        if p >= n {
+            fail PatchError { message: "unclosed delimiter", offset: pos }
+        }
+        let b: u8 = bytes[p]
+        if b == close_ch {
+            break p + 1
+        }
+        match zp_scan_string_end(bytes, p)? {
+            .Some(end) => continue(end)
+            .None => ()
+        }
+        if b == '\'' {
+            let next: u64 = if p + 1 < n && bytes[p + 1] == '\\' { p + 3 } else { p + 2 }
+            let cend: u64 = loop (j: u64 = next) {
+                if j >= n {
+                    fail PatchError { message: "unterminated char literal", offset: p }
+                }
+                if bytes[j] == '\'' {
+                    break j + 1
+                }
+                continue(j + 1)
+            }
+            continue(cend)
+        }
+        if b == '{' {
+            continue(zp_skip_balanced(bytes, p + 1, '}')?)
+        }
+        if b == '[' {
+            continue(zp_skip_balanced(bytes, p + 1, ']')?)
+        }
+        if b == '(' {
+            continue(zp_skip_balanced(bytes, p + 1, ')')?)
+        }
+        continue(p + 1)
+    }
+}
+
+priv fn zp_skip_value(bytes: [u8], pos: u64) -> u64 fails { PatchError } {
+    let p: u64 = zp_skip_trivia(bytes, pos)
+    let n: u64 = bytes.len()
+    if p >= n {
+        fail PatchError { message: "expected value, found EOF", offset: p }
+    }
+    match zp_scan_string_end(bytes, p)? {
+        .Some(end) => return end
+        .None => ()
+    }
+    let b: u8 = bytes[p]
+    if b == '{' {
+        return zp_skip_balanced(bytes, p + 1, '}')?
+    }
+    if b == '[' {
+        return zp_skip_balanced(bytes, p + 1, ']')?
+    }
+    if b == '(' {
+        return zp_skip_balanced(bytes, p + 1, ')')?
+    }
+    if b == '.' {
+        let .Some((_, after_v)) = zp_scan_ident(bytes, p + 1) else {
+            fail PatchError { message: "expected variant identifier", offset: p + 1 }
+        }
+        let next: u64 = zp_skip_trivia(bytes, after_v)
+        if next < n && bytes[next] == '{' {
+            return zp_skip_balanced(bytes, next + 1, '}')?
+        }
+        if next < n && bytes[next] == '(' {
+            return zp_skip_balanced(bytes, next + 1, ')')?
+        }
+        return after_v
+    }
+    if zp_is_ident_start(b) {
+        let .Some((_, after_id)) = zp_scan_ident(bytes, p) else {
+            fail PatchError { message: "expected identifier", offset: p }
+        }
+        let next: u64 = zp_skip_trivia(bytes, after_id)
+        if next < n && bytes[next] == '.' {
+            let .Some((_, after_m)) = zp_scan_ident(bytes, next + 1) else {
+                fail PatchError { message: "expected variant identifier", offset: next + 1 }
+            }
+            let next2: u64 = zp_skip_trivia(bytes, after_m)
+            if next2 < n && bytes[next2] == '{' {
+                return zp_skip_balanced(bytes, next2 + 1, '}')?
+            }
+            if next2 < n && bytes[next2] == '(' {
+                return zp_skip_balanced(bytes, next2 + 1, ')')?
+            }
+            return after_m
+        }
+        if next < n && bytes[next] == '{' {
+            return zp_skip_balanced(bytes, next + 1, '}')?
+        }
+        if next < n && bytes[next] == '(' {
+            return zp_skip_balanced(bytes, next + 1, ')')?
+        }
+        return after_id
+    }
+    if (b >= '0' && b <= '9') || b == '-' {
+        return loop (i: u64 = p + 1) {
+            if i < n && (zp_is_ident_cont(bytes[i]) || bytes[i] == '.') {
+                continue(i + 1)
+            }
+            break i
+        }
+    }
+    fail PatchError { message: "unexpected value token", offset: p }
+}
+
+priv fn detect_crlf(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    for i in 0..n {
+        if bytes[i] == '\n' {
+            return i > 0 && bytes[i - 1] == '\r'
+        }
+    }
+    false
+}
+
+priv fn find_line_indent(bytes: [u8], pos: u64) -> (u64, u64) {
+    let line_start: u64 = loop (i: u64 = pos) {
+        if i == 0 || bytes[i - 1] == '\n' {
+            break i
+        }
+        continue(i - 1)
+    }
+    let indent_end: u64 = loop (j: u64 = line_start) {
+        if j < pos && (bytes[j] == ' ' || bytes[j] == '\t') {
+            continue(j + 1)
+        }
+        break j
+    }
+    (line_start, indent_end)
+}
+
+priv fn has_newline_between(bytes: [u8], start: u64, end: u64) -> bool {
+    for i in start..end {
+        if bytes[i] == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn check_comma_after(bytes: [u8], pos: u64) -> (bool, u64) {
+    let n: u64 = bytes.len()
+    let p: u64 = loop (i: u64 = pos) {
+        if i < n && (bytes[i] == ' ' || bytes[i] == '\t') {
+            continue(i + 1)
+        }
+        break i
+    }
+    if p < n && bytes[p] == ',' {
+        (true, p + 1)
+    } else {
+        (false, pos)
+    }
+}
+
+priv fn zp_skip_opt_comma(bytes: [u8], pos: u64) -> u64 {
+    let p: u64 = zp_skip_trivia(bytes, pos)
+    if p < bytes.len() && bytes[p] == ',' {
+        p + 1
+    } else {
+        p
+    }
+}
+
+priv fn plan_struct_version_patch(src: str, expected_root: str, new_version: str) -> VersionPatchPlan fails { PatchError } {
+    if !is_valid_semver(new_version) {
+        fail PatchError { message: "invalid SemVer version '${new_version}'", offset: 0 }
+    }
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let .Some((rs, re)) = zp_scan_ident(bytes, 0) else {
+        fail PatchError { message: "expected '${expected_root}' manifest root", offset: 0 }
+    }
+    if !zp_span_eq(bytes, rs, re, expected_root) {
+        fail PatchError { message: "expected '${expected_root}' manifest root", offset: rs }
+    }
+    let brace_pos: u64 = zp_skip_trivia(bytes, re)
+    if brace_pos >= n || bytes[brace_pos] != '{' {
+        fail PatchError { message: "expected '{' after '${expected_root}'", offset: brace_pos }
+    }
+    let crlf: bool = detect_crlf(bytes)
+    let first_key_start: Option<u64> = .None
+    let name_val_end: u64 = 0
+    let name_found: bool = false
+    let name_had_comma: bool = false
+    let any_trailing_comma: bool = false
+    let last_field_end: u64 = brace_pos + 1
+    let last_had_comma: bool = false
+    let version_found: Option<(u64, u64)> = .None
+    let body_close: u64 = loop (cur: u64 = brace_pos + 1) {
+        let p: u64 = zp_skip_trivia(bytes, cur)
+        if p >= n {
+            fail PatchError { message: "unclosed '${expected_root}' manifest", offset: brace_pos }
+        }
+        if bytes[p] == '}' {
+            break p
+        }
+        let .Some((ks, ke)) = zp_scan_ident(bytes, p) else {
+            fail PatchError { message: "expected field name", offset: p }
+        }
+        if first_key_start.is_none() {
+            first_key_start = .Some(ks)
+        }
+        let colon_pos: u64 = zp_skip_trivia(bytes, ke)
+        if colon_pos >= n || bytes[colon_pos] != ':' {
+            fail PatchError { message: "expected ':' after field name", offset: colon_pos }
+        }
+        let val_start: u64 = zp_skip_trivia(bytes, colon_pos + 1)
+        if zp_span_eq(bytes, ks, ke, "version") {
+            if val_start < n && bytes[val_start] == '.' {
+                fail PatchError { message: "cannot patch inherited .Workspace version directly", offset: val_start }
+            }
+            let .Some(val_end) = zp_scan_string_end(bytes, val_start)? else {
+                fail PatchError { message: "expected string literal for 'version'", offset: val_start }
+            }
+            version_found = .Some((val_start, val_end))
+            let (hc, after_c): (bool, u64) = check_comma_after(bytes, val_end)
+            if hc {
+                any_trailing_comma = true
+            }
+            last_field_end = after_c
+            last_had_comma = hc
+            continue(zp_skip_opt_comma(bytes, val_end))
+        }
+        let val_end: u64 = zp_skip_value(bytes, val_start)?
+        let (hc, after_c): (bool, u64) = check_comma_after(bytes, val_end)
+        if hc {
+            any_trailing_comma = true
+        }
+        if zp_span_eq(bytes, ks, ke, "name") {
+            name_found = true
+            name_val_end = after_c
+            name_had_comma = hc
+        }
+        last_field_end = after_c
+        last_had_comma = hc
+        continue(zp_skip_opt_comma(bytes, val_end))
+    }
+    match version_found {
+        .Some((vs, ve)) => VersionPatchPlan {
+            start: vs
+            end: ve
+            kind: .ReplaceValue
+        }
+        .None => {
+            let multiline: bool = has_newline_between(bytes, brace_pos, body_close)
+            let (indent_start, indent_end): (u64, u64) = match first_key_start {
+                .Some(fk) => find_line_indent(bytes, fk)
+                .None => (brace_pos, brace_pos)
+            }
+            let insert_at: u64 = if name_found { name_val_end } else { last_field_end }
+            let had_comma: bool = if name_found { name_had_comma } else { last_had_comma }
+            let needs_comma_before: bool = !multiline && (name_found || last_field_end > brace_pos + 1) && !had_comma
+            let trailing_comma: bool = any_trailing_comma && (!multiline || had_comma)
+            VersionPatchPlan {
+                start: insert_at
+                end: insert_at
+                kind: .InsertField {
+                    indent_start: indent_start
+                    indent_end: indent_end
+                    use_crlf: crlf
+                    needs_comma_before: needs_comma_before
+                    trailing_comma: trailing_comma
+                    multiline: multiline
+                }
+            }
+        }
+    }
+}
+
+/// Zero-alloc patch planner for Package.version (preserves comments, indent, commas, EOL).
+pub fn plan_version_patch(src: str, new_version: str) -> VersionPatchPlan fails { PatchError } {
+    plan_struct_version_patch(src, "Package", new_version)?
+}
+
+/// Zero-alloc patch planner for Workspace.version when present.
+pub fn plan_workspace_version_patch(src: str, new_version: str) -> VersionPatchPlan fails { PatchError } {
+    plan_struct_version_patch(src, "Workspace", new_version)?
+}
+
+priv fn zp_string_value_eq(bytes: [u8], str_start: u64, str_end: u64, target: str) -> bool {
+    if str_end - str_start < 2 || bytes[str_start] != '"' || bytes[str_end - 1] != '"' {
+        return false
+    }
+    zp_span_eq(bytes, str_start + 1, str_end - 1, target)
+}
+
+priv fn plan_git_source_edits(
+    bytes: [u8]
+    brace_pos: u64
+    new_tag: str
+    new_version: str
+) -> GitDepPatchPlan fails { PatchError } {
+    let n: u64 = bytes.len()
+    let crlf: bool = detect_crlf(bytes)
+    let first_key_start: Option<u64> = .None
+    let tag_span: Option<(u64, u64)> = .None
+    let ver_span: Option<(u64, u64)> = .None
+    let last_end: u64 = brace_pos + 1
+    let last_had_comma: bool = false
+    let any_comma: bool = false
+    let body_close: u64 = loop (cur: u64 = brace_pos + 1) {
+        let p: u64 = zp_skip_trivia(bytes, cur)
+        if p >= n {
+            fail PatchError { message: "unclosed .Git source", offset: brace_pos }
+        }
+        if bytes[p] == '}' {
+            break p
+        }
+        let .Some((ks, ke)) = zp_scan_ident(bytes, p) else {
+            fail PatchError { message: "expected .Git field name", offset: p }
+        }
+        if first_key_start.is_none() {
+            first_key_start = .Some(ks)
+        }
+        let colon_pos: u64 = zp_skip_trivia(bytes, ke)
+        if colon_pos >= n || bytes[colon_pos] != ':' {
+            fail PatchError { message: "expected ':' in .Git source", offset: colon_pos }
+        }
+        let val_start: u64 = zp_skip_trivia(bytes, colon_pos + 1)
+        let val_end: u64 = zp_skip_value(bytes, val_start)?
+        let (hc, after_c): (bool, u64) = check_comma_after(bytes, val_end)
+        if hc {
+            any_comma = true
+        }
+        if zp_span_eq(bytes, ks, ke, "tag") {
+            tag_span = .Some((val_start, val_end))
+        } else if zp_span_eq(bytes, ks, ke, "version") {
+            ver_span = .Some((val_start, val_end))
+        }
+        last_end = after_c
+        last_had_comma = hc
+        continue(zp_skip_opt_comma(bytes, val_end))
+    }
+    let multiline: bool = has_newline_between(bytes, brace_pos, body_close)
+    let (indent_start, indent_end): (u64, u64) = match first_key_start {
+        .Some(fk) => find_line_indent(bytes, fk)
+        .None => (brace_pos, brace_pos)
+    }
+    let tag_edit: Option<SpanEdit> = if new_tag.is_empty() {
+        .None
+    } else {
+        match tag_span {
+            .Some((ts, te)) => .Some(SpanEdit { start: ts, end: te, kind: .ReplaceValue })
+            .None => .Some(SpanEdit {
+                start: last_end
+                end: last_end
+                kind: .InsertField {
+                    indent_start: indent_start
+                    indent_end: indent_end
+                    use_crlf: crlf
+                    needs_comma_before: !multiline && last_end > brace_pos + 1 && !last_had_comma
+                    trailing_comma: any_comma && !multiline
+                    multiline: multiline
+                }
+            })
+        }
+    }
+    let version_edit: Option<SpanEdit> = if new_version.is_empty() {
+        .None
+    } else {
+        match ver_span {
+            .Some((vs, ve)) => .Some(SpanEdit { start: vs, end: ve, kind: .ReplaceValue })
+            .None => .None
+        }
+    }
+    GitDepPatchPlan {
+        tag_edit: tag_edit
+        version_edit: version_edit
+    }
+}
+
+priv fn scan_dep_array_for_git(
+    bytes: [u8]
+    arr_pos: u64
+    dep_name: str
+    new_tag: str
+    new_version: str
+) -> Option<GitDepPatchPlan> fails { PatchError } {
+    let n: u64 = bytes.len()
+    if arr_pos >= n || bytes[arr_pos] != '[' {
+        fail PatchError { message: "expected '[' for deps list", offset: arr_pos }
+    }
+    loop (cur: u64 = arr_pos + 1) {
+        let p: u64 = zp_skip_trivia(bytes, cur)
+        if p >= n {
+            fail PatchError { message: "unclosed deps list", offset: arr_pos }
+        }
+        if bytes[p] == ']' {
+            break .None
+        }
+        let .Some((ts, te)) = zp_scan_ident(bytes, p) else {
+            fail PatchError { message: "expected 'Dep'", offset: p }
+        }
+        if !zp_span_eq(bytes, ts, te, "Dep") {
+            fail PatchError { message: "expected 'Dep'", offset: ts }
+        }
+        let dbrace: u64 = zp_skip_trivia(bytes, te)
+        if dbrace >= n || bytes[dbrace] != '{' {
+            fail PatchError { message: "expected '{' after 'Dep'", offset: dbrace }
+        }
+        let name_matches: bool = false
+        let git_brace: Option<u64> = .None
+        let after_dep: u64 = loop (dc: u64 = dbrace + 1) {
+            let dp: u64 = zp_skip_trivia(bytes, dc)
+            if dp >= n {
+                fail PatchError { message: "unclosed Dep literal", offset: dbrace }
+            }
+            if bytes[dp] == '}' {
+                break dp + 1
+            }
+            let .Some((ks, ke)) = zp_scan_ident(bytes, dp) else {
+                fail PatchError { message: "expected Dep field name", offset: dp }
+            }
+            let colon_pos: u64 = zp_skip_trivia(bytes, ke)
+            if colon_pos >= n || bytes[colon_pos] != ':' {
+                fail PatchError { message: "expected ':' in Dep", offset: colon_pos }
+            }
+            let vs: u64 = zp_skip_trivia(bytes, colon_pos + 1)
+            if zp_span_eq(bytes, ks, ke, "name") {
+                let .Some(ve) = zp_scan_string_end(bytes, vs)? else {
+                    fail PatchError { message: "expected string for Dep.name", offset: vs }
+                }
+                if zp_string_value_eq(bytes, vs, ve, dep_name) {
+                    name_matches = true
+                }
+                continue(zp_skip_opt_comma(bytes, ve))
+            }
+            if zp_span_eq(bytes, ks, ke, "source") {
+                let s_start: u64 = if vs < n && bytes[vs] == '.' {
+                    vs + 1
+                } else {
+                    match zp_scan_ident(bytes, vs) {
+                        .Some((_, after_pre)) => {
+                            let dot_p: u64 = zp_skip_trivia(bytes, after_pre)
+                            if dot_p < n && bytes[dot_p] == '.' { dot_p + 1 } else { vs }
+                        }
+                        .None => vs
+                    }
+                }
+                match zp_scan_ident(bytes, s_start) {
+                    .Some((v_s, v_e)) => {
+                        if zp_span_eq(bytes, v_s, v_e, "Git") {
+                            let gb: u64 = zp_skip_trivia(bytes, v_e)
+                            if gb < n && bytes[gb] == '{' {
+                                git_brace = .Some(gb)
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            let ve: u64 = zp_skip_value(bytes, vs)?
+            continue(zp_skip_opt_comma(bytes, ve))
+        }
+        if name_matches {
+            match git_brace {
+                .Some(gb) => break .Some(plan_git_source_edits(bytes, gb, new_tag, new_version)?)
+                .None => fail PatchError { message: "dependency '${dep_name}' is not a .Git source", offset: dbrace }
+            }
+        }
+        continue(zp_skip_opt_comma(bytes, after_dep))
+    }
+}
+
+/// Zero-alloc patch planner for an internal .Git dependency's tag/version fields.
+pub fn plan_git_dep_patch(
+    src: str
+    target: GitDepUpdate
+) -> GitDepPatchPlan fails { PatchError } {
+    let dep_name: view str = target.dep_name
+    let new_tag: view str = target.new_tag
+    let new_version: view str = target.new_version
+    if !new_tag.is_empty() && !is_safe_tag_text(new_tag) {
+        fail PatchError { message: "invalid git tag '${new_tag}'", offset: 0 }
+    }
+    if !new_version.is_empty() && !is_valid_semver(new_version) {
+        fail PatchError { message: "invalid SemVer version '${new_version}'", offset: 0 }
+    }
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let .Some((rs, re)) = zp_scan_ident(bytes, 0) else {
+        fail PatchError { message: "expected 'Package' manifest root", offset: 0 }
+    }
+    if !zp_span_eq(bytes, rs, re, "Package") {
+        fail PatchError { message: "expected 'Package' manifest root", offset: rs }
+    }
+    let brace_pos: u64 = zp_skip_trivia(bytes, re)
+    if brace_pos >= n || bytes[brace_pos] != '{' {
+        fail PatchError { message: "expected '{' after Package", offset: brace_pos }
+    }
+    loop (cur: u64 = brace_pos + 1) {
+        let p: u64 = zp_skip_trivia(bytes, cur)
+        if p >= n {
+            fail PatchError { message: "unclosed Package manifest", offset: brace_pos }
+        }
+        if bytes[p] == '}' {
+            fail PatchError { message: "git dependency '${dep_name}' not found", offset: brace_pos }
+        }
+        let .Some((ks, ke)) = zp_scan_ident(bytes, p) else {
+            fail PatchError { message: "expected field name", offset: p }
+        }
+        let colon_pos: u64 = zp_skip_trivia(bytes, ke)
+        if colon_pos >= n || bytes[colon_pos] != ':' {
+            fail PatchError { message: "expected ':' after field name", offset: colon_pos }
+        }
+        let vs: u64 = zp_skip_trivia(bytes, colon_pos + 1)
+        if zp_span_eq(bytes, ks, ke, "deps") || zp_span_eq(bytes, ks, ke, "test_deps") {
+            match scan_dep_array_for_git(bytes, vs, dep_name, new_tag, new_version)? {
+                .Some(plan) => break plan
+                .None => ()
+            }
+        }
+        let ve: u64 = zp_skip_value(bytes, vs)?
+        continue(zp_skip_opt_comma(bytes, ve))
+    }
+}
+
+priv fn format_field_edit(src_bytes: [u8], field_name: str, new_value: str, kind: VersionPatchKind) -> str fails { PatchError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    match kind {
+        .ReplaceValue => {
+            out.push_byte('"')
+            out.push_str(new_value)
+            out.push_byte('"')
+        }
+        .InsertField { indent_start, indent_end, use_crlf, needs_comma_before, trailing_comma, multiline } => {
+            if multiline {
+                if use_crlf {
+                    out.push_str("\r\n")
+                } else {
+                    out.push_byte('\n')
+                }
+                if indent_end > indent_start {
+                    out.push_bytes(src_bytes[indent_start..indent_end])
+                }
+                out.push_str(field_name)
+                out.push_str(": \"")
+                out.push_str(new_value)
+                out.push_byte('"')
+                if trailing_comma {
+                    out.push_byte(',')
+                }
+            } else {
+                if needs_comma_before {
+                    out.push_str(", ")
+                } else {
+                    out.push_byte(' ')
+                }
+                out.push_str(field_name)
+                out.push_str(": \"")
+                out.push_str(new_value)
+                out.push_byte('"')
+                if trailing_comma {
+                    out.push_byte(',')
+                }
+            }
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail PatchError { message: "formatted manifest field is invalid UTF-8", offset: 0 }
+    }
+}
+
+/// Applies non-overlapping sorted byte-span edits verbatim into a fresh string.
+pub fn apply_patches(src: str, patches: [PatchOp]) -> str fails { PatchError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let order: Vec<u64> = Vec.with_capacity<u64>(patches.len())
+    for i in 0..patches.len() {
+        order.push(i)
+    }
+    for i in 1..order.len() {
+        let key_idx: u64 = order[i]
+        let key_start: u64 = patches[key_idx].start
+        let j: u64 = loop (k: u64 = i) {
+            if k == 0 {
+                break 0
+            }
+            if patches[order[k - 1]].start <= key_start {
+                break k
+            }
+            let prev: u64 = order[k - 1]
+            let _ = std.mem.replace(mut order[k], prev)
+            continue(k - 1)
+        }
+        let _ = std.mem.replace(mut order[j], key_idx)
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 32)
+    let cursor: u64 = 0
+    for i in 0..order.len() {
+        let op: view PatchOp = patches[order[i]]
+        if op.start > op.end || op.end > n {
+            fail PatchError { message: "patch span out of bounds", offset: op.start }
+        }
+        if op.start < cursor {
+            fail PatchError { message: "overlapping patch spans", offset: op.start }
+        }
+        if op.start > cursor {
+            out.push_bytes(bytes[cursor..op.start])
+        }
+        out.push_str(op.replacement)
+        cursor = op.end
+    }
+    if cursor < n {
+        out.push_bytes(bytes[cursor..n])
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail PatchError { message: "patched manifest is invalid UTF-8", offset: 0 }
+    }
+}
+
+/// Applies a planned Package.version patch and re-parses to validate output.
+pub fn apply_version_patch(src: str, plan: VersionPatchPlan, new_version: str) -> str fails { PatchError } {
+    if !is_valid_semver(new_version) {
+        fail PatchError { message: "invalid SemVer version '${new_version}'", offset: 0 }
+    }
+    let rep: str = format_field_edit(src, "version", new_version, plan.kind)?
+    let ops: Vec<PatchOp> = [PatchOp { start: plan.start, end: plan.end, replacement: rep }]
+    let patched: str = apply_patches(src, ops.view_of())?
+    let _ = parse_package_manifest(patched) catch {
+        err => fail PatchError { message: "patched manifest failed validation: ${err.message}", offset: err.offset }
+    }
+    patched
+}
+
+/// Applies a planned Workspace.version patch and re-parses to validate output.
+pub fn apply_workspace_version_patch(src: str, plan: VersionPatchPlan, new_version: str) -> str fails { PatchError } {
+    if !is_valid_semver(new_version) {
+        fail PatchError { message: "invalid SemVer version '${new_version}'", offset: 0 }
+    }
+    let rep: str = format_field_edit(src, "version", new_version, plan.kind)?
+    let ops: Vec<PatchOp> = [PatchOp { start: plan.start, end: plan.end, replacement: rep }]
+    let patched: str = apply_patches(src, ops.view_of())?
+    let _ = parse_workspace_manifest(patched) catch {
+        err => fail PatchError { message: "patched workspace manifest failed validation: ${err.message}", offset: err.offset }
+    }
+    patched
+}
+
+/// Applies a planned .Git dependency tag/version patch and re-parses to validate output.
+pub fn apply_git_dep_patch(
+    src: str
+    plan: GitDepPatchPlan
+    new_tag: str
+    new_version: str
+) -> str fails { PatchError } {
+    let ops: Vec<PatchOp> = []
+    match plan.tag_edit {
+        .Some(edit) => ops.push(PatchOp {
+            start: edit.start
+            end: edit.end
+            replacement: format_field_edit(src, "tag", new_tag, edit.kind)?
+        })
+        .None => ()
+    }
+    match plan.version_edit {
+        .Some(edit) => ops.push(PatchOp {
+            start: edit.start
+            end: edit.end
+            replacement: format_field_edit(src, "version", new_version, edit.kind)?
+        })
+        .None => ()
+    }
+    let patched: str = apply_patches(src, ops.view_of())?
+    let _ = parse_package_manifest(patched) catch {
+        err => fail PatchError { message: "patched manifest failed validation: ${err.message}", offset: err.offset }
+    }
+    patched
+}

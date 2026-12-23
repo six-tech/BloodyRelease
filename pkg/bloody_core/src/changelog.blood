@@ -1,0 +1,814 @@
+// Changelog builder, commit processor pipeline, commit enrichment, and release-plz defaults.
+namespace bloody_core
+
+pub const NO_COMMIT_ID: str = "0000000"
+
+@derive(Eq, Show)
+pub struct ChangelogError {
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct RemoteContributor {
+    pub username: Option<str> = .None
+    pub pr_number: Option<u64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Remote {
+    pub owner: str
+    pub repo: str
+    pub link: str
+    pub contributors: Vec<RemoteContributor> = []
+}
+
+pub fn remote_to_template_value(remote: Remote) -> TemplateValue {
+    let obj: TemplateValue = .Object { fields: [] }
+    obj.object_set("owner", .Str { v: remote.owner.clone() })
+    obj.object_set("repo", .Str { v: remote.repo.clone() })
+    obj.object_set("link", .Str { v: remote.link.clone() })
+    let contribs: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(remote.contributors.len())
+    for i in 0..remote.contributors.len() {
+        let cobj: TemplateValue = .Object { fields: [] }
+        match remote.contributors[i].username {
+            .Some(u) => cobj.object_set("username", .Str { v: u.clone() })
+            .None => cobj.object_set("username", .Null)
+        }
+        match remote.contributors[i].pr_number {
+            .Some(n) => cobj.object_set("pr_number", .Int { v: n.to_i64() })
+            .None => cobj.object_set("pr_number", .Null)
+        }
+        contribs.push(move cobj)
+    }
+    obj.object_set("contributors", .List { items: move contribs })
+    obj
+}
+
+@derive(Copy, Eq, Show)
+pub struct RequiredCommitInfo {
+    pub author_name: bool = false
+    pub author_email: bool = false
+    pub committer_name: bool = false
+    pub committer_email: bool = false
+    pub remote_username: bool = false
+    pub remote_pr_number: bool = false
+}
+
+pub fn RequiredCommitInfo.is_local_required(r: RequiredCommitInfo) -> bool {
+    r.author_name || r.author_email || r.committer_name || r.committer_email
+}
+
+pub fn RequiredCommitInfo.is_remote_required(r: RequiredCommitInfo) -> bool {
+    r.remote_username || r.remote_pr_number
+}
+
+/// Inspects a changelog body template to determine which local/remote commit fields are referenced.
+pub fn get_required_commit_info(body_template: str) -> RequiredCommitInfo {
+    RequiredCommitInfo {
+        author_name: body_template.contains("author.name")
+        author_email: body_template.contains("author.email")
+        committer_name: body_template.contains("committer.name")
+        committer_email: body_template.contains("committer.email")
+        remote_username: body_template.contains("remote.username")
+        remote_pr_number: body_template.contains("remote.pr_number")
+    }
+}
+
+/// Enriches commits with git signatures / forge author logins / PR numbers only when required by the template.
+pub fn fill_commits_with_forge(
+    mut commits: Vec<CommitInfo>
+    required: RequiredCommitInfo
+    repo: str
+    mut cache: Map<str, CommitInfo>
+) -> () needs { Git, Forge } fails { ChangelogError } {
+    if !required.is_local_required() && !required.is_remote_required() {
+        return ()
+    }
+    let missing_shas: Vec<str> = []
+    if required.is_local_required() {
+        for i in 0..commits.len() {
+            let id: str = commits[i].id
+            if id != NO_COMMIT_ID && !cache.contains(id) {
+                missing_shas.push(id.clone())
+            }
+        }
+    }
+    let sig_map: Map<str, str> = if !missing_shas.is_empty() {
+        try {
+            Git.commit_signatures(repo, missing_shas.view_of())?
+        } catch {
+            err => fail ChangelogError { message: "failed to read commit signatures: $err" }
+        }
+    } else {
+        Map.new()
+    }
+    for i in 0..commits.len() {
+        let id: str = commits[i].id.clone()
+        match cache.get_view(id) {
+            .Some(existing) => {
+                if required.author_name {
+                    commits[i].author_name = existing.author_name.clone()
+                }
+                if required.author_email {
+                    commits[i].author_email = existing.author_email.clone()
+                }
+                if required.committer_name {
+                    commits[i].committer_name = existing.committer_name.clone()
+                }
+                if required.committer_email {
+                    commits[i].committer_email = existing.committer_email.clone()
+                }
+                commits[i].remote_username = existing.remote_username.clone()
+                commits[i].remote_pr_number = existing.remote_pr_number
+            }
+            .None => {
+                if required.is_local_required() {
+                    match sig_map.lookup(id) {
+                        .Some(sig_line) => {
+                            let parts: Vec<str> = sig_line.split("\t")
+                            if parts.len() >= 4 {
+                                if required.author_name {
+                                    commits[i].author_name = parts[0].clone()
+                                }
+                                if required.author_email {
+                                    commits[i].author_email = parts[1].clone()
+                                }
+                                if required.committer_name {
+                                    commits[i].committer_name = parts[2].clone()
+                                }
+                                if required.committer_email {
+                                    commits[i].committer_email = parts[3].clone()
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                if required.remote_username && id != NO_COMMIT_ID {
+                    commits[i].remote_username = try {
+                        Forge.commit_author_login(id)?
+                    } catch {
+                        err => fail ChangelogError { message: "failed to query remote commit author for ${id}: $err" }
+                    }
+                }
+                if required.remote_pr_number && id != NO_COMMIT_ID {
+                    let prs: Vec<PullRequest> = try {
+                        Forge.associated_prs(id)?
+                    } catch {
+                        err => fail ChangelogError { message: "failed to query associated PRs for ${id}: $err" }
+                    }
+                    if !prs.is_empty() {
+                        commits[i].remote_pr_number = .Some(prs[0].number)
+                    }
+                }
+                cache.insert(id, CommitInfo {
+                    id: commits[i].id.clone()
+                    message: commits[i].message.clone()
+                    author_name: commits[i].author_name.clone()
+                    author_email: commits[i].author_email.clone()
+                    timestamp_secs: commits[i].timestamp_secs
+                    committer_name: commits[i].committer_name.clone()
+                    committer_email: commits[i].committer_email.clone()
+                    remote_username: commits[i].remote_username.clone()
+                    remote_pr_number: commits[i].remote_pr_number
+                })
+            }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ChangelogLink {
+    pub text: str
+    pub href: str
+}
+
+@derive(Eq, Show)
+pub struct ProcessedCommit {
+    pub id: str
+    pub raw_message: str
+    pub message: str
+    pub group: Option<str>
+    pub scope: Option<str>
+    pub breaking: bool
+    pub body: Option<str>
+    pub footer: Option<str>
+    pub links: Vec<ChangelogLink>
+    pub author_name: str
+    pub author_email: str
+    pub committer_name: str
+    pub committer_email: str
+    pub remote_username: Option<str>
+    pub remote_pr_number: Option<u64>
+    pub timestamp_secs: i64
+}
+
+priv fn split_commit_body_footer(raw: str) -> (Option<str>, Option<str>) {
+    let lines: Vec<str> = raw.lines()
+    if lines.len() <= 1 {
+        return (.None, .None)
+    }
+    let body_start: u64 = 1
+    while body_start < lines.len() && lines[body_start].trim().is_empty() {
+        body_start += 1
+    }
+    if body_start >= lines.len() {
+        return (.None, .None)
+    }
+    // Find last blank line separating body and footer paragraphs
+    let last_blank: Option<u64> = .None
+    for i in body_start..lines.len() {
+        if lines[i].trim().is_empty() {
+            last_blank = .Some(i)
+        }
+    }
+    match last_blank {
+        .Some(bidx) => {
+            let body_parts: Vec<str> = []
+            for i in body_start..bidx {
+                body_parts.push(lines[i].clone())
+            }
+            let footer_parts: Vec<str> = []
+            for i in (bidx + 1)..lines.len() {
+                footer_parts.push(lines[i].clone())
+            }
+            let body_opt: Option<str> = if body_parts.is_empty() {
+                .None
+            } else {
+                .Some(std.text.join(body_parts, "\n"))
+            }
+            let footer_opt: Option<str> = if footer_parts.is_empty() {
+                .None
+            } else {
+                .Some(std.text.join(footer_parts, "\n"))
+            }
+            (body_opt, footer_opt)
+        }
+        .None => {
+            // Single paragraph after blank header line: treat as both body and footer candidate if token-like
+            let para_parts: Vec<str> = []
+            for i in body_start..lines.len() {
+                para_parts.push(lines[i].clone())
+            }
+            let para: str = std.text.join(para_parts, "\n")
+            let is_footer: bool = para.contains(": ") || para.starts_with("BREAKING CHANGE:") || para.starts_with("BREAKING-CHANGE:")
+            if is_footer {
+                (.Some(para.clone()), .Some(para))
+            } else {
+                (.Some(para), .None)
+            }
+        }
+    }
+}
+
+priv fn match_field_value(commit: ProcessedCommit, field_name: str) -> Option<str> {
+    if field_name == "message" {
+        .Some(commit.message.clone())
+    } else if field_name == "raw_message" {
+        .Some(commit.raw_message.clone())
+    } else if field_name == "id" {
+        .Some(commit.id.clone())
+    } else if field_name == "author.name" {
+        .Some(commit.author_name.clone())
+    } else if field_name == "author.email" {
+        .Some(commit.author_email.clone())
+    } else if field_name == "committer.name" {
+        .Some(commit.committer_name.clone())
+    } else if field_name == "committer.email" {
+        .Some(commit.committer_email.clone())
+    } else if field_name == "body" {
+        commit.body.clone()
+    } else if field_name == "footer" {
+        commit.footer.clone()
+    } else if field_name == "group" {
+        commit.group.clone()
+    } else if field_name == "scope" {
+        commit.scope.clone()
+    } else {
+        .None
+    }
+}
+
+priv fn parser_matches(
+    parser: view CompiledCommitParser
+    raw_msg: str
+    body_opt: view Option<str>
+    footer_opt: view Option<str>
+    candidate: ProcessedCommit
+) -> bool {
+    let any_cond: bool = false
+    match parser.sha {
+        .Some(want_sha) => {
+            any_cond = true
+            if candidate.id != want_sha {
+                return false
+            }
+        }
+        .None => ()
+    }
+    match parser.message {
+        .Some(re) => {
+            any_cond = true
+            if !regex.is_match(re, raw_msg) {
+                return false
+            }
+        }
+        .None => ()
+    }
+    match parser.body {
+        .Some(re) => {
+            any_cond = true
+            match body_opt {
+                .Some(b) => {
+                    if !regex.is_match(re, b) {
+                        return false
+                    }
+                }
+                .None => return false
+            }
+        }
+        .None => ()
+    }
+    match parser.footer {
+        .Some(re) => {
+            any_cond = true
+            match footer_opt {
+                .Some(f) => {
+                    if !regex.is_match(re, f) {
+                        return false
+                    }
+                }
+                .None => return false
+            }
+        }
+        .None => ()
+    }
+    match (parser.field, parser.pattern) {
+        (.Some(fname), .Some(pat_re)) => {
+            any_cond = true
+            match match_field_value(candidate, fname) {
+                .Some(fv) => {
+                    if !regex.is_match(pat_re, fv) {
+                        return false
+                    }
+                }
+                .None => return false
+            }
+        }
+        _ => ()
+    }
+    any_cond
+}
+
+priv fn extract_links(link_parsers: [CompiledLinkParser], text: str) -> Vec<ChangelogLink> {
+    let out: Vec<ChangelogLink> = []
+    if link_parsers.len() == 0 {
+        return out
+    }
+    let hay: [u8] = text
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..link_parsers.len() {
+        let lp: view CompiledLinkParser = link_parsers[i]
+        let pos: u64 = 0
+        while pos < hay.len() {
+            let .Some(caps) = lp.pattern.captures_at(text, pos) else {
+                break
+            }
+            let .Some(whole) = caps.get(0) else {
+                break
+            }
+            buf.clear()
+            regex.expand_template_into(lp.href, hay, caps, mut buf)
+            let href: str = match (try buf.to_str()) {
+                .Ok(s) => s
+                .Err(std.Malformed { .. }) => {
+                    pos = if whole.hi > pos { whole.hi } else { pos + 1 }
+                    continue
+                }
+            }
+            let link_text: str = match lp.text {
+                .Some(t) => {
+                    buf.clear()
+                    regex.expand_template_into(t, hay, caps, mut buf)
+                    match (try buf.to_str()) {
+                        .Ok(s) => s
+                        .Err(std.Malformed { .. }) => {
+                            let mv: view str = text[whole.lo..whole.hi]
+                            mv.to_owned()
+                        }
+                    }
+                }
+                .None => {
+                    let mv: view str = text[whole.lo..whole.hi]
+                    mv.to_owned()
+                }
+            }
+            out.push(ChangelogLink { text: link_text, href: href })
+            pos = if whole.hi > pos { whole.hi } else { pos + 1 }
+        }
+    }
+    out
+}
+
+/// Processes a single `CommitInfo` using precompiled regexes in `config`. Returns `.None` if skipped.
+pub fn process_commit(raw: CommitInfo, config: CompiledChangelogConfig) -> Option<ProcessedCommit> {
+    let preprocessed: str = apply_text_processors(config.commit_preprocessors.view_of(), raw.message)
+    let (body_opt, footer_opt) = split_commit_body_footer(preprocessed)
+
+    let conv_opt: Option<CommitSpan> = parse_span(preprocessed)
+    let (scope_opt, breaking, display_msg): (Option<str>, bool, str) = match conv_opt {
+        .Some(sp) => {
+            let sv: Option<str> = match sp.scope_span {
+                .Some(sc) => {
+                    let v: view str = preprocessed[sc.start..sc.end]
+                    .Some(v.to_owned())
+                }
+                .None => .None
+            }
+            let dv: view str = preprocessed[sp.desc_span.start..sp.desc_span.end]
+            (sv, sp.breaking, dv.to_owned())
+        }
+        .None => {
+            let lines: Vec<str> = preprocessed.lines()
+            let first: str = if !lines.is_empty() { lines[0].trim() } else { preprocessed.trim() }
+            (.None, false, first)
+        }
+    }
+
+    let links: Vec<ChangelogLink> = extract_links(config.link_parsers.view_of(), preprocessed)
+    let pc: ProcessedCommit = ProcessedCommit {
+        id: raw.id.clone()
+        raw_message: preprocessed.clone()
+        message: display_msg
+        group: .None
+        scope: scope_opt
+        breaking: breaking
+        body: body_opt.clone()
+        footer: footer_opt.clone()
+        links: move links
+        author_name: raw.author_name.clone()
+        author_email: raw.author_email.clone()
+        committer_name: raw.committer_name.clone()
+        committer_email: raw.committer_email.clone()
+        remote_username: raw.remote_username.clone()
+        remote_pr_number: raw.remote_pr_number
+        timestamp_secs: raw.timestamp_secs
+    }
+
+    let parsers: [CompiledCommitParser] = config.commit_parsers.view_of()
+    if parsers.len() == 0 {
+        return .Some(pc)
+    }
+    let matched_any: bool = false
+    for i in 0..parsers.len() {
+        let p: view CompiledCommitParser = parsers[i]
+        if parser_matches(p, preprocessed, body_opt, footer_opt, pc) {
+            matched_any = true
+            let should_skip: bool = p.skip ?? false
+            if should_skip && !(config.protect_breaking_commits && pc.breaking) {
+                return .None
+            }
+            match p.group {
+                .Some(g) => pc.group = .Some(g.clone())
+                .None => ()
+            }
+            match p.scope {
+                .Some(s) => pc.scope = .Some(s.clone())
+                .None => match p.default_scope {
+                    .Some(ds) => {
+                        if pc.scope.is_none() {
+                            pc.scope = .Some(ds.clone())
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            if !(p.continue_matching ?? false) {
+                break
+            }
+        }
+    }
+    if !matched_any {
+        return .None
+    }
+    .Some(pc)
+}
+
+priv fn processed_commit_to_value(c: view ProcessedCommit) -> TemplateValue {
+    let obj: TemplateValue = .Object { fields: [] }
+    obj.object_set("id", .Str { v: c.id.clone() })
+    obj.object_set("message", .Str { v: c.message.clone() })
+    obj.object_set("raw_message", .Str { v: c.raw_message.clone() })
+    obj.object_set("breaking", .Bool { v: c.breaking })
+    obj.object_set("timestamp", .Int { v: c.timestamp_secs })
+    match c.group {
+        .Some(g) => obj.object_set("group", .Str { v: g.clone() })
+        .None => obj.object_set("group", .Null)
+    }
+    match c.scope {
+        .Some(s) => obj.object_set("scope", .Str { v: s.clone() })
+        .None => obj.object_set("scope", .Null)
+    }
+    match c.body {
+        .Some(b) => obj.object_set("body", .Str { v: b.clone() })
+        .None => obj.object_set("body", .Null)
+    }
+    match c.footer {
+        .Some(f) => obj.object_set("footer", .Str { v: f.clone() })
+        .None => obj.object_set("footer", .Null)
+    }
+    let links_list: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(c.links.len())
+    for i in 0..c.links.len() {
+        let lobj: TemplateValue = .Object { fields: [] }
+        lobj.object_set("text", .Str { v: c.links[i].text.clone() })
+        lobj.object_set("href", .Str { v: c.links[i].href.clone() })
+        links_list.push(move lobj)
+    }
+    obj.object_set("links", .List { items: move links_list })
+
+    let author_obj: TemplateValue = .Object { fields: [] }
+    author_obj.object_set("name", .Str { v: c.author_name.clone() })
+    author_obj.object_set("email", .Str { v: c.author_email.clone() })
+    obj.object_set("author", move author_obj)
+
+    let committer_obj: TemplateValue = .Object { fields: [] }
+    committer_obj.object_set("name", .Str { v: c.committer_name.clone() })
+    committer_obj.object_set("email", .Str { v: c.committer_email.clone() })
+    obj.object_set("committer", move committer_obj)
+
+    let rem_obj: TemplateValue = .Object { fields: [] }
+    match c.remote_username {
+        .Some(u) => rem_obj.object_set("username", .Str { v: u.clone() })
+        .None => rem_obj.object_set("username", .Null)
+    }
+    match c.remote_pr_number {
+        .Some(n) => rem_obj.object_set("pr_number", .Int { v: n.to_i64() })
+        .None => rem_obj.object_set("pr_number", .Null)
+    }
+    obj.object_set("remote", move rem_obj)
+    obj
+}
+
+pub struct Changelog {
+    pub version: str
+    pub previous_version: Option<str>
+    pub package_name: str
+    pub release_timestamp_secs: i64
+    pub release_link: Option<str>
+    pub remote: Option<Remote>
+    pub commits: Vec<ProcessedCommit>
+    pub config: CompiledChangelogConfig
+}
+
+pub struct ChangelogBuilder {
+    pub raw_commits: Vec<CommitInfo>
+    pub version: str
+    pub package_name: str
+    pub previous_version: Option<str>
+    pub release_timestamp_secs: i64
+    pub release_link: Option<str>
+    pub pr_link: Option<str>
+    pub remote: Option<Remote>
+    pub section_config: Option<ChangelogSectionConfig>
+}
+
+pub fn ChangelogBuilder.new(
+    move raw_commits: Vec<CommitInfo>
+    version: str
+    package_name: str
+) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move raw_commits
+        version: version.clone()
+        package_name: package_name.clone()
+        previous_version: .None
+        release_timestamp_secs: 0
+        release_link: .None
+        pr_link: .None
+        remote: .None
+        section_config: .None
+    }
+}
+
+pub fn ChangelogBuilder.with_previous_version(move b: ChangelogBuilder, previous: str) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move b.raw_commits
+        version: move b.version
+        package_name: move b.package_name
+        previous_version: .Some(previous.clone())
+        release_timestamp_secs: b.release_timestamp_secs
+        release_link: move b.release_link
+        pr_link: move b.pr_link
+        remote: move b.remote
+        section_config: move b.section_config
+    }
+}
+
+pub fn ChangelogBuilder.with_release_timestamp(move b: ChangelogBuilder, secs: i64) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move b.raw_commits
+        version: move b.version
+        package_name: move b.package_name
+        previous_version: move b.previous_version
+        release_timestamp_secs: secs
+        release_link: move b.release_link
+        pr_link: move b.pr_link
+        remote: move b.remote
+        section_config: move b.section_config
+    }
+}
+
+pub fn ChangelogBuilder.with_release_link(move b: ChangelogBuilder, link: str) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move b.raw_commits
+        version: move b.version
+        package_name: move b.package_name
+        previous_version: move b.previous_version
+        release_timestamp_secs: b.release_timestamp_secs
+        release_link: .Some(link.clone())
+        pr_link: move b.pr_link
+        remote: move b.remote
+        section_config: move b.section_config
+    }
+}
+
+pub fn ChangelogBuilder.with_pr_link(move b: ChangelogBuilder, link: str) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move b.raw_commits
+        version: move b.version
+        package_name: move b.package_name
+        previous_version: move b.previous_version
+        release_timestamp_secs: b.release_timestamp_secs
+        release_link: move b.release_link
+        pr_link: .Some(link.clone())
+        remote: move b.remote
+        section_config: move b.section_config
+    }
+}
+
+pub fn ChangelogBuilder.with_remote(move b: ChangelogBuilder, move remote: Remote) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move b.raw_commits
+        version: move b.version
+        package_name: move b.package_name
+        previous_version: move b.previous_version
+        release_timestamp_secs: b.release_timestamp_secs
+        release_link: move b.release_link
+        pr_link: move b.pr_link
+        remote: .Some(move remote)
+        section_config: move b.section_config
+    }
+}
+
+pub fn ChangelogBuilder.with_config(move b: ChangelogBuilder, move section: ChangelogSectionConfig) -> ChangelogBuilder {
+    ChangelogBuilder {
+        raw_commits: move b.raw_commits
+        version: move b.version
+        package_name: move b.package_name
+        previous_version: move b.previous_version
+        release_timestamp_secs: b.release_timestamp_secs
+        release_link: move b.release_link
+        pr_link: move b.pr_link
+        remote: move b.remote
+        section_config: .Some(move section)
+    }
+}
+
+pub fn ChangelogBuilder.build(move b: ChangelogBuilder) -> Changelog fails { ConfigError } {
+    let compiled: CompiledChangelogConfig = match move b.section_config {
+        .Some(sec) => compile_changelog_config(sec, .None, b.pr_link)?
+        .None => default_compiled_changelog_config(.None, b.pr_link)
+    }
+    let processed: Vec<ProcessedCommit> = []
+    for i in 0..b.raw_commits.len() {
+        match process_commit(b.raw_commits[i], compiled) {
+            .Some(pc) => processed.push(move pc)
+            .None => ()
+        }
+    }
+    match compiled.sort_commits {
+        .Oldest => {
+            let rev: Vec<ProcessedCommit> = Vec.with_capacity<ProcessedCommit>(processed.len())
+            let i: u64 = processed.len()
+            while i > 0 {
+                i -= 1
+                rev.push(processed[i].clone())
+            }
+            processed = move rev
+        }
+        .Newest => ()
+    }
+    Changelog {
+        version: move b.version
+        previous_version: move b.previous_version
+        package_name: move b.package_name
+        release_timestamp_secs: b.release_timestamp_secs
+        release_link: move b.release_link
+        remote: move b.remote
+        commits: move processed
+        config: move compiled
+    }
+}
+
+priv fn build_release_context(cl: Changelog) -> TemplateContext {
+    let ctx: TemplateContext = TemplateContext.with_capacity(8)
+    ctx.insert_str("version", cl.version)
+    ctx.insert_str("package", cl.package_name)
+    ctx.insert_int("timestamp", cl.release_timestamp_secs)
+    match cl.release_link {
+        .Some(link) => ctx.insert_str("release_link", link)
+        .None => ()
+    }
+    match cl.remote {
+        .Some(rem) => ctx.insert("remote", remote_to_template_value(rem))
+        .None => ()
+    }
+    let items: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(cl.commits.len())
+    for i in 0..cl.commits.len() {
+        items.push(processed_commit_to_value(cl.commits[i]))
+    }
+    ctx.insert("commits", .List { items: move items })
+    ctx
+}
+
+priv fn render_release_body(cl: Changelog) -> str fails { ChangelogError } {
+    let ctx: TemplateContext = build_release_context(cl)
+    let body_raw: str = try {
+        render_template_trimmed(cl.config.body, ctx, cl.config.trim)?
+    } catch {
+        err => fail ChangelogError { message: "cannot render changelog body: $err" }
+    }
+    let trimmed: str = if cl.config.trim {
+        body_raw.trim()
+    } else {
+        body_raw
+    }
+    let processed: str = apply_text_processors(cl.config.postprocessors.view_of(), trimmed)
+    processed
+}
+
+/// Generates the full changelog text (header + release body).
+pub fn Changelog.generate(cl: Changelog) -> str fails { ChangelogError } {
+    let header: str = cl.config.header.clone() ?? CHANGELOG_HEADER
+    let body: str = render_release_body(cl)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(header.len() + body.len() + 4)
+    out.push_str(header)
+    if !header.is_empty() && !body.is_empty() {
+        if !header.ends_with("\n") {
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+    out.push_str(body)
+    if !body.is_empty() && !body.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail ChangelogError { message: "generated changelog contains invalid UTF-8" }
+    }
+}
+
+/// Updates an existing changelog string, preserving exact header and CRLF/LF endings.
+pub fn Changelog.prepend(cl: Changelog, old_changelog: str) -> str fails { ChangelogError } {
+    match cl.previous_version {
+        .Some(prev) => {
+            if prev == cl.version {
+                return old_changelog.clone()
+            }
+        }
+        .None => ()
+    }
+    let generated: str = cl.generate()?
+    match parse_header(old_changelog) {
+        .Some(old_hdr) => compose_changelog(old_changelog, generated, old_hdr)
+        .None => {
+            let eol: str = if old_changelog.contains("\r\n") { "\r\n" } else { "\n" }
+            let trimmed_old: view str = old_changelog[0..old_changelog.len()]
+            let old_bytes: [u8] = trimmed_old
+            let start: u64 = 0
+            while start < old_bytes.len() && (old_bytes[start] == '\r' || old_bytes[start] == '\n') {
+                start += 1
+            }
+            let body_old: view str = trimmed_old[start..old_bytes.len()]
+            if body_old.is_empty() {
+                generated
+            } else {
+                "${generated}${eol}${body_old}"
+            }
+        }
+    }
+}
+
+/// Resolves the changelog path: `workspace_root/configured_path` if set, else `pkg_root/CHANGELOG.md`.
+pub fn default_changelog_path(
+    pkg_root: str
+    workspace_root: str
+    configured_path: Option<str>
+) -> str {
+    match configured_path {
+        .Some(p) => std.path.join(workspace_root, p)
+        .None => std.path.join(pkg_root, CHANGELOG_FILENAME)
+    }
+}

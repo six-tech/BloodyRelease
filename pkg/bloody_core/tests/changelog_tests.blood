@@ -1,0 +1,391 @@
+// Unit tests for changelog.blood, changelog_parser.blood, and changelog_config.blood (REQ-05).
+// Ports upstream changelog, changelog_parser, and changelog_config tests.
+namespace bloody_core
+
+// 2015-05-15T00:00:00Z
+priv const TS_2015_05_15: i64 = 1431648000
+
+priv fn assert_eq_str(actual: str, expected: str) {
+    assert actual == expected
+}
+
+priv fn assert_last_changes(changelog_text: str, expected: str) {
+    let .Some(actual) = last_changes_from_str(changelog_text) else {
+        assert false
+        return ()
+    }
+    assert actual == expected
+}
+
+// --- changelog.rs tests ---
+
+test "changelog: entries are generated" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new(NO_COMMIT_ID, "fix: myfix")
+        CommitInfo.new(NO_COMMIT_ID, "simple update")
+    ]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.1] - 2015-05-15\n\n### Fixed\n\n- myfix\n\n### Other\n\n- simple update\n"
+    assert_eq_str(cl.generate()?, expected)
+}
+
+test "changelog: entry with release link is generated" {
+    let commits: Vec<CommitInfo> = [CommitInfo.new(NO_COMMIT_ID, "fix: myfix")]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .with_release_link("https://github.com/release-plz/release-plz/compare/release-plz-v0.2.24...release-plz-v0.2.25")
+        .build()?
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.1](https://github.com/release-plz/release-plz/compare/release-plz-v0.2.24...release-plz-v0.2.25) - 2015-05-15\n\n### Fixed\n\n- myfix\n"
+    assert_eq_str(cl.generate()?, expected)
+}
+
+test "changelog: generated changelog is updated correctly" {
+    let c1: Vec<CommitInfo> = [
+        CommitInfo.new(NO_COMMIT_ID, "fix: myfix")
+        CommitInfo.new(NO_COMMIT_ID, "simple update")
+    ]
+    let cl1: Changelog = ChangelogBuilder.new(move c1, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let gen1: str = cl1.generate()?
+
+    let c2: Vec<CommitInfo> = [
+        CommitInfo.new(NO_COMMIT_ID, "fix: myfix2")
+        CommitInfo.new(NO_COMMIT_ID, "complex update")
+    ]
+    let cl2: Changelog = ChangelogBuilder.new(move c2, "1.1.2", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.2] - 2015-05-15\n\n### Fixed\n\n- myfix2\n\n### Other\n\n- complex update\n\n## [1.1.1] - 2015-05-15\n\n### Fixed\n\n- myfix\n\n### Other\n\n- simple update\n"
+    assert_eq_str(cl2.prepend(gen1)?, expected)
+}
+
+test "changelog: existing changelog is updated" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new(NO_COMMIT_ID, "fix: myfix")
+        CommitInfo.new(NO_COMMIT_ID, "simple update")
+    ]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let old_body: str = "## [1.1.0] - 1970-01-01\n\n### fix bugs\n\n- my awesomefix\n\n### other\n\n- complex update\n"
+    let old: str = "${CHANGELOG_HEADER}\n${old_body}"
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.1] - 2015-05-15\n\n### Fixed\n\n- myfix\n\n### Other\n\n- simple update\n\n## [1.1.0] - 1970-01-01\n\n### fix bugs\n\n- my awesomefix\n\n### other\n\n- complex update\n"
+    assert_eq_str(cl.prepend(old)?, expected)
+}
+
+test "changelog: changelog without header is updated" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new(NO_COMMIT_ID, "fix: myfix")
+        CommitInfo.new(NO_COMMIT_ID, "simple update")
+    ]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let old: str = "\n## [1.1.0] - 1970-01-01\n\n### fix bugs\n\n- my awesomefix\n\n### other\n\n- complex update\n"
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.1] - 2015-05-15\n\n### Fixed\n\n- myfix\n\n### Other\n\n- simple update\n\n## [1.1.0] - 1970-01-01\n\n### fix bugs\n\n- my awesomefix\n\n### other\n\n- complex update\n"
+    assert_eq_str(cl.prepend(old)?, expected)
+}
+
+test "changelog: custom template renders commit id" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new("1111111", "fix: myfix")
+        CommitInfo.new(NO_COMMIT_ID, "chore: something else")
+    ]
+    let sec: ChangelogSectionConfig = ChangelogSectionConfig {
+        header: .Some("# Changelog")
+        body: .Some("{%- for commit in commits %}\n                            {{ commit.message }} - {{ commit.id }}\n                        {% endfor -%}")
+    }
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .with_config(move sec)
+        .build()?
+    let expected: str = "# Changelog\n\nmyfix - 1111111\n\nsomething else - 0000000\n"
+    assert_eq_str(cl.generate()?, expected)
+}
+
+test "changelog: sort_commits oldest reverses order" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new("1111111", "fix: myfix")
+        CommitInfo.new("0000000", "fix: another fix")
+    ]
+    let sec: ChangelogSectionConfig = ChangelogSectionConfig {
+        sort_commits: .Some(.Oldest)
+    }
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .with_config(move sec)
+        .build()?
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.1] - 2015-05-15\n\n### Fixed\n\n- another fix\n- myfix\n"
+    assert_eq_str(cl.generate()?, expected)
+}
+
+test "changelog: empty header-only changelog is updated" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new(NO_COMMIT_ID, "fix: myfix")
+        CommitInfo.new(NO_COMMIT_ID, "simple update")
+    ]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let expected: str = "# Changelog\n\nAll notable changes to this project will be documented in this file.\n\nThe format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),\nand this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).\n\n## [Unreleased]\n\n## [1.1.1] - 2015-05-15\n\n### Fixed\n\n- myfix\n\n### Other\n\n- simple update\n"
+    assert_eq_str(cl.prepend(CHANGELOG_HEADER)?, expected)
+}
+
+test "changelog: unchanged version leaves old changelog untouched" {
+    let commits: Vec<CommitInfo> = [CommitInfo.new(NO_COMMIT_ID, "fix: ignored")]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.1.1", "my_pkg")
+        .with_previous_version("1.1.1")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let old: str = "# Changelog\n\n## [Unreleased]\n\n## [1.1.1] - 2015-05-01\n\n- old\n"
+    assert_eq_str(cl.prepend(old)?, old)
+}
+
+test "changelog: pr link preprocessor, link parser, postprocessor, protect breaking" {
+    let commits: Vec<CommitInfo> = [
+        CommitInfo.new("abc", "feat(core)!: drop legacy API (#42)")
+        CommitInfo.new("def", "chore: internal cleanup")
+    ]
+    let sec: ChangelogSectionConfig = ChangelogSectionConfig {
+        protect_breaking_commits: .Some(true)
+        commit_parsers: .Some([
+            CommitParserConfig { message: .Some("^feat"), group: .Some("added"), skip: .Some(true) }
+            CommitParserConfig { message: .Some("^chore"), skip: .Some(true) }
+        ])
+        commit_preprocessors: .Some([
+            TextProcessorConfig {
+                pattern: "\\(#([0-9]+)\\)"
+                replace: .Some("([#$$1](https://example.test/pull/$$1))")
+            }
+        ])
+        link_parsers: .Some([
+            LinkParserConfig {
+                pattern: "#([0-9]+)"
+                href: "https://example.test/issues/$$1"
+                text: .Some("issue-$$1")
+            }
+        ])
+        postprocessors: .Some([
+            TextProcessorConfig {
+                pattern: "legacy"
+                replace: .Some("old")
+            }
+        ])
+    }
+    let cl: Changelog = ChangelogBuilder.new(move commits, "2.0.0", "my_pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .with_config(move sec)
+        .build()?
+    assert cl.commits.len() == 1
+    assert cl.commits[0].breaking
+    assert !cl.commits[0].links.is_empty()
+    let rendered: str = cl.generate()?
+    assert rendered.contains("[**breaking**]")
+    assert rendered.contains("*(core)*")
+    assert rendered.contains("drop old API")
+    assert rendered.contains("https://example.test/pull/42")
+    assert rendered.contains("[issue-42](https://example.test/issues/42)")
+}
+
+// --- changelog_parser.rs tests ---
+
+test "changelog_parser: header with unreleased is parsed" {
+    let text: str = "# Changelog\n\nMy custom changelog header\n\n## [Unreleased]\n"
+    assert parse_header(text) == .Some(text.clone())
+    assert parse_header_span(text) == .Some(ByteSpan { start: 0, end: text.len() })
+}
+
+test "changelog_parser: header with crlf preserves crlf" {
+    let text: str = "# Changelog\r\n\r\nMy custom changelog header\r\n\r\n## [Unreleased]\r\n"
+    assert parse_header(text) == .Some(text.clone())
+}
+
+test "changelog_parser: header without unreleased is parsed" {
+    let text: str = "# Changelog\n\nMy custom changelog header\n\n## [0.2.5] - 2022-12-16\n\n"
+    let expected: str = "# Changelog\n\nMy custom changelog header\n"
+    assert parse_header(text) == .Some(expected)
+}
+
+test "changelog_parser: header without unreleased and two versions is parsed" {
+    let text: str = "# Changelog\n\nMy custom changelog header\n\n## [0.2.5] - 2022-12-16\n\n### Added\n\n- Incredible feature\n\n## [0.2.5] - 2022-12-16\n\n### Fixed\n\n- Incredible bug\n"
+    let expected: str = "# Changelog\n\nMy custom changelog header\n"
+    assert parse_header(text) == .Some(expected)
+}
+
+test "changelog_parser: header with versions keeps unreleased" {
+    let text: str = "# Changelog\n\nMy custom changelog header\n\n## [Unreleased]\n\n## [0.2.5] - 2022-12-16\n"
+    let expected: str = "# Changelog\n\nMy custom changelog header\n\n## [Unreleased]\n"
+    assert parse_header(text) == .Some(expected)
+}
+
+test "changelog_parser: header without h2 is not recognized" {
+    let text: str = "# Changelog\n\nMy custom changelog header\n"
+    assert parse_header(text).is_none()
+}
+
+test "changelog_parser: last release skips unreleased" {
+    let text: str = "# Changelog\nAll notable changes to this project will be documented in this file.\n\n## [Unreleased]\n\n## [0.2.5] - 2022-12-16\n\n### Added\n\n- Add function to retrieve default branch (#372)\n\n## [0.2.4] - 2022-12-12\n\n### Changed\n\n- improved error message\n"
+    assert_last_changes(text, "### Added\n\n- Add function to retrieve default branch (#372)")
+    assert last_version_from_str(text) == .Some("0.2.5")
+}
+
+test "changelog_parser: last release without unreleased" {
+    let text: str = "# Changelog\n\nAll notable changes.\n\n## [0.2.5](https://github.com/release-plz/release-plz/compare/git_cmd-v0.2.4...git_cmd-v0.2.5) - 2022-12-16\n\n### Added\n\n- Add function to retrieve default branch (#372)\n\n## [0.2.4] - 2022-12-12\n\n### Changed\n\n- improved error message\n"
+    assert_last_changes(text, "### Added\n\n- Add function to retrieve default branch (#372)")
+    assert last_version_from_str(text) == .Some("0.2.5")
+}
+
+test "changelog_parser: compose preserves crlf endings" {
+    let old: str = "# Changelog\r\n\r\n## [Unreleased]\r\n\r\n## [1.0.0] - 2020-01-01\r\n\r\n- old\r\n"
+    let commits: Vec<CommitInfo> = [CommitInfo.new(NO_COMMIT_ID, "fix: crlf fix")]
+    let cl: Changelog = ChangelogBuilder.new(move commits, "1.0.1", "pkg")
+        .with_release_timestamp(TS_2015_05_15)
+        .build()?
+    let updated: str = cl.prepend(old)?
+    assert updated.starts_with("# Changelog\r\n\r\n## [Unreleased]\r\n\r\n## [1.0.1] - 2015-05-15\r\n")
+    assert updated.contains("## [1.0.0] - 2020-01-01\r\n")
+}
+
+test "changelog_parser: shared changelog coordinator preserves sequential updates" {
+    let fs_st: Shared<Mutex<MemFsState>> = Shared.new_mutex(MemFsState.new())
+    defer Shared.release_mutex(move fs_st)
+    Shared.with_mutex(fs_st) { mut st =>
+        st.files.insert("CHANGELOG.md", std.bytes.of_str(CHANGELOG_HEADER))
+    }
+    provide { Fs.Mem(fs_st.share()) } {
+        let oc: OldChangelogs = OldChangelogs.new()
+        let .Some(initial) = oc.get_or_load("CHANGELOG.md")? else {
+            assert false
+            return ()
+        }
+        let c1: Vec<CommitInfo> = [CommitInfo.new(NO_COMMIT_ID, "feat: pkg-a feature")]
+        let cl1: Changelog = ChangelogBuilder.new(move c1, "1.0.0", "pkg-a")
+            .with_release_timestamp(TS_2015_05_15)
+            .build()?
+        let after_a: str = cl1.prepend(initial)?
+        oc.insert("CHANGELOG.md", after_a)
+
+        let .Some(from_cache) = oc.get_or_load("CHANGELOG.md")? else {
+            assert false
+            return ()
+        }
+        let c2: Vec<CommitInfo> = [CommitInfo.new(NO_COMMIT_ID, "fix: pkg-b fix")]
+        let cl2: Changelog = ChangelogBuilder.new(move c2, "2.0.0", "pkg-b")
+            .with_release_timestamp(TS_2015_05_15)
+            .build()?
+        let after_b: str = cl2.prepend(from_cache)?
+        assert after_b.contains("pkg-a feature")
+        assert after_b.contains("pkg-b fix")
+        assert oc.len() == 1
+    }
+}
+
+// --- changelog_config.rs tests ---
+
+test "changelog_config: deserialize toml and compile" {
+    let raw: str = "[changelog]\nheader = \"Changelog\"\nbody = \"Body\"\ntrim = true\nprotect_breaking_commits = true\ncommit_preprocessors = [\n    { pattern = \"pattern\", replace = \"replace\", replace_command = \"replace_command\" },\n    { pattern = \"pattern2\", replace = \"replace2\", replace_command = \"replace_command2\" }\n]\npostprocessors = [\n    { pattern = \".*\", replace = \"replace\", replace_command = \"replace_command\" }\n]\ncommit_parsers = [\n    { message = \"message\", body = \"body\", footer = \"footer\", group = \"group\", default_scope = \"default_scope\", scope = \"scope\", skip = true, continue = true, field = \"field\", pattern = \"pattern\" }\n]\nlink_parsers = [\n    { pattern = \"pattern\", href = \"href\", text = \"text\" }\n]\n"
+    let sec: ChangelogSectionConfig = parse_changelog_config_toml(raw)?
+    let compiled: CompiledChangelogConfig = compile_changelog_config(sec, .None, .None)?
+    assert compiled.header == .Some("Changelog")
+    assert compiled.body == "Body"
+    assert compiled.trim
+    assert compiled.protect_breaking_commits
+    assert compiled.commit_preprocessors.len() == 2
+    assert compiled.postprocessors.len() == 1
+    assert compiled.commit_parsers.len() == 1
+    assert compiled.commit_parsers[0].continue_matching == .Some(true)
+    assert compiled.commit_parsers[0].skip == .Some(true)
+    assert compiled.link_parsers.len() == 1
+}
+
+test "changelog_config: commit_parser continue flag behavior" {
+    let cases: Vec<(str, Option<bool>, Option<str>)> = [
+        ("", .None, .None)
+        (", continue = false", .Some(false), .None)
+        (", continue = true", .Some(true), .Some("Features"))
+    ]
+    for i in 0..cases.len() {
+        let (cont_field, expected_cont, expected_group) = cases[i]
+        let toml_text: str = "[changelog]\ncommit_parsers = [\n    { footer = \"^Component: ?Billing$\", scope = \"billing\"${cont_field} },\n    { message = \"^feat\", group = \"Features\" },\n    { message = \".*\", group = \"Other\", scope = \"other\" }\n]\n"
+        let sec: ChangelogSectionConfig = parse_changelog_config_toml(toml_text)?
+        let compiled: CompiledChangelogConfig = compile_changelog_config(sec, .None, .None)?
+        assert compiled.commit_parsers[0].continue_matching == expected_cont
+        let ci: CommitInfo = CommitInfo.new("abc", "feat: add invoices\n\nComponent: Billing")
+        let .Some(pc) = process_commit(ci, compiled) else {
+            assert false
+            return ()
+        }
+        assert pc.group == expected_group
+        assert pc.scope == .Some("billing")
+    }
+}
+
+test "changelog_config: rejects unknown field and invalid regex" {
+    let bad_field: bool = try {
+        let _ = parse_changelog_config_toml("[changelog]\nbogus = 1\n")?
+        false
+    } catch {
+        ConfigError { .. } => true
+    }
+    assert bad_field
+    let bad_re: bool = try {
+        let _ = parse_changelog_config_toml("[changelog]\ntag_pattern = \"[unclosed\"\n")?
+        false
+    } catch {
+        ConfigError { .. } => true
+    }
+    assert bad_re
+}
+
+// --- changelog_filler enrichment tests ---
+
+test "changelog_filler: detects required fields and caches lookups" {
+    let req_none: RequiredCommitInfo = get_required_commit_info("{{ commit.message }}")
+    assert !req_none.is_local_required()
+    assert !req_none.is_remote_required()
+
+    let req_all: RequiredCommitInfo = get_required_commit_info(
+        "{{ commit.author.name }} {{ commit.committer.email }} {{ commit.remote.username }} {{ commit.remote.pr_number }}"
+    )
+    assert req_all.is_local_required()
+    assert req_all.is_remote_required()
+
+    let git_st: Shared<Mutex<InMemoryGitState>> = Shared.new_mutex(InMemoryGitState.new("repo"))
+    defer Shared.release_mutex(move git_st)
+    let forge_st: Shared<Mutex<InMemoryForgeState>> = Shared.new_mutex(InMemoryForgeState.new(.GitHub))
+    defer Shared.release_mutex(move forge_st)
+    Shared.with_mutex(git_st) { mut st =>
+        st.signatures.insert("sha1", "Alice\talice@example.test\tBob\tbob@example.test")
+    }
+    Shared.with_mutex(forge_st) { mut st =>
+        st.commit_authors.insert("sha1", "alice-gh")
+        st.prs.push(PullRequest {
+            number: 99
+            html_url: "https://example.test/pull/99"
+            branch: "feat"
+            sha: "sha1"
+            title: "feat"
+            body: .None
+            author_login: "alice-gh"
+            labels: []
+        })
+        st.associated_by_sha.insert("sha1", [99])
+    }
+    provide { Git.InMemory(git_st.share()), Forge.InMemory(forge_st.share()) } {
+        let commits: Vec<CommitInfo> = [
+            CommitInfo.new("sha1", "feat: first")
+            CommitInfo.new("sha1", "feat: duplicate")
+        ]
+        let cache: Map<str, CommitInfo> = Map.new()
+        fill_commits_with_forge(mut commits, req_all, "repo", mut cache)?
+        assert commits[0].author_name == "Alice"
+        assert commits[0].committer_email == "bob@example.test"
+        assert commits[0].remote_username == .Some("alice-gh")
+        assert commits[0].remote_pr_number == .Some(99)
+        assert commits[1].author_name == "Alice"
+        assert commits[1].remote_username == .Some("alice-gh")
+    }
+}

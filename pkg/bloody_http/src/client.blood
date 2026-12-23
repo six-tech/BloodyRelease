@@ -1,0 +1,136 @@
+// Native OS TLS implementation of bloody_core.Http using opaque u64 handles and slice ABI.
+namespace bloody_http
+
+priv fn method_code(method: bloody_core.HttpMethod) -> i32 {
+    match method {
+        .Get => 0
+        .Post => 1
+        .Put => 2
+        .Patch => 3
+        .Delete => 4
+        .Head => 5
+    }
+}
+
+priv fn serialize_headers(headers: [bloody_core.HttpHeader]) -> std.bytes.Bytes {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..headers.len() {
+        buf.push_str(headers[i].name)
+        buf.push_str(": ")
+        buf.push_str(headers[i].value)
+        buf.push_str("\r\n")
+    }
+    buf
+}
+
+priv fn parse_headers_raw(raw: [u8]) -> Vec<bloody_core.HttpHeader> {
+    let out: Vec<bloody_core.HttpHeader> = []
+    let text: str = std.text.from_utf8_slice(raw) catch {
+        std.Malformed { .. } => return out
+    }
+    if text.is_empty() {
+        return out
+    }
+    let lines: Vec<str> = text.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon: u64 = line.find(":") catch {
+            NotFound { .. } => continue
+        }
+        let name: str = line[0..colon].trim()
+        let value: str = line[(colon + 1)..line.len()].trim()
+        if !name.is_empty() {
+            out.push(bloody_core.HttpHeader { name: name, value: value })
+        }
+    }
+    out
+}
+
+priv fn copy_buffer(token: u64, kind: i32, byte_len: u64) -> Vec<u8> needs { NativeHttpSys } {
+    if token == 0 || byte_len == 0 {
+        return []
+    }
+    let dst: Vec<u8> = Vec.with_capacity(byte_len)
+    for _ in 0..byte_len {
+        dst.push(0)
+    }
+    let copied: u64 = NativeHttpSys.copy(token, kind, mut dst.items.slice_mut(0, byte_len))
+    if copied < byte_len {
+        return dst.slice(0, copied)
+    }
+    dst
+}
+
+priv fn copy_error_text(token: u64, err_len: u64, fallback: str) -> str needs { NativeHttpSys } {
+    if token == 0 || err_len == 0 {
+        return fallback.clone()
+    }
+    let raw: Vec<u8> = copy_buffer(token, COPY_ERROR, err_len)
+    std.text.from_utf8(raw) catch {
+        std.Malformed { .. } => fallback.clone()
+    }
+}
+
+pub fn live_handle_count() -> u64 needs { NativeHttpSys } {
+    NativeHttpSys.live_tokens()
+}
+
+pub fn send_native(req: bloody_core.HttpRequest) -> bloody_core.HttpResponse needs { NativeHttpSys } fails { bloody_core.HttpError } {
+    let url_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    url_bytes.push_str(req.url)
+    let hdr_bytes: std.bytes.Bytes = serialize_headers(req.headers.view_of())
+    let meta: Vec<u64> = [0, 0, 0, 0, 0, 0]
+
+    let code: i32 = NativeHttpSys.request(
+        method_code(req.method),
+        url_bytes.view_of(),
+        hdr_bytes.view_of(),
+        req.body.view_of(),
+        req.timeout_ms,
+        mut meta.items.slice_mut(0, 6),
+    )
+    let token: u64 = meta[0]
+    defer {
+        if token != 0 {
+            NativeHttpSys.free_result(token)
+        }
+    }
+
+    if code == RESULT_OK {
+        let status: u16 = meta[1].to_u16()
+        let hdr_len: u64 = meta[2]
+        let body_len: u64 = meta[3]
+        let resp_hdr_bytes: Vec<u8> = copy_buffer(token, COPY_HEADERS, hdr_len)
+        let resp_body: Vec<u8> = copy_buffer(token, COPY_BODY, body_len)
+        return bloody_core.HttpResponse {
+            status: status
+            headers: parse_headers_raw(resp_hdr_bytes.view_of())
+            body: resp_body
+        }
+    }
+
+    let err_len: u64 = meta[4]
+    let extra_bytes: u64 = meta[5]
+    if code == RESULT_ERR_TIMEOUT {
+        fail bloody_core.HttpError.Timeout { message: copy_error_text(token, err_len, "request timed out") }
+    }
+    if code == RESULT_ERR_INVALID_URL {
+        fail bloody_core.HttpError.InvalidUrl { message: copy_error_text(token, err_len, "invalid URL") }
+    }
+    if code == RESULT_ERR_TLS {
+        fail bloody_core.HttpError.Tls { message: copy_error_text(token, err_len, "TLS error") }
+    }
+    if code == RESULT_ERR_TOO_LARGE {
+        fail bloody_core.HttpError.TooLarge { bytes: extra_bytes }
+    }
+    fail bloody_core.HttpError.Network { message: copy_error_text(token, err_len, "network error") }
+}
+
+pub layer Http.Native: bloody_core.Http needs { NativeHttpSys } {
+    fn send(req: bloody_core.HttpRequest) -> bloody_core.HttpResponse fails { bloody_core.HttpError } {
+        send_native(req)?
+    }
+}

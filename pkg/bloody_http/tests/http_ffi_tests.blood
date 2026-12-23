@@ -1,0 +1,326 @@
+// End-to-end loopback TCP tests for bloody_http's compiled C23 OS TLS FFI layer.
+namespace bloody_http_tests
+
+priv struct ParsedHttpReq {
+    method: str
+    path: str
+    headers_raw: str
+    body: str
+}
+
+priv fn find_bytes(haystack: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0 || haystack.len < needle.len {
+        return .None
+    }
+    let limit: u64 = haystack.len - needle.len + 1
+    for i in 0..limit {
+        let ok: bool = true
+        for j in 0..needle.len {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_content_length(headers_raw: str) -> u64 {
+    let lines: Vec<str> = headers_raw.lines()
+    for i in 0..lines.len() {
+        let line: str = lines[i].trim()
+        let colon: u64 = line.find(":") catch {
+            NotFound { .. } => continue
+        }
+        let name: str = line[0..colon].trim()
+        let is_cl: bool = name == "Content-Length" || name == "content-length" || name == "CONTENT-LENGTH"
+        if is_cl {
+            let val: str = line[(colon + 1)..line.len()].trim()
+            return std.num.parse_u64(val) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+        }
+    }
+    0u64
+}
+
+priv fn read_http_request(conn: std.os.Fd) -> ParsedHttpReq needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: Option<u64> = .None
+    while hdr_end.is_none() {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut buf, 16384)?
+        if n == 0 {
+            break
+        }
+        hdr_end = find_bytes(buf.view_of(), b"\r\n\r\n")
+    }
+    let split_at: u64 = hdr_end ?? buf.len()
+    let hdr_text: str = std.text.from_utf8_slice(buf.view_of()[0..split_at]) catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+    let body_start: u64 = if hdr_end.is_some() { split_at + 4 } else { buf.len() }
+    let cl: u64 = parse_content_length(hdr_text)
+    while buf.len() < body_start + cl {
+        let n: u64 = std.sys.Net.recv_upto(conn, mut buf, 65536)?
+        if n == 0 {
+            break
+        }
+    }
+    let body_end: u64 = if body_start + cl < buf.len() { body_start + cl } else { buf.len() }
+    let body_text: str = std.text.from_utf8_slice(buf.view_of()[body_start..body_end]) catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+    let first_line: str = hdr_text.lines().get_cloned(0) ?? ""
+    let parts: Vec<str> = first_line.split(" ")
+    ParsedHttpReq {
+        method: parts.get_cloned(0) ?? ""
+        path: parts.get_cloned(1) ?? ""
+        headers_raw: hdr_text
+        body: body_text
+    }
+}
+
+priv fn build_http_response(status: u16, reason: str, extra_headers: str, body: [u8]) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len + 256)
+    out.push_str("HTTP/1.1 ${status} ${reason}\r\n")
+    out.push_str("Content-Length: ${body.len}\r\n")
+    out.push_str("Connection: close\r\n")
+    if !extra_headers.is_empty() {
+        out.push_str(extra_headers)
+    }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
+}
+
+priv fn handle_once(listener: std.os.Fd, mode: str) -> ParsedHttpReq needs { std.sys.Net, std.sys.Clock } {
+    let empty_req = ParsedHttpReq { method: "", path: "", headers_raw: "", body: "" }
+    let conn: std.os.Fd = std.sys.Net.accept(listener) catch {
+        std.sys.IoError { .. } => return empty_req
+    }
+    if mode == "stall" {
+        // Hold connection open long enough for client timeout to trigger cleanly.
+        let _ = read_http_request(conn) catch {
+            std.sys.IoError { .. } => empty_req
+        }
+        std.time.sleep(std.time.millis(1200))
+        std.sys.Net.close_quiet(move conn)
+        return empty_req
+    }
+    let req: ParsedHttpReq = read_http_request(conn) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move conn)
+            return empty_req
+        }
+    }
+    let resp: std.bytes.Bytes = if mode == "ok_echo" {
+        let payload = "method=${req.method};path=${req.path};body=${req.body}"
+        build_http_response(200, "OK", "X-Reply-Header: hello-from-server\r\nContent-Type: text/plain\r\n", std.bytes.of_str(payload).view_of())
+    } else if mode == "status_418" {
+        build_http_response(418, "I'm a teapot", "X-Error-Code: teapot\r\n", b"brew-error")
+    } else if mode == "large" {
+        // 2 MiB repeating payload across many TCP segments.
+        let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2_097_152)
+        for _ in 0..32_768 {
+            big.push_bytes(b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        }
+        build_http_response(200, "OK", "Content-Type: application/octet-stream\r\n", big.view_of())
+    } else {
+        build_http_response(204, "No Content", "", b"")
+    }
+    let sent: bool = try { std.sys.Net.send(conn, resp.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    if sent {
+        let closed_ok: bool = try { std.sys.Net.shutdown_write(conn)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = closed_ok
+    }
+    std.sys.Net.close_quiet(move conn)
+    req
+}
+
+priv fn find_header_ci(headers: [bloody_core.HttpHeader], target: str) -> Option<str> {
+    let tl: u64 = target.len()
+    for i in 0..headers.len() {
+        let n: str = headers[i].name
+        if n.len() != tl {
+            continue
+        }
+        let eq: bool = true
+        for j in 0..tl {
+            let a: u8 = n.byte(j)
+            let b: u8 = target.byte(j)
+            let la: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+            let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+            if la != lb {
+                eq = false
+                break
+            }
+        }
+        if eq {
+            return .Some(headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn body_str(resp: bloody_core.HttpResponse) -> str {
+    std.text.from_utf8_slice(resp.body.view_of()) catch {
+        std.Malformed { .. } => "<invalid-utf8>"
+    }
+}
+
+priv fn send_loopback(
+    method: bloody_core.HttpMethod,
+    url: str,
+    move headers: Vec<bloody_core.HttpHeader>,
+    move body: Vec<u8>,
+    timeout_ms: u64,
+) -> bloody_core.HttpResponse needs { bloody_core.Http } fails { bloody_core.HttpError } {
+    bloody_core.Http.send(bloody_core.HttpRequest {
+        method: method
+        url: url.clone()
+        headers: headers
+        body: body
+        timeout_ms: timeout_ms
+    })?
+}
+
+test "http_ffi get post patch delete and custom headers" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, bloody_http.NativeHttpSys, bloody_http.Http.Native } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let srv_get = scope {
+            let t = fork { handle_once(listener, "ok_echo") }
+            let resp_res: Result<bloody_core.HttpResponse, bloody_core.HttpError> = try { .Ok(send_loopback(
+                .Get,
+                "http://127.0.0.1:${port}/hello?a=1",
+                move [bloody_core.HttpHeader { name: "X-Custom-Req", value: "alpha-123" }],
+                move [],
+                5000,
+            )?) } catch { e => .Err(e) }
+            let req = std.tasks.Task.join_ok(move t)
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert (find_header_ci(resp.headers.view_of(), "x-reply-header") ?? "") == "hello-from-server"
+            assert body_str(resp) == "method=GET;path=/hello?a=1;body="
+            req
+        }
+        assert(srv_get.headers_raw.contains("alpha-123"))
+
+        let srv_post = scope {
+            let t = fork { handle_once(listener, "ok_echo") }
+            let resp_res: Result<bloody_core.HttpResponse, bloody_core.HttpError> = try { .Ok(send_loopback(
+                .Post,
+                "http://127.0.0.1:${port}/items",
+                move [bloody_core.HttpHeader { name: "Content-Type", value: "application/json" }],
+                move std.bytes.of_str("{\"k\":\"v\"}"),
+                5000,
+            )?) } catch { e => .Err(e) }
+            let req = std.tasks.Task.join_ok(move t)
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert body_str(resp) == "method=POST;path=/items;body={\"k\":\"v\"}"
+            req
+        }
+        assert srv_post.method == "POST"
+        let _ = scope {
+            let t = fork { handle_once(listener, "ok_echo") }
+            let resp_res: Result<bloody_core.HttpResponse, bloody_core.HttpError> = try { .Ok(send_loopback(
+                .Patch,
+                "http://127.0.0.1:${port}/items/7",
+                move [bloody_core.HttpHeader { name: "Content-Type", value: "application/json" }],
+                move std.bytes.of_str("{\"patch\":true}"),
+                5000,
+            )?) } catch { e => .Err(e) }
+            let req = std.tasks.Task.join_ok(move t)
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert body_str(resp) == "method=PATCH;path=/items/7;body={\"patch\":true}"
+            req
+        }
+
+        let _ = scope {
+            let t = fork { handle_once(listener, "ok_echo") }
+            let resp_res: Result<bloody_core.HttpResponse, bloody_core.HttpError> = try { .Ok(send_loopback(.Delete, "http://127.0.0.1:${port}/items/7", move [], move [], 5000)?) } catch { e => .Err(e) }
+            let req = std.tasks.Task.join_ok(move t)
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert body_str(resp) == "method=DELETE;path=/items/7;body="
+            req
+        }
+
+        assert bloody_http.live_handle_count() == 0u64
+    }
+}
+
+test "http_ffi non_200 status large body timeout invalid url and zero leaks" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, bloody_http.NativeHttpSys, bloody_http.Http.Native } {
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 16 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        // Non-200 status preserves headers and body.
+        scope {
+            let t = fork { handle_once(listener, "status_418") }
+            let resp_res: Result<bloody_core.HttpResponse, bloody_core.HttpError> = try { .Ok(send_loopback(.Get, "http://127.0.0.1:${port}/tea", move [], move [], 5000)?) } catch { e => .Err(e) }
+            let _ = std.tasks.Task.join_ok(move t)
+            let resp = resp_res?
+            assert resp.status == 418u16
+            assert (find_header_ci(resp.headers.view_of(), "x-error-code") ?? "") == "teapot"
+            assert body_str(resp) == "brew-error"
+        }
+
+        // Large 2 MiB body arrives untruncated with exact byte pattern.
+        scope {
+            let t = fork { handle_once(listener, "large") }
+            let resp_res: Result<bloody_core.HttpResponse, bloody_core.HttpError> = try { .Ok(send_loopback(.Get, "http://127.0.0.1:${port}/big", move [], move [], 10000)?) } catch { e => .Err(e) }
+            let _ = std.tasks.Task.join_ok(move t)
+            let resp = resp_res?
+            assert resp.status == 200u16
+            assert resp.body.len() == 2_097_152u64
+            assert resp.body[0] == '0'
+            assert resp.body[15] == 'f'
+            assert resp.body[2_097_151] == 'f'
+        }
+
+        // Timeout maps cleanly to HttpError.Timeout and frees token.
+        scope {
+            let t = fork { handle_once(listener, "stall") }
+            let timed_out: bool = try {
+                let _ = send_loopback(.Get, "http://127.0.0.1:${port}/slow", move [], move [], 200)?
+                false
+            } catch {
+                bloody_core.HttpError.Timeout { .. } => true
+                bloody_core.HttpError.Network { .. } => false
+                bloody_core.HttpError.InvalidUrl { .. } => false
+                bloody_core.HttpError.Tls { .. } => false
+                bloody_core.HttpError.TooLarge { .. } => false
+            }
+            let _ = std.tasks.Task.join_ok(move t)
+            assert(timed_out)
+        }
+
+        // Invalid URLs fail cleanly with HttpError.InvalidUrl.
+        let bad_urls: [str] = ["", "ftp://example.com/file", "file:///etc/passwd", "http://", "not-a-url"]
+        for i in 0..bad_urls.len {
+            let is_invalid: bool = try {
+                let _ = send_loopback(.Get, bad_urls[i], move [], move [], 1000)?
+                false
+            } catch {
+                bloody_core.HttpError.InvalidUrl { .. } => true
+                bloody_core.HttpError.Network { .. } => false
+                bloody_core.HttpError.Timeout { .. } => false
+                bloody_core.HttpError.Tls { .. } => false
+                bloody_core.HttpError.TooLarge { .. } => false
+            }
+            assert(is_invalid)
+        }
+
+        assert bloody_http.live_handle_count() == 0u64
+    }
+}

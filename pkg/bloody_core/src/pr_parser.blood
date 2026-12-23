@@ -1,0 +1,51 @@
+// Extracts pull request / merge request links from changelog text.
+namespace bloody_core
+
+@derive(Eq, Show)
+pub struct ParsedPrLink {
+    pub html_url: str
+    pub number: u64
+}
+
+/// Extracts all PR/MR links ending with `/pull/<num>`, `/pulls/<num>`, or `/-/merge_requests/<num>`.
+pub fn prs_from_text(text: str) -> Vec<ParsedPrLink> {
+    let re_opt: Option<regex.Matcher> = try {
+        .Some(regex.Matcher.compile("https?://[^\\s]+/(?:pulls?|-/merge_requests)/([0-9]+)", regex.CompileOptions {})?)
+    } catch {
+        regex.Refused { .. } => .None
+    }
+    let .Some(re) = re_opt else {
+        return []
+    }
+    let out: Vec<ParsedPrLink> = []
+    let pos: u64 = 0
+    let len: u64 = text.len()
+    while pos < len {
+        let .Some(caps) = re.captures_at(text, pos) else {
+            break
+        }
+        let .Some(whole) = caps.get(0) else {
+            break
+        }
+        let .Some(num_sp) = caps.get(1) else {
+            pos = if whole.hi > pos { whole.hi } else { pos + 1 }
+            continue
+        }
+        let url_v: view str = text[whole.lo..whole.hi]
+        let num_v: view str = text[num_sp.lo..num_sp.hi]
+        let parsed_num: Option<u64> = try {
+            .Some(std.num.parse_u64(num_v.to_owned())?)
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+        match parsed_num {
+            .Some(n) => out.push(ParsedPrLink {
+                html_url: url_v.to_owned()
+                number: n
+            })
+            .None => ()
+        }
+        pos = if whole.hi > pos { whole.hi } else { pos + 1 }
+    }
+    out
+}

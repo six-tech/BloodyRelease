@@ -1,0 +1,453 @@
+// Pure deterministic HTTP retry policy, exponential backoff math, Http.WithRetry middleware,
+// and shared HTTP/JSON helpers for Forge REST & GraphQL protocol codecs.
+// Zero `pkg/schedule`, zero `caps` — host adapters can layer real sleeping via `RetryWait`.
+namespace bloody_core
+
+@derive(Copy, Eq, Show)
+pub struct RetryPolicy {
+    pub max_retries: u32 = 3
+    pub base_delay_ms: u64 = 500
+    pub max_delay_ms: u64 = 30000
+    pub backoff_factor: u64 = 2
+}
+
+pub fn RetryPolicy.default() -> RetryPolicy {
+    RetryPolicy {}
+}
+
+/// Computes deterministic exponential backoff delay in milliseconds for zero-based `attempt`.
+/// Clamps at `policy.max_delay_ms` without arithmetic overflow.
+pub fn backoff_delay_ms(policy: RetryPolicy, attempt: u32) -> u64 {
+    if policy.base_delay_ms == 0 || policy.max_delay_ms == 0 {
+        return 0
+    }
+    let delay: u64 = policy.base_delay_ms
+    let factor: u64 = if policy.backoff_factor < 1 { 1 } else { policy.backoff_factor }
+    for _ in 0..attempt {
+        if delay >= policy.max_delay_ms {
+            return policy.max_delay_ms
+        }
+        if factor > 1 && delay > policy.max_delay_ms / factor {
+            return policy.max_delay_ms
+        }
+        delay = delay * factor
+    }
+    if delay > policy.max_delay_ms { policy.max_delay_ms } else { delay }
+}
+
+/// Returns true only for transient HTTP status codes (429 and 5xx). Never retries 4xx auth/client errors.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 429 || (status >= 500 && status <= 599)
+}
+
+/// Returns true only for transient transport errors.
+pub fn is_retryable_http_error(err: HttpError) -> bool {
+    match err {
+        .Network { .. } => true
+        .Timeout { .. } => true
+        .InvalidUrl { .. } => false
+        .Tls { .. } => false
+        .TooLarge { .. } => false
+    }
+}
+
+/// Optional wait seam for retry delays (defaults to Noop so pure core needs zero Clock caps).
+pub shareable service RetryWait default RetryWait.Noop {
+    fn sleep_ms(ms: u64) -> ()
+}
+
+pub layer RetryWait.Noop: RetryWait {
+    fn sleep_ms(ms: u64) -> () {
+        let _ = ms
+    }
+}
+
+priv fn record_retry_delay(state: view Shared<Mutex<Vec<u64>>>, ms: u64) {
+    Shared.with_mutex(state) { mut delays =>
+        delays.push(ms)
+    }
+}
+
+pub layer RetryWait.Record(move state: Shared<Mutex<Vec<u64>>>): RetryWait {
+    fn sleep_ms(ms: u64) -> () {
+        record_retry_delay(state, ms)
+    }
+}
+
+priv fn clone_http_headers(headers: [HttpHeader]) -> Vec<HttpHeader> {
+    let out: Vec<HttpHeader> = Vec.with_capacity<HttpHeader>(headers.len())
+    for i in 0..headers.len() {
+        out.push(HttpHeader {
+            name: headers[i].name.clone()
+            value: headers[i].value.clone()
+        })
+    }
+    out
+}
+
+priv fn clone_request_for_retry(req: HttpRequest) -> HttpRequest {
+    HttpRequest {
+        method: req.method
+        url: req.url.clone()
+        headers: clone_http_headers(req.headers.view_of())
+        body: req.body.clone()
+        timeout_ms: req.timeout_ms
+    }
+}
+
+priv fn send_retried(
+    req: HttpRequest
+    policy: RetryPolicy
+    use_wait: bool
+) -> HttpResponse needs { Http, RetryWait } fails { HttpError } {
+    let attempt: u32 = 0
+    loop {
+        let cur: HttpRequest = clone_request_for_retry(req)
+        let res: Result<HttpResponse, HttpError> = try Http.send(cur)
+        match move res {
+            .Ok(resp) => {
+                if attempt < policy.max_retries && is_retryable_status(resp.status) {
+                    if use_wait {
+                        RetryWait.sleep_ms(backoff_delay_ms(policy, attempt))
+                    }
+                    attempt += 1
+                    continue
+                }
+                return resp
+            }
+            .Err(err) => {
+                if attempt < policy.max_retries && is_retryable_http_error(err) {
+                    if use_wait {
+                        RetryWait.sleep_ms(backoff_delay_ms(policy, attempt))
+                    }
+                    attempt += 1
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+}
+
+priv fn send_retried_pure(
+    req: HttpRequest
+    policy: RetryPolicy
+) -> HttpResponse needs { Http } fails { HttpError } {
+    let attempt: u32 = 0
+    loop {
+        let cur: HttpRequest = clone_request_for_retry(req)
+        let res: Result<HttpResponse, HttpError> = try Http.send(cur)
+        match move res {
+            .Ok(resp) => {
+                if attempt < policy.max_retries && is_retryable_status(resp.status) {
+                    attempt += 1
+                    continue
+                }
+                return resp
+            }
+            .Err(err) => {
+                if attempt < policy.max_retries && is_retryable_http_error(err) {
+                    attempt += 1
+                    continue
+                }
+                fail err
+            }
+        }
+    }
+}
+
+/// Pure HTTP retry middleware layer using `..` forwarding (no RetryWait provider required).
+pub layer Http.WithRetry(policy: RetryPolicy): Http needs { Http } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        send_retried_pure(req, policy)?
+    }
+    ..
+}
+
+/// HTTP retry middleware layer invoking `RetryWait.sleep_ms(backoff_delay_ms(policy, attempt))` between retries.
+pub layer Http.WithRetryWait(policy: RetryPolicy): Http needs { Http, RetryWait } {
+    fn send(req: HttpRequest) -> HttpResponse fails { HttpError } {
+        send_retried(req, policy, true)?
+    }
+    ..
+}
+
+/// Decodes an HTTP response body as UTF-8 text.
+pub fn response_body_text(resp: HttpResponse) -> str fails { ForgeError } {
+    try {
+        std.text.from_utf8_slice(resp.body.view_of())?
+    } catch {
+        std.Malformed { .. } => fail .Protocol { message: "can't convert response body to text" }
+    }
+}
+
+/// Port of upstream `ResponseExt::successful_status`: preserves status and pretty-prints JSON error bodies.
+pub fn successful_status(move resp: HttpResponse) -> HttpResponse fails { ForgeError } {
+    if resp.status >= 200 && resp.status < 300 {
+        return resp
+    }
+    let raw_body: str = response_body_text(resp)?
+    let formatted: str = try {
+        std.json.format_pretty(raw_body)?
+    } catch {
+        std.json.Bad { .. } => raw_body.clone()
+    }
+    let msg: str = "HTTP status ${resp.status.to_u64()}\nResponse body:\n${formatted}"
+    if resp.status == 401 {
+        fail .Auth { message: msg }
+    }
+    if resp.status == 404 {
+        fail .NotFound { message: msg }
+    }
+    fail .Http { status: resp.status, message: msg }
+}
+
+/// Executes an `HttpRequest` and converts transport `HttpError` into `ForgeError.Transport`.
+pub fn forge_http_send(req: HttpRequest) -> HttpResponse needs { Http } fails { ForgeError } {
+    try {
+        Http.send(req)?
+    } catch {
+        err => fail .Transport { message: "$err" }
+    }
+}
+
+/// Replaces the path component of an HTTP(S) URL while preserving scheme, host, and port.
+pub fn url_with_path(base_url: str, new_path: str) -> str {
+    let sep_opt: Option<u64> = try {
+        .Some(base_url.find("://")?)
+    } catch {
+        NotFound => .None
+    }
+    let .Some(sep) = sep_opt else {
+        return new_path.clone()
+    }
+    let auth_start: u64 = sep + 3
+    let bytes: [u8] = base_url
+    let path_start: u64 = bytes.len()
+    for i in auth_start..bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '?' || bytes[i] == '#' {
+            path_start = i
+            break
+        }
+    }
+    let origin: view str = base_url[0..path_start]
+    if new_path.starts_with("/") {
+        "${origin}${new_path}"
+    } else {
+        "${origin}/${new_path}"
+    }
+}
+
+/// Appends a JSON `"key":"escaped_value"` pair (with leading comma when `need_comma` is true).
+pub fn json_push_str_field(mut out: std.bytes.Bytes, key: str, value: str, need_comma: bool) {
+    if need_comma {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    std.json.push_str(mut out, value)
+}
+
+/// Separator mode for JSON object field helpers.
+@derive(Copy, Eq, Show)
+pub enum JsonSep {
+    First
+    Next
+}
+
+/// Appends a JSON `"key":true|false` pair.
+pub fn json_push_bool_field(mut out: std.bytes.Bytes, key: str, value: bool, sep: JsonSep) {
+    if sep == .Next {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_byte(':')
+    if value {
+        out.push_str("true")
+    } else {
+        out.push_str("false")
+    }
+}
+
+/// Appends a JSON `"key":[...]` array of strings.
+pub fn json_push_str_array_field(mut out: std.bytes.Bytes, key: str, items: [str], need_comma: bool) {
+    if need_comma {
+        out.push_byte(',')
+    }
+    std.json.push_str(mut out, key)
+    out.push_str(":[")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+/// Converts a `Bytes` buffer into an owned `str`.
+pub fn bytes_to_str(buf: std.bytes.Bytes) -> str fails { ForgeError } {
+    try {
+        buf.to_str()?
+    } catch {
+        std.Malformed { .. } => fail .Protocol { message: "generated invalid UTF-8 JSON payload" }
+    }
+}
+
+/// Validates PR/MR label names matching upstream release-plz rules.
+pub fn validate_labels(labels: [str]) -> () fails { ForgeError } {
+    let seen: Set<str> = Set.new()
+    for i in 0..labels.len() {
+        let l: str = labels[i]
+        if l.len() > 50 {
+            fail .Protocol { message: "Failed to add label `${l}`: it exceeds maximum length of 50 characters." }
+        }
+        if l.trim() != l {
+            fail .Protocol { message: "Failed to add label `${l}`: leading or trailing whitespace is not allowed." }
+        }
+        if l.is_empty() {
+            fail .Protocol { message: "Failed to add label `${l}`: empty labels are not allowed." }
+        }
+        if !seen.insert(l.clone()) {
+            fail .Protocol { message: "Failed to add label `${l}`: duplicate labels are not allowed." }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct PrAuthor {
+    pub id: i32
+    pub login: str
+}
+
+@derive(Eq, Show)
+pub struct PrCommitInfo {
+    pub author: Option<PrAuthor>
+    pub sha: str
+}
+
+/// Extracts unique contributor logins from PR commits, excluding the PR author (first commit) and bots.
+pub fn contributors_from_commits(commits: [PrCommitInfo], forge: ForgeKind) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 1..commits.len() {
+        match commits[i].author {
+            .Some(author) => {
+                let is_gitea_actions: bool = forge == .Gitea && author.id == -2
+                let is_bot: bool = author.login.ends_with("[bot]") || is_gitea_actions
+                if !is_bot {
+                    let is_dup: bool = out.len() > 0 && out[out.len() - 1] == author.login
+                    if !is_dup {
+                        out.push(author.login.clone())
+                    }
+                }
+            }
+            .None => ()
+        }
+    }
+    out
+}
+
+/// Parses a JSON array of GitHub/Gitea PR objects into `Vec<PullRequest>`.
+pub fn parse_github_prs_json(body: str) -> Vec<PullRequest> fails { ForgeError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let out: Vec<PullRequest> = []
+    loop {
+        let elem_opt: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            jb => fail .Protocol { message: "failed to parse PR array JSON: $jb" }
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        out.push(parse_github_pr_cursor(elem)?)
+    }
+    out
+}
+
+/// Parses a single GitHub/Gitea PR JSON object.
+pub fn parse_github_pr_json(body: str) -> PullRequest fails { ForgeError } {
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    parse_github_pr_cursor(cur)?
+}
+
+pub fn parse_github_pr_cursor(cur: std.json.Cursor) -> PullRequest fails { ForgeError } {
+    try {
+        let number: u64 = cur.field("number")?.as_u64()?
+        let html_url: str = cur.field("html_url")?.as_str()?
+        let title: str = cur.field("title")?.as_str()?
+        let body: Option<str> = cur.opt_str("body")?
+        let head: std.json.Cursor = cur.field("head")?
+        let branch: str = head.field("ref")?.as_str()?
+        let sha: str = head.field("sha")?.as_str()?
+        let author_login: str = match cur.opt_field("user")? {
+            .Some(u) => u.str_or("login", "")?
+            .None => ""
+        }
+        let labels: Vec<str> = []
+        match cur.opt_field("labels")? {
+            .Some(lcur) => {
+                let mut_lcur: std.json.Cursor = lcur
+                while mut_lcur.next_elem()? is .Some(lelem) {
+                    labels.push(lelem.field("name")?.as_str()?)
+                }
+            }
+            .None => ()
+        }
+        PullRequest {
+            number: number
+            html_url: html_url
+            branch: branch
+            sha: sha
+            title: title
+            body: body
+            author_login: author_login
+            labels: move labels
+        }
+    } catch {
+        err => fail .Protocol { message: "failed to parse PR JSON: $err" }
+    }
+}
+
+/// Fallback flags used when a forge release response omits fields.
+@derive(Copy, Eq, Show)
+pub struct ReleaseFlags {
+    pub draft: bool = false
+    pub prerelease: bool = false
+}
+
+/// Parses a JSON object representing a GitHub/Gitea/GitLab release response.
+pub fn parse_release_response_json(body: str, fallback_tag: str, flags: ReleaseFlags) -> GitRelease fails { ForgeError } {
+    if body.trim().is_empty() {
+        return GitRelease {
+            id: 0
+            tag_name: fallback_tag.clone()
+            html_url: ""
+            draft: flags.draft
+            prerelease: flags.prerelease
+        }
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        let id: u64 = cur.u64_or("id", 0)?
+        let tag_name: str = cur.str_or("tag_name", fallback_tag)?
+        let html_url: str = match cur.opt_str("html_url")? {
+            .Some(u) => u
+            .None => match cur.opt_field("_links")? {
+                .Some(links) => links.str_or("self", "")?
+                .None => ""
+            }
+        }
+        let draft: bool = cur.bool_or("draft", flags.draft)?
+        let prerelease: bool = cur.bool_or("prerelease", flags.prerelease)?
+        GitRelease {
+            id: id
+            tag_name: tag_name
+            html_url: html_url
+            draft: draft
+            prerelease: prerelease
+        }
+    } catch {
+        err => fail .Protocol { message: "failed to parse release JSON: $err" }
+    }
+}

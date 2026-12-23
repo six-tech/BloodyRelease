@@ -1,0 +1,346 @@
+// 16 upstream lock_compare scenarios adapted to Blood package.lock + direct diff tests.
+namespace bloody_blood
+
+priv struct LcFsState {
+    pub files: Map<str, Vec<u8>>
+}
+
+priv fn lc_fs_read_text(state: view Shared<Mutex<LcFsState>>, path: str) -> str fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let data_opt: Option<Vec<u8>> = Shared.with_mutex(state) { mut st =>
+        match st.files.get_view(norm) {
+            .Some(v) => .Some(v.to_owned())
+            .None => .None
+        }
+    }
+    let .Some(bytes) = data_opt else { fail .NotFound { path: path.clone() } }
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail .Io { message: "invalid utf8" }
+    }
+}
+
+priv fn lc_fs_exists(state: view Shared<Mutex<LcFsState>>, path: str) -> bool {
+    let norm: str = norm_rel_path(path)
+    Shared.with_mutex(state) { mut st => st.files.contains(norm) }
+}
+
+priv layer LcFs(move state: Shared<Mutex<LcFsState>>): bloody_core.Fs {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } { lc_fs_read_text(state, path)? }
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } {
+        let txt: str = lc_fs_read_text(state, path)?
+        std.bytes.of_str(txt)
+    }
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+        let _ = content
+    }
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } {
+        let _ = path
+        let _ = content
+    }
+    fn exists(path: str) -> bool { lc_fs_exists(state, path) }
+    fn is_dir(path: str) -> bool {
+        let _ = path
+        false
+    }
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } {
+        let _ = path
+        []
+    }
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+    }
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+    }
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let _ = path
+    }
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } { prefix.clone() }
+}
+
+priv struct LcGitState {
+    pub files_at_ref: Map<str, str>
+}
+
+priv fn lc_git_file_at_ref(state: view Shared<Mutex<LcGitState>>, git_ref: str, rel_path: str) -> Option<str> {
+    let key: str = "${git_ref}:${norm_rel_path(rel_path)}"
+    Shared.with_mutex(state) { mut st => st.files_at_ref.lookup(key) }
+}
+
+priv layer LcGit(move state: Shared<Mutex<LcGitState>>): bloody_core.Git {
+    fn repo_root(path: str) -> str fails { bloody_core.GitError } { path.clone() }
+    fn current_branch(repo: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        .Some("main")
+    }
+    fn is_clean(repo: str) -> bool fails { bloody_core.GitError } {
+        let _ = repo
+        true
+    }
+    fn head_commit(repo: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        "head"
+    }
+    fn remote_url(repo: str, remote: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = remote
+        ""
+    }
+    fn list_tags(repo: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo
+        []
+    }
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = tag
+        .None
+    }
+    fn commits_range(repo: str, from_ref: Option<str>, to_ref: str, paths: [str], max_count: u64) -> Vec<bloody_core.RawCommit> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = from_ref
+        let _ = to_ref
+        let _ = paths
+        let _ = max_count
+        []
+    }
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = shas
+        Map.new()
+    }
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { bloody_core.GitError } {
+        let _ = repo
+        lc_git_file_at_ref(state, git_ref, rel_path)
+    }
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = base_ref
+        let _ = head_ref
+        let _ = prefix
+        []
+    }
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = branch
+        let _ = create
+    }
+    fn add_all_and_commit(repo: str, message: str) -> str fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = message
+        "sha"
+    }
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = tag
+        let _ = message
+    }
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = remote
+        let _ = refspec
+        let _ = force
+    }
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = dir
+        let _ = git_ref
+    }
+    fn remove_worktree(repo: str, dir: str) -> () fails { bloody_core.GitError } {
+        let _ = repo
+        let _ = dir
+    }
+}
+
+priv fn check_lock_updated(
+    local_lock: Option<str>
+    released_lock: Option<str>
+    target: str
+    manifests: [ParsedPackage]
+) -> bool fails { bloody_core.BackendError } {
+    are_lock_dependencies_updated(local_lock, released_lock, target, manifests)?
+}
+
+priv fn parse_pkg_ok(text: str) -> ParsedPackage fails { ManifestError } {
+    parse_package_manifest(text)?
+}
+
+test "direct_compare_locks_and_external_blood_lock" {
+    let rel: ParsedLock = parse_lock_manifest(
+        "Lock { deps: [LockedDep { name: \"regex\", version: \"0.1.0\", commit: \"aaa\", hash: \"h1\" } LockedDep { name: \"toml\", version: \"0.1.0\", commit: \"bbb\", hash: \"h2\" }] }"
+    )?
+    let loc: ParsedLock = parse_lock_manifest(
+        "Lock { deps: [LockedDep { name: \"regex\", version: \"0.2.0\", commit: \"ccc\", hash: \"h3\" } LockedDep { name: \"semver\", version: \"0.1.0\", commit: \"ddd\", hash: \"h4\" }] }"
+    )?
+    let changes: Vec<LockDepChange> = compare_locks(loc, rel)
+    assert changes.len() == 3
+
+    let ext_rel: str = "Lock { deps: [LockedDep { name: \"regex\", version: \"0.1.0\", hash: \"h1\" }, LockedDep { name: \"unused\", version: \"0.1.0\", hash: \"u1\" }] }"
+    let ext_loc: str = "Lock { deps: [LockedDep { name: \"regex\", version: \"0.1.0\", hash: \"h1\" }, LockedDep { name: \"unused\", version: \"0.2.0\", hash: \"u2\" }] }"
+    let wanted: Vec<str> = ["regex"]
+    let ext_changed: bool = are_external_lock_dependencies_updated(.Some(ext_loc), .Some(ext_rel), wanted.view_of())?
+    assert !ext_changed
+}
+
+// Scenario 1
+test "workspace_lock_ignores_other_members_dependencies" {
+    let base: str = "PackageLock { schema_version: 1, deps: [LockedDep { name: \"app_a\", version: \"0.1.0\", deps: [\"dep_a\"] }, LockedDep { name: \"app_b\", version: \"0.1.0\", deps: [\"dep_b\"] }, LockedDep { name: \"dep_a\", version: \"1.0.0\" }, LockedDep { name: \"dep_b\", version: \"1.0.0\" }] }"
+    let changed: str = base.replace("LockedDep { name: \"dep_b\", version: \"1.0.0\" }", "LockedDep { name: \"dep_b\", version: \"1.0.1\" }")
+    let empty: Vec<ParsedPackage> = []
+    assert !(check_lock_updated(.Some(changed.clone()), .Some(base.clone()), "app_a", empty.view_of())?)
+}
+
+// Scenario 2
+test "lock_detects_update_when_another_member_keeps_old_version" {
+    let base: str = "PackageLock { schema_version: 1, deps: [LockedDep { name: \"app_a\", version: \"0.1.0\", deps: [\"dep 1.0.0\"] }, LockedDep { name: \"app_b\", version: \"0.1.0\", deps: [\"dep 1.0.0\"] }, LockedDep { name: \"dep\", version: \"1.0.0\" }] }"
+    let changed: str = "PackageLock { schema_version: 1, deps: [LockedDep { name: \"app_a\", version: \"0.1.0\", deps: [\"dep 1.1.0\"] }, LockedDep { name: \"app_b\", version: \"0.1.0\", deps: [\"dep 1.0.0\"] }, LockedDep { name: \"dep\", version: \"1.0.0\" }, LockedDep { name: \"dep\", version: \"1.1.0\" }] }"
+    let empty: Vec<ParsedPackage> = []
+    assert (check_lock_updated(.Some(changed.clone()), .Some(base.clone()), "app_a", empty.view_of())?)
+    assert !(check_lock_updated(.Some(changed.clone()), .Some(base.clone()), "app_b", empty.view_of())?)
+}
+
+// Scenario 3
+test "lock_skips_missing_lockfiles" {
+    let sample: str = "Lock { deps: [LockedDep { name: \"app\", version: \"0.1.0\" }] }"
+    let empty: Vec<ParsedPackage> = []
+    assert !(check_lock_updated(.None, .Some(sample.clone()), "app", empty.view_of())?)
+    assert !(check_lock_updated(.Some(sample.clone()), .None, "app", empty.view_of())?)
+    assert !(check_lock_updated(.None, .None, "app", empty.view_of())?)
+}
+
+// Scenario 4
+test "lock_fails_on_stale_local_lockfile" {
+    let stale: str = "Lock { deps: [LockedDep { name: \"other\", version: \"0.1.0\" }] }"
+    let rel: str = "Lock { deps: [LockedDep { name: \"app\", version: \"0.1.0\" }] }"
+    let empty: Vec<ParsedPackage> = []
+    assert (try are_lock_dependencies_updated(.Some(stale), .Some(rel), "app", empty.view_of())).is_err()
+}
+
+// Scenario 5
+test "workspace_lock_treats_stale_released_lockfile_as_updated" {
+    let loc: str = "Lock { deps: [LockedDep { name: \"app\", version: \"0.1.0\" }] }"
+    let stale_rel: str = "Lock { deps: [LockedDep { name: \"other\", version: \"0.1.0\" }] }"
+    let empty: Vec<ParsedPackage> = []
+    assert (check_lock_updated(.Some(loc), .Some(stale_rel), "app", empty.view_of())?)
+}
+
+// Scenario 6
+test "workspace_lock_uses_lockfile_committed_at_release" {
+    let loc_txt: str = "Lock { deps: [LockedDep { name: \"app\", version: \"0.1.0\", deps: [\"lib\"] }, LockedDep { name: \"lib\", version: \"2.0.0\" }] }"
+    let rel_txt: str = "Lock { deps: [LockedDep { name: \"app\", version: \"0.1.0\", deps: [\"lib\"] }, LockedDep { name: \"lib\", version: \"1.0.0\" }] }"
+    let fs_st: LcFsState = LcFsState { files: Map.new() }
+    fs_st.files.insert("repo/package.lock", std.bytes.of_str(loc_txt))
+    let git_st: LcGitState = LcGitState { files_at_ref: Map.new() }
+    git_st.files_at_ref.insert("v0.1.0:package.lock", rel_txt)
+    let fs_sh: Shared<Mutex<LcFsState>> = Shared.new(Mutex.new(move fs_st))
+    let git_sh: Shared<Mutex<LcGitState>> = Shared.new(Mutex.new(move git_st))
+    provide { LcFs(move fs_sh), LcGit(move git_sh) } {
+        let empty: Vec<ParsedPackage> = []
+        let updated: bool = are_workspace_lock_dependencies_updated("repo", "v0.1.0", "app", empty.view_of())?
+        assert updated
+    }
+}
+
+// Scenario 7
+test "released_workspace_fails_on_invalid_lockfile" {
+    let loc: str = "Lock { deps: [LockedDep { name: \"app\", version: \"0.1.0\" }] }"
+    let empty: Vec<ParsedPackage> = []
+    assert (try are_lock_dependencies_updated(.Some(loc), .Some("NOT A LOCKFILE"), "app", empty.view_of())).is_err()
+}
+
+// Scenario 8
+test "workspace_lock_distinguishes_same_named_path_packages" {
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"shared 1.0.0 (path+one)\"] }, LockedDep { name: \"shared\", version: \"1.0.0\", path: \"one\", source: \"path+one\", deps: [\"leaf1\"] }, LockedDep { name: \"shared\", version: \"1.0.0\", path: \"two\", source: \"path+two\", deps: [\"leaf2\"] }, LockedDep { name: \"leaf1\", version: \"1.0.0\" }, LockedDep { name: \"leaf2\", version: \"1.0.0\" }] }"
+    let changed_two: str = base.replace("LockedDep { name: \"leaf2\", version: \"1.0.0\" }", "LockedDep { name: \"leaf2\", version: \"1.0.1\" }")
+    let changed_one: str = base.replace("LockedDep { name: \"leaf1\", version: \"1.0.0\" }", "LockedDep { name: \"leaf1\", version: \"1.0.1\" }")
+    let empty: Vec<ParsedPackage> = []
+    assert !(check_lock_updated(.Some(changed_two), .Some(base.clone()), "bin", empty.view_of())?)
+    assert (check_lock_updated(.Some(changed_one), .Some(base.clone()), "bin", empty.view_of())?)
+}
+
+// Scenario 9
+test "workspace_lock_distinguishes_path_and_git_packages" {
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"shared 1.0.0 (path+local)\"] }, LockedDep { name: \"shared\", version: \"1.0.0\", path: \"local\", source: \"path+local\", deps: [\"path_leaf\"] }, LockedDep { name: \"shared\", version: \"1.0.0\", url: \"https://ex.test/shared\", source: \"git+https://ex.test/shared#111\", deps: [\"git_leaf\"] }, LockedDep { name: \"path_leaf\", version: \"1.0.0\" }, LockedDep { name: \"git_leaf\", version: \"1.0.0\" }] }"
+    let chg_git: str = base.replace("LockedDep { name: \"git_leaf\", version: \"1.0.0\" }", "LockedDep { name: \"git_leaf\", version: \"1.0.1\" }")
+    let chg_path: str = base.replace("LockedDep { name: \"path_leaf\", version: \"1.0.0\" }", "LockedDep { name: \"path_leaf\", version: \"1.0.1\" }")
+    let empty: Vec<ParsedPackage> = []
+    assert !(check_lock_updated(.Some(chg_git), .Some(base.clone()), "bin", empty.view_of())?)
+    assert (check_lock_updated(.Some(chg_path), .Some(base.clone()), "bin", empty.view_of())?)
+}
+
+// Scenario 10
+test "workspace_lock_ignores_transitive_dev_dependencies" {
+    let manifests: Vec<ParsedPackage> = [
+        parse_pkg_ok("Package { name: \"lib\", deps: [Dep { name: \"runtime\", source: .Blood }], test_deps: [Dep { name: \"devtool\", source: .Blood }] }")?
+    ]
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"lib\"] }, LockedDep { name: \"lib\", version: \"0.1.0\", deps: [\"runtime\", \"devtool\"] }, LockedDep { name: \"runtime\", version: \"1.0.0\" }, LockedDep { name: \"devtool\", version: \"1.0.0\", deps: [\"dev_leaf\"] }, LockedDep { name: \"dev_leaf\", version: \"1.0.0\" }] }"
+    let chg_dev: str = base.replace("LockedDep { name: \"dev_leaf\", version: \"1.0.0\" }", "LockedDep { name: \"dev_leaf\", version: \"2.0.0\" }")
+    let chg_rt: str = base.replace("LockedDep { name: \"runtime\", version: \"1.0.0\" }", "LockedDep { name: \"runtime\", version: \"1.0.1\" }")
+    assert !(check_lock_updated(.Some(chg_dev), .Some(base.clone()), "bin", manifests.view_of())?)
+    assert (check_lock_updated(.Some(chg_rt), .Some(base.clone()), "bin", manifests.view_of())?)
+}
+
+// Scenario 11
+test "workspace_lock_preserves_patched_path_dependencies" {
+    let manifests: Vec<ParsedPackage> = [
+        parse_pkg_ok("Package { name: \"bin\", deps: [Dep { name: \"lib\", source: .Path { path: \"vendor/lib\" } }] }")?
+    ]
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"lib\"] }, LockedDep { name: \"lib\", version: \"0.1.0\", path: \"vendor/lib\", source: \"path+vendor/lib\", deps: [\"sub\"] }, LockedDep { name: \"sub\", version: \"1.0.0\", commit: \"111\" }] }"
+    let chg: str = base.replace("commit: \"111\"", "commit: \"222\"")
+    assert (check_lock_updated(.Some(chg), .Some(base.clone()), "bin", manifests.view_of())?)
+}
+
+// Scenario 12
+test "workspace_lock_preserves_replaced_path_dependencies" {
+    let manifests: Vec<ParsedPackage> = [
+        parse_pkg_ok("Package { name: \"bin\", deps: [Dep { name: \"replaced\", source: .Path { path: \"replace/dep\" } }] }")?
+    ]
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"replaced\"] }, LockedDep { name: \"replaced\", version: \"0.1.0\", path: \"replace/dep\", source: \"path+replace/dep\", hash: \"h1\" }] }"
+    let chg: str = base.replace("hash: \"h1\"", "hash: \"h2\"")
+    assert (check_lock_updated(.Some(chg), .Some(base.clone()), "bin", manifests.view_of())?)
+}
+
+// Scenario 13
+test "workspace_lock_ignores_git_dev_dependency_with_plus_in_branch" {
+    let manifests: Vec<ParsedPackage> = [
+        parse_pkg_ok("Package { name: \"bin\", test_deps: [Dep { name: \"helper\", source: .Git { url: \"https://ex.test/h.git\", branch: \"feat+1\" } }] }")?
+    ]
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"helper\"] }, LockedDep { name: \"helper\", version: \"0.1.0\", url: \"https://ex.test/h.git\", branch: \"feat+1\", source: \"git+https://ex.test/h.git?branch=feat+1#aaa\" }] }"
+    let chg: str = base.replace("#aaa", "#bbb")
+    assert !(check_lock_updated(.Some(chg), .Some(base.clone()), "bin", manifests.view_of())?)
+}
+
+// Scenario 14 (Blood forbids the same dep name in both deps and test_deps, so distinct dep names distinguish sources)
+test "workspace_lock_distinguishes_dependency_sources" {
+    let manifests: Vec<ParsedPackage> = [
+        parse_pkg_ok("Package { name: \"lib\", deps: [Dep { name: \"shared_git\", source: .Git { url: \"https://ex.test/normal\" } }], test_deps: [Dep { name: \"shared_dev\", source: .Blood }] }")?
+    ]
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"lib\"] }, LockedDep { name: \"lib\", version: \"0.1.0\", deps: [\"shared_git 1.0.0 (git+https://ex.test/normal)\", \"shared_dev 1.0.0 (registry+https://ex.test/idx)\"] }, LockedDep { name: \"shared_git\", version: \"1.0.0\", source: \"git+https://ex.test/normal#111\", deps: [\"normal_leaf\"] }, LockedDep { name: \"shared_dev\", version: \"1.0.0\", source: \"registry+https://ex.test/idx\", deps: [\"dev_leaf\"] }, LockedDep { name: \"normal_leaf\", version: \"1.0.0\" }, LockedDep { name: \"dev_leaf\", version: \"1.0.0\" }] }"
+    let chg_dev: str = base.replace("LockedDep { name: \"dev_leaf\", version: \"1.0.0\" }", "LockedDep { name: \"dev_leaf\", version: \"1.0.1\" }")
+    let chg_norm: str = base.replace("LockedDep { name: \"normal_leaf\", version: \"1.0.0\" }", "LockedDep { name: \"normal_leaf\", version: \"1.0.1\" }")
+    assert !(check_lock_updated(.Some(chg_dev), .Some(base.clone()), "bin", manifests.view_of())?)
+    assert (check_lock_updated(.Some(chg_norm), .Some(base.clone()), "bin", manifests.view_of())?)
+}
+
+// Scenario 15
+test "workspace_lock_follows_source_qualified_git_dependencies" {
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"shared 0.1.0 (git+https://ex.test/one)\", \"shared 0.1.0 (git+https://ex.test/two?branch=next)\"] }, LockedDep { name: \"shared\", version: \"0.1.0\", source: \"git+https://ex.test/one#1111\", deps: [\"leaf\"] }, LockedDep { name: \"shared\", version: \"0.1.0\", source: \"git+https://ex.test/two?branch=next#2222\" }, LockedDep { name: \"leaf\", version: \"1.0.0\", source: \"git+https://ex.test/one#1111\" }] }"
+    let chg: str = base.replace("1.0.0", "1.0.1")
+    let empty: Vec<ParsedPackage> = []
+    assert !(check_lock_updated(.Some(base.clone()), .Some(base.clone()), "bin", empty.view_of())?)
+    assert (check_lock_updated(.Some(chg), .Some(base.clone()), "bin", empty.view_of())?)
+}
+
+// Scenario 16
+test "workspace_lock_ignores_unrelated_packages" {
+    let base: str = "Lock { deps: [LockedDep { name: \"bin\", version: \"0.1.0\", deps: [\"lib\"] }, LockedDep { name: \"lib\", version: \"0.1.0\", deps: [\"shared 1.0.0 (registry+https://ex.test/idx)\"] }, LockedDep { name: \"shared\", version: \"1.0.0\", source: \"registry+https://ex.test/idx\" }, LockedDep { name: \"shared\", version: \"2.0.0\", source: \"registry+https://ex.test/idx\" }, LockedDep { name: \"unrelated\", version: \"0.1.0\", deps: [\"shared 2.0.0\"] }] }"
+    let chg_unrel: str = base
+        .replace("version: \"2.0.0\"", "version: \"2.0.1\"")
+        .replace("name: \"unrelated\", version: \"0.1.0\"", "name: \"unrelated\", version: \"0.1.1\"")
+    let chg_bin: str = base.replace("version: \"1.0.0\"", "version: \"1.0.1\"")
+    let empty: Vec<ParsedPackage> = []
+    assert !(check_lock_updated(.Some(chg_unrel.clone()), .Some(base.clone()), "bin", empty.view_of())?)
+    assert (check_lock_updated(.Some(chg_unrel.clone()), .Some(base.clone()), "unrelated", empty.view_of())?)
+    assert (check_lock_updated(.Some(chg_bin.clone()), .Some(base.clone()), "bin", empty.view_of())?)
+    assert !(check_lock_updated(.Some(chg_bin.clone()), .Some(base.clone()), "unrelated", empty.view_of())?)
+}

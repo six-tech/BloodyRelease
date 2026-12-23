@@ -1,0 +1,75 @@
+// Pure capability-free PackageBackend layer wiring Blood manifest, diff, and verify operations.
+namespace bloody_blood
+
+priv fn backend_read_version(manifest_path: str) -> str needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let text: str = bloody_core.Fs.read_text(manifest_path) catch {
+        err => fail .Io { message: "failed to read '${manifest_path}': $err" }
+    }
+    let parsed: ParsedPackage = parse_package_manifest(text) catch {
+        err => fail .Manifest { path: manifest_path.clone(), message: err.message }
+    }
+    parsed.version_or_default()
+}
+
+priv fn backend_patch_version(
+    manifest_path: str
+    new_version: str
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let text: str = bloody_core.Fs.read_text(manifest_path) catch {
+        err => fail .Io { message: "failed to read '${manifest_path}': $err" }
+    }
+    let plan: VersionPatchPlan = plan_version_patch(text, new_version) catch {
+        err => fail .Patch { path: manifest_path.clone(), message: err.message }
+    }
+    let patched: str = apply_version_patch(text, plan, new_version) catch {
+        err => fail .Patch { path: manifest_path.clone(), message: err.message }
+    }
+    bloody_core.Fs.write_text(manifest_path, patched) catch {
+        err => fail .Io { message: "failed to write '${manifest_path}': $err" }
+    }
+}
+
+priv fn backend_patch_git_dep(
+    manifest_path: str
+    target: GitDepUpdate
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let text: str = bloody_core.Fs.read_text(manifest_path) catch {
+        err => fail .Io { message: "failed to read '${manifest_path}': $err" }
+    }
+    let plan: GitDepPatchPlan = plan_git_dep_patch(text, target) catch {
+        err => fail .Patch { path: manifest_path.clone(), message: err.message }
+    }
+    let patched: str = apply_git_dep_patch(text, plan, target.new_tag, target.new_version) catch {
+        err => fail .Patch { path: manifest_path.clone(), message: err.message }
+    }
+    bloody_core.Fs.write_text(manifest_path, patched) catch {
+        err => fail .Io { message: "failed to write '${manifest_path}': $err" }
+    }
+}
+
+pub layer BloodBackend: bloody_core.PackageBackend needs {
+    bloody_core.Fs
+    bloody_core.Git
+    bloody_core.Process
+    bloody_core.Diagnostics
+} {
+    fn discover(manifest_path: str) -> bloody_core.WorkspaceGraph fails { bloody_core.BackendError } {
+        discover_workspace(manifest_path)?
+    }
+    fn read_package_version(manifest_path: str) -> str fails { bloody_core.BackendError } {
+        backend_read_version(manifest_path)?
+    }
+    fn patch_version(manifest_path: str, new_version: str) -> () fails { bloody_core.BackendError } {
+        backend_patch_version(manifest_path, new_version)?
+    }
+    fn patch_git_dep_version(manifest_path: str, dep_name: str, new_tag: str, new_version: str) -> () fails { bloody_core.BackendError } {
+        backend_patch_git_dep(manifest_path, GitDepUpdate { dep_name: dep_name.clone(), new_tag: new_tag.clone(), new_version: new_version.clone() })?
+    }
+    fn diff_package(repo: str, pkg: bloody_core.PackageSpec, baseline_ref: Option<str>) -> bloody_core.PackageDiff fails { bloody_core.BackendError } {
+        diff_package_against_ref(repo, pkg, baseline_ref)?
+    }
+    fn verify_package(repo: str, pkg: bloody_core.PackageSpec, config: bloody_core.VerifyConfig) -> () fails { bloody_core.BackendError } {
+        ensure_clean_if_required(repo, config.allow_dirty)?
+        verify_package_with_blood(repo, pkg, config)?
+    }
+}

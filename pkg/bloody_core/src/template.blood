@@ -1,0 +1,2273 @@
+// Flat indexed AST Tera-compatible template engine with iterative loop evaluator.
+// Designed for zero-allocation `render_into` using reusable `std.bytes.Bytes` and `TemplateScratch`.
+namespace bloody_core
+
+@derive(Eq, Show)
+pub struct TemplateError {
+    pub message: str
+}
+
+// --- Value Model ---
+
+pub struct TemplateField {
+    pub key: str
+    pub value: TemplateValue
+}
+
+pub enum TemplateValue {
+    Null
+    Bool { v: bool }
+    Int { v: i64 }
+    Str { v: str }
+    List { items: Vec<TemplateValue> }
+    Object { fields: Vec<TemplateField> }
+    Pair { key: str, items: Vec<TemplateValue> }
+}
+
+pub fn TemplateValue.null() -> TemplateValue {
+    .Null
+}
+
+pub fn TemplateValue.bool_val(v: bool) -> TemplateValue {
+    .Bool { v: v }
+}
+
+pub fn TemplateValue.int_val(v: i64) -> TemplateValue {
+    .Int { v: v }
+}
+
+pub fn TemplateValue.str_val(v: str) -> TemplateValue {
+    .Str { v: v.clone() }
+}
+
+pub fn TemplateValue.object_empty() -> TemplateValue {
+    .Object { fields: [] }
+}
+
+pub fn TemplateValue.object_set(mut obj: TemplateValue, key: str, move value: TemplateValue) {
+    let cur: TemplateValue = std.mem.replace(mut obj, .Null)
+    match move cur {
+        .Object { fields } => {
+            let f: Vec<TemplateField> = move fields
+            let found_idx: Option<u64> = .None
+            for i in 0..f.len() {
+                if f[i].key == key {
+                    found_idx = .Some(i)
+                    break
+                }
+            }
+            match found_idx {
+                .Some(idx) => {
+                    f[idx].value = move value
+                }
+                .None => {
+                    f.push(TemplateField { key: key.clone(), value: move value })
+                }
+            }
+            obj = .Object { fields: move f }
+        }
+        other => {
+            obj = move other
+        }
+    }
+}
+
+pub fn TemplateValue.is_truthy(val: view TemplateValue) -> bool {
+    match val {
+        .Null => false
+        .Bool { v } => v
+        .Int { v } => v != 0
+        .Str { v } => !v.is_empty()
+        .List { items } => !items.is_empty()
+        .Object { fields } => !fields.is_empty()
+        .Pair { items, .. } => !items.is_empty()
+    }
+}
+
+pub fn TemplateValue.get_field(val: view TemplateValue, key: str) -> Option<view TemplateValue> {
+    match val {
+        .Object { fields } => {
+            for i in 0..fields.len() {
+                if fields[i].key == key {
+                    return .Some(fields[i].value)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn clone_value(val: view TemplateValue) -> TemplateValue {
+    match val {
+        .Null => .Null
+        .Bool { v } => .Bool { v: v }
+        .Int { v } => .Int { v: v }
+        .Str { v } => .Str { v: v.clone() }
+        .List { items } => {
+            let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(items.len())
+            for i in 0..items.len() {
+                out.push(clone_value(items[i]))
+            }
+            .List { items: move out }
+        }
+        .Object { fields } => {
+            let out: Vec<TemplateField> = Vec.with_capacity<TemplateField>(fields.len())
+            for i in 0..fields.len() {
+                out.push(TemplateField {
+                    key: fields[i].key.clone()
+                    value: clone_value(fields[i].value)
+                })
+            }
+            .Object { fields: move out }
+        }
+        .Pair { key, items } => {
+            let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(items.len())
+            for i in 0..items.len() {
+                out.push(clone_value(items[i]))
+            }
+            .Pair { key: key.clone(), items: move out }
+        }
+    }
+}
+
+// --- Context ---
+
+pub struct TemplateContext {
+    pub vars: Vec<TemplateField>
+}
+
+pub fn TemplateContext.new() -> TemplateContext {
+    TemplateContext { vars: [] }
+}
+
+pub fn TemplateContext.with_capacity(cap: u64) -> TemplateContext {
+    TemplateContext { vars: Vec.with_capacity<TemplateField>(cap) }
+}
+
+pub fn TemplateContext.insert(mut ctx: TemplateContext, key: str, move value: TemplateValue) {
+    for i in 0..ctx.vars.len() {
+        if ctx.vars[i].key == key {
+            ctx.vars[i].value = move value
+            return ()
+        }
+    }
+    ctx.vars.push(TemplateField { key: key.clone(), value: move value })
+}
+
+pub fn TemplateContext.insert_str(mut ctx: TemplateContext, key: str, value: str) {
+    ctx.insert(key, .Str { v: value.clone() })
+}
+
+pub fn TemplateContext.insert_int(mut ctx: TemplateContext, key: str, value: i64) {
+    ctx.insert(key, .Int { v: value })
+}
+
+pub fn TemplateContext.insert_bool(mut ctx: TemplateContext, key: str, value: bool) {
+    ctx.insert(key, .Bool { v: value })
+}
+
+pub fn TemplateContext.get_view(ctx: TemplateContext, key: str) -> Option<view TemplateValue> {
+    for i in 0..ctx.vars.len() {
+        if ctx.vars[i].key == key {
+            return .Some(ctx.vars[i].value)
+        }
+    }
+    .None
+}
+
+// --- Flat AST Nodes & Expressions (Zero recursive heap boxes) ---
+
+pub const NO_NODE: u32 = 4294967295
+
+@derive(Copy, Eq, Show)
+pub struct FilterArg {
+    pub name_idx: u32
+    pub expr_idx: u32
+}
+
+@derive(Copy, Eq, Show)
+pub struct FilterCall {
+    pub name_idx: u32
+    pub arg_start: u32
+    pub arg_len: u32
+}
+
+@derive(Copy)
+pub enum ExprKind {
+    NullLit
+    BoolLit { v: bool }
+    IntLit { v: i64 }
+    StrLit { str_idx: u32 }
+    Path { seg_start: u32, seg_len: u32 }
+    Not { operand: u32 }
+    Binary { op: u8, left: u32, right: u32 }
+    Filter { target: u32, name_idx: u32, arg_start: u32, arg_len: u32 }
+}
+
+// Binary op codes (u8 for compact Copy layout)
+priv const OP_OR: u8 = 1
+priv const OP_AND: u8 = 2
+priv const OP_EQ: u8 = 3
+priv const OP_NE: u8 = 4
+priv const OP_LT: u8 = 5
+priv const OP_LE: u8 = 6
+priv const OP_GT: u8 = 7
+priv const OP_GE: u8 = 8
+priv const OP_CONCAT: u8 = 9
+priv const OP_ADD: u8 = 10
+priv const OP_SUB: u8 = 11
+
+@derive(Copy)
+pub enum NodeKind {
+    Text { str_idx: u32 }
+    Output { expr_idx: u32 }
+    If { cond_idx: u32, then_start: u32, then_len: u32, else_start: u32, else_len: u32 }
+    For { key_idx: u32, val_idx: u32, iter_idx: u32, body_start: u32, body_len: u32 }
+    SetExpr { name_idx: u32, expr_idx: u32 }
+    SetBlock { name_idx: u32, body_start: u32, body_len: u32 }
+}
+
+/// Compiled flat-AST template ready for repeated zero-allocation rendering.
+pub struct Template {
+    pub nodes: Vec<NodeKind>
+    pub exprs: Vec<ExprKind>
+    pub filter_args: Vec<FilterArg>
+    pub path_segs: Vec<u32>
+    pub strings: Vec<str>
+    pub root_nodes: Vec<u32>
+    pub trim_lines: bool
+}
+
+// --- Lexer & Token Model ---
+
+@derive(Copy)
+priv enum TokKind {
+    Text { start: u64, end: u64, trim_left: bool, trim_right: bool }
+    Expr { start: u64, end: u64, trim_left: bool, trim_right: bool }
+    Tag { start: u64, end: u64, trim_left: bool, trim_right: bool }
+}
+
+priv fn trim_ascii_left_bytes(bytes: [u8], i: u64, end: u64) -> u64 {
+    let p: u64 = i
+    while p < end && (bytes[p] == ' ' || bytes[p] == '\t' || bytes[p] == '\r' || bytes[p] == '\n') {
+        p += 1
+    }
+    p
+}
+
+priv fn trim_ascii_right_bytes(bytes: [u8], start: u64, end: u64) -> u64 {
+    let e: u64 = end
+    while e > start && (bytes[e - 1] == ' ' || bytes[e - 1] == '\t' || bytes[e - 1] == '\r' || bytes[e - 1] == '\n') {
+        e -= 1
+    }
+    e
+}
+
+priv fn tokenize_template(src: str) -> Vec<TokKind> fails { TemplateError } {
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let toks: Vec<TokKind> = []
+    let pos: u64 = 0
+    while pos < n {
+        let open_pos: u64 = pos
+        let found: bool = false
+        while open_pos + 1 < n {
+            if bytes[open_pos] == '{'
+                && (bytes[open_pos + 1] == '{' || bytes[open_pos + 1] == '%' || bytes[open_pos + 1] == '#')
+            {
+                found = true
+                break
+            }
+            open_pos += 1
+        }
+        if !found {
+            toks.push(.Text { start: pos, end: n, trim_left: false, trim_right: false })
+            break
+        }
+        if open_pos > pos {
+            toks.push(.Text { start: pos, end: open_pos, trim_left: false, trim_right: false })
+        }
+        let opener: u8 = bytes[open_pos + 1]
+        let close_ch: u8 = if opener == '{' { '}' } else { opener }
+        let inner_start: u64 = open_pos + 2
+        let trim_l: bool = false
+        if inner_start < n && bytes[inner_start] == '-' {
+            trim_l = true
+            inner_start += 1
+        }
+        let search: u64 = inner_start
+        let close_pos: u64 = 0
+        let closed: bool = false
+        let in_quote: u8 = 0
+        while search + 1 < n {
+            let b: u8 = bytes[search]
+            if in_quote != 0 {
+                if b == '\\' && search + 1 < n {
+                    search += 2
+                    continue
+                }
+                if b == in_quote {
+                    in_quote = 0
+                }
+                search += 1
+                continue
+            }
+            if opener != '#' && (b == '"' || b == '\'') {
+                in_quote = b
+                search += 1
+                continue
+            }
+            if b == close_ch && bytes[search + 1] == '}' {
+                close_pos = search
+                closed = true
+                break
+            }
+            search += 1
+        }
+        if !closed {
+            fail TemplateError { message: "unclosed template delimiter at byte ${open_pos}" }
+        }
+        let inner_end: u64 = close_pos
+        let trim_r: bool = false
+        if inner_end > inner_start && bytes[inner_end - 1] == '-' {
+            trim_r = true
+            inner_end -= 1
+        }
+        if opener == '{' {
+            toks.push(.Expr { start: inner_start, end: inner_end, trim_left: trim_l, trim_right: trim_r })
+        } else if opener == '%' {
+            toks.push(.Tag { start: inner_start, end: inner_end, trim_left: trim_l, trim_right: trim_r })
+        } else {
+            // Comment token: record empty tag marker if trim flags matter
+            if trim_l || trim_r {
+                toks.push(.Text { start: open_pos, end: open_pos, trim_left: trim_l, trim_right: trim_r })
+            }
+        }
+        pos = close_pos + 2
+    }
+
+    // Apply `{%-`/`{{-` left trim and `-%}`/`-}}` right trim to adjacent Text tokens
+    let out: Vec<TokKind> = Vec.with_capacity<TokKind>(toks.len())
+    for i in 0..toks.len() {
+        let t: TokKind = toks[i]
+        match t {
+            .Text { start, end, trim_left, trim_right } => {
+                if trim_left || trim_right {
+                    if trim_left && out.len() > 0 {
+                        let last_idx: u64 = out.len() - 1
+                        match out[last_idx] {
+                            .Text { start: ps, end: pe, trim_left: pl, trim_right: pr } => {
+                                out[last_idx] = .Text {
+                                    start: ps
+                                    end: trim_ascii_right_bytes(bytes, ps, pe)
+                                    trim_left: pl
+                                    trim_right: pr
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    // Skip emitting zero-len comment marker unless right trim needs to propagate
+                    if trim_right {
+                        out.push(.Text { start: start, end: end, trim_left: false, trim_right: true })
+                    }
+                } else {
+                    let s: u64 = start
+                    let e: u64 = end
+                    if out.len() > 0 {
+                        let prev_r: bool = match out[out.len() - 1] {
+                            .Expr { trim_right: pr, .. } => pr
+                            .Tag { trim_right: pr, .. } => pr
+                            .Text { trim_right: pr, .. } => pr
+                        }
+                        if prev_r {
+                            s = trim_ascii_left_bytes(bytes, s, e)
+                        }
+                    }
+                    if i + 1 < toks.len() {
+                        let next_l: bool = match toks[i + 1] {
+                            .Expr { trim_left: nl, .. } => nl
+                            .Tag { trim_left: nl, .. } => nl
+                            .Text { trim_left: nl, .. } => nl
+                        }
+                        if next_l {
+                            e = trim_ascii_right_bytes(bytes, s, e)
+                        }
+                    }
+                    if e > s {
+                        out.push(.Text { start: s, end: e, trim_left: false, trim_right: false })
+                    }
+                }
+            }
+            .Expr { start, end, trim_left, trim_right } => {
+                if trim_left && out.len() > 0 {
+                    let last_idx: u64 = out.len() - 1
+                    match out[last_idx] {
+                        .Text { start: ps, end: pe, trim_left: pl, trim_right: pr } => {
+                            out[last_idx] = .Text {
+                                start: ps
+                                end: trim_ascii_right_bytes(bytes, ps, pe)
+                                trim_left: pl
+                                trim_right: pr
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                out.push(.Expr { start: start, end: end, trim_left: trim_left, trim_right: trim_right })
+            }
+            .Tag { start, end, trim_left, trim_right } => {
+                if trim_left && out.len() > 0 {
+                    let last_idx: u64 = out.len() - 1
+                    match out[last_idx] {
+                        .Text { start: ps, end: pe, trim_left: pl, trim_right: pr } => {
+                            out[last_idx] = .Text {
+                                start: ps
+                                end: trim_ascii_right_bytes(bytes, ps, pe)
+                                trim_left: pl
+                                trim_right: pr
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+                out.push(.Tag { start: start, end: end, trim_left: trim_left, trim_right: trim_right })
+            }
+        }
+    }
+    out
+}
+
+// --- Expression Parser ---
+
+priv struct ExprParser {
+    src: str
+    pos: u64
+    end: u64
+}
+
+priv struct TemplateBuilder {
+    nodes: Vec<NodeKind>
+    exprs: Vec<ExprKind>
+    filter_args: Vec<FilterArg>
+    path_segs: Vec<u32>
+    strings: Vec<str>
+}
+
+priv fn tb_intern(mut b: TemplateBuilder, s: str) -> u32 {
+    for i in 0..b.strings.len() {
+        if b.strings[i] == s {
+            return i.to_u32()
+        }
+    }
+    let idx: u32 = b.strings.len().to_u32()
+    b.strings.push(s.clone())
+    idx
+}
+
+priv fn tb_add_expr(mut b: TemplateBuilder, move e: ExprKind) -> u32 {
+    let idx: u32 = b.exprs.len().to_u32()
+    b.exprs.push(move e)
+    idx
+}
+
+priv fn ep_skip_ws(mut p: ExprParser) {
+    let bytes: [u8] = p.src
+    while p.pos < p.end {
+        let ch: u8 = bytes[p.pos]
+        if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn ep_read_ident(mut p: ExprParser) -> Option<str> {
+    ep_skip_ws(mut p)
+    let bytes: [u8] = p.src
+    if p.pos >= p.end || !is_ident_start(bytes[p.pos]) {
+        return .None
+    }
+    let start: u64 = p.pos
+    while p.pos < p.end && is_ident_char(bytes[p.pos]) {
+        p.pos += 1
+    }
+    let v: view str = p.src[start..p.pos]
+    .Some(v.to_owned())
+}
+
+priv fn ep_peek_keyword(p: ExprParser, kw: str) -> bool {
+    let bytes: [u8] = p.src
+    let i: u64 = trim_ascii_left_bytes(bytes, p.pos, p.end)
+    let kbytes: [u8] = kw
+    if i + kbytes.len() > p.end {
+        return false
+    }
+    for j in 0..kbytes.len() {
+        if bytes[i + j] != kbytes[j] {
+            return false
+        }
+    }
+    let after: u64 = i + kbytes.len()
+    if after < p.end && is_ident_char(bytes[after]) {
+        return false
+    }
+    true
+}
+
+priv fn ep_consume_keyword(mut p: ExprParser, kw: str) -> bool {
+    if !ep_peek_keyword(p, kw) {
+        return false
+    }
+    ep_skip_ws(mut p)
+    p.pos += kw.len()
+    true
+}
+
+priv fn ep_peek_str(p: ExprParser, tok: str) -> bool {
+    let bytes: [u8] = p.src
+    let i: u64 = trim_ascii_left_bytes(bytes, p.pos, p.end)
+    let tbytes: [u8] = tok
+    if i + tbytes.len() > p.end {
+        return false
+    }
+    for j in 0..tbytes.len() {
+        if bytes[i + j] != tbytes[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ep_consume_str(mut p: ExprParser, tok: str) -> bool {
+    if !ep_peek_str(p, tok) {
+        return false
+    }
+    ep_skip_ws(mut p)
+    p.pos += tok.len()
+    true
+}
+
+priv fn ep_read_string(mut p: ExprParser) -> str fails { TemplateError } {
+    ep_skip_ws(mut p)
+    let bytes: [u8] = p.src
+    let quote: u8 = bytes[p.pos]
+    p.pos += 1
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    while p.pos < p.end {
+        let ch: u8 = bytes[p.pos]
+        if ch == '\\' && p.pos + 1 < p.end {
+            let esc: u8 = bytes[p.pos + 1]
+            if esc == 'n' {
+                buf.push_byte('\n')
+            } else if esc == 'r' {
+                buf.push_byte('\r')
+            } else if esc == 't' {
+                buf.push_byte('\t')
+            } else {
+                buf.push_byte(esc)
+            }
+            p.pos += 2
+        } else if ch == quote {
+            p.pos += 1
+            return try {
+                buf.to_str()?
+            } catch {
+                std.Malformed { .. } => fail TemplateError { message: "invalid UTF-8 in string literal" }
+            }
+        } else {
+            buf.push_byte(ch)
+            p.pos += 1
+        }
+    }
+    fail TemplateError { message: "unterminated string literal in template expression" }
+}
+
+priv fn ep_parse_expr(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    ep_parse_or(mut p, mut b)?
+}
+
+priv fn ep_parse_or(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    let left: u32 = ep_parse_and(mut p, mut b)?
+    while ep_consume_keyword(mut p, "or") {
+        let right: u32 = ep_parse_and(mut p, mut b)?
+        left = tb_add_expr(mut b, .Binary { op: OP_OR, left: left, right: right })
+    }
+    left
+}
+
+priv fn ep_parse_and(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    let left: u32 = ep_parse_not(mut p, mut b)?
+    while ep_consume_keyword(mut p, "and") {
+        let right: u32 = ep_parse_not(mut p, mut b)?
+        left = tb_add_expr(mut b, .Binary { op: OP_AND, left: left, right: right })
+    }
+    left
+}
+
+priv fn ep_parse_not(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    if ep_consume_keyword(mut p, "not") {
+        let inner: u32 = ep_parse_not(mut p, mut b)?
+        return tb_add_expr(mut b, .Not { operand: inner })
+    }
+    ep_parse_cmp(mut p, mut b)?
+}
+
+priv fn ep_parse_cmp(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    let left: u32 = ep_parse_add(mut p, mut b)?
+    loop {
+        if ep_consume_str(mut p, "==") {
+            let right: u32 = ep_parse_add(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_EQ, left: left, right: right })
+        } else if ep_consume_str(mut p, "!=") {
+            let right: u32 = ep_parse_add(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_NE, left: left, right: right })
+        } else if ep_consume_str(mut p, "<=") {
+            let right: u32 = ep_parse_add(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_LE, left: left, right: right })
+        } else if ep_consume_str(mut p, ">=") {
+            let right: u32 = ep_parse_add(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_GE, left: left, right: right })
+        } else if ep_consume_str(mut p, "<") {
+            let right: u32 = ep_parse_add(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_LT, left: left, right: right })
+        } else if ep_consume_str(mut p, ">") {
+            let right: u32 = ep_parse_add(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_GT, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn ep_parse_add(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    let left: u32 = ep_parse_filter(mut p, mut b)?
+    loop {
+        if ep_consume_str(mut p, "~") {
+            let right: u32 = ep_parse_filter(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_CONCAT, left: left, right: right })
+        } else if ep_consume_str(mut p, "+") {
+            let right: u32 = ep_parse_filter(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_ADD, left: left, right: right })
+        } else if ep_consume_str(mut p, "-") {
+            let right: u32 = ep_parse_filter(mut p, mut b)?
+            left = tb_add_expr(mut b, .Binary { op: OP_SUB, left: left, right: right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn ep_parse_filter(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    let target: u32 = ep_parse_primary(mut p, mut b)?
+    while ep_consume_str(mut p, "|") {
+        let .Some(fname) = ep_read_ident(mut p) else {
+            fail TemplateError { message: "expected filter name after '|'" }
+        }
+        let name_idx: u32 = tb_intern(mut b, fname)
+        let pending: Vec<FilterArg> = []
+        if ep_consume_str(mut p, "(") {
+            ep_skip_ws(mut p)
+            if !ep_consume_str(mut p, ")") {
+                loop {
+                    ep_skip_ws(mut p)
+                    let saved_pos: u64 = p.pos
+                    let arg_name_idx: u32 = NO_NODE
+                    let arg_expr: u32 = match ep_read_ident(mut p) {
+                        .Some(ident) => {
+                            if ep_consume_str(mut p, "=") {
+                                arg_name_idx = tb_intern(mut b, ident)
+                                ep_parse_expr(mut p, mut b)?
+                            } else {
+                                p.pos = saved_pos
+                                ep_parse_expr(mut p, mut b)?
+                            }
+                        }
+                        .None => {
+                            p.pos = saved_pos
+                            ep_parse_expr(mut p, mut b)?
+                        }
+                    }
+                    pending.push(FilterArg { name_idx: arg_name_idx, expr_idx: arg_expr })
+                    if ep_consume_str(mut p, ",") {
+                        continue
+                    }
+                    if !ep_consume_str(mut p, ")") {
+                        fail TemplateError { message: "expected ')' after filter arguments" }
+                    }
+                    break
+                }
+            }
+        }
+        let arg_start: u32 = b.filter_args.len().to_u32()
+        for i in 0..pending.len() {
+            b.filter_args.push(pending[i])
+        }
+        target = tb_add_expr(mut b, .Filter {
+            target: target
+            name_idx: name_idx
+            arg_start: arg_start
+            arg_len: pending.len().to_u32()
+        })
+    }
+    target
+}
+
+priv fn ep_parse_primary(mut p: ExprParser, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    ep_skip_ws(mut p)
+    if p.pos >= p.end {
+        fail TemplateError { message: "unexpected end of template expression" }
+    }
+    if ep_consume_str(mut p, "(") {
+        let inner: u32 = ep_parse_expr(mut p, mut b)?
+        if !ep_consume_str(mut p, ")") {
+            fail TemplateError { message: "expected closing ')' in template expression" }
+        }
+        return inner
+    }
+    let bytes: [u8] = p.src
+    let ch: u8 = bytes[p.pos]
+    if ch == '"' || ch == '\'' {
+        let s: str = ep_read_string(mut p)?
+        let s_idx: u32 = tb_intern(mut b, s)
+        return tb_add_expr(mut b, .StrLit { str_idx: s_idx })
+    }
+    if (ch >= '0' && ch <= '9') || (ch == '-' && p.pos + 1 < p.end && bytes[p.pos + 1] >= '0' && bytes[p.pos + 1] <= '9') {
+        let start: u64 = p.pos
+        if ch == '-' {
+            p.pos += 1
+        }
+        while p.pos < p.end && bytes[p.pos] >= '0' && bytes[p.pos] <= '9' {
+            p.pos += 1
+        }
+        let num_v: view str = p.src[start..p.pos]
+        let val: i64 = try {
+            std.num.parse_i64(num_v.to_owned())?
+        } catch {
+            _ => fail TemplateError { message: "invalid integer literal '${num_v}'" }
+        }
+        return tb_add_expr(mut b, .IntLit { v: val })
+    }
+    if ep_consume_keyword(mut p, "true") {
+        return tb_add_expr(mut b, .BoolLit { v: true })
+    }
+    if ep_consume_keyword(mut p, "false") {
+        return tb_add_expr(mut b, .BoolLit { v: false })
+    }
+    if ep_consume_keyword(mut p, "null") || ep_consume_keyword(mut p, "none") {
+        return tb_add_expr(mut b, .NullLit)
+    }
+    let .Some(first) = ep_read_ident(mut p) else {
+        fail TemplateError { message: "unexpected token in template expression at byte ${p.pos}" }
+    }
+    let seg_start: u32 = b.path_segs.len().to_u32()
+    b.path_segs.push(tb_intern(mut b, first))
+    let seg_len: u32 = 1
+    while ep_consume_str(mut p, ".") {
+        let .Some(seg) = ep_read_ident(mut p) else {
+            fail TemplateError { message: "expected field name after '.'" }
+        }
+        b.path_segs.push(tb_intern(mut b, seg))
+        seg_len += 1
+    }
+    tb_add_expr(mut b, .Path { seg_start: seg_start, seg_len: seg_len })
+}
+
+// --- Iterative Block Parser ---
+
+priv enum ParseFrame {
+    Root { items: Vec<u32> }
+    IfThen { cond_idx: u32, then_items: Vec<u32>, else_items: Vec<u32>, in_else: bool, elif_depth: u32 }
+    ForLoop { key_idx: u32, val_idx: u32, iter_idx: u32, body_items: Vec<u32> }
+    SetCapture { name_idx: u32, body_items: Vec<u32> }
+}
+
+priv fn push_child(mut stack: Vec<ParseFrame>, node_idx: u32) {
+    let top: u64 = stack.len() - 1
+    let frame: ParseFrame = std.mem.replace(mut stack[top], .Root { items: [] })
+    match move frame {
+        .Root { items } => {
+            let xs: Vec<u32> = move items
+            xs.push(node_idx)
+            stack[top] = .Root { items: move xs }
+        }
+        .IfThen { cond_idx, then_items, else_items, in_else, elif_depth } => {
+            let ti: Vec<u32> = move then_items
+            let ei: Vec<u32> = move else_items
+            if in_else {
+                ei.push(node_idx)
+            } else {
+                ti.push(node_idx)
+            }
+            stack[top] = .IfThen {
+                cond_idx: cond_idx
+                then_items: move ti
+                else_items: move ei
+                in_else: in_else
+                elif_depth: elif_depth
+            }
+        }
+        .ForLoop { key_idx, val_idx, iter_idx, body_items } => {
+            let bi: Vec<u32> = move body_items
+            bi.push(node_idx)
+            stack[top] = .ForLoop {
+                key_idx: key_idx
+                val_idx: val_idx
+                iter_idx: iter_idx
+                body_items: move bi
+            }
+        }
+        .SetCapture { name_idx, body_items } => {
+            let bi: Vec<u32> = move body_items
+            bi.push(node_idx)
+            stack[top] = .SetCapture {
+                name_idx: name_idx
+                body_items: move bi
+            }
+        }
+    }
+}
+
+priv fn finalize_children(mut b: TemplateBuilder, items: [u32]) -> (u32, u32) {
+    // Store child node indices sequentially by cloning referenced nodes into a contiguous slice.
+    // Simple and guarantees flat O(1) indexed iteration without a separate child-index indirection array!
+    let start: u32 = b.nodes.len().to_u32()
+    for i in 0..items.len() {
+        let src_idx: u64 = items[i].to_u64()
+        let copied: NodeKind = clone_node(b.nodes[src_idx])
+        b.nodes.push(move copied)
+    }
+    (start, items.len().to_u32())
+}
+
+priv fn clone_node(n: view NodeKind) -> NodeKind {
+    match n {
+        .Text { str_idx } => .Text { str_idx: str_idx }
+        .Output { expr_idx } => .Output { expr_idx: expr_idx }
+        .If { cond_idx, then_start, then_len, else_start, else_len } => .If {
+            cond_idx: cond_idx
+            then_start: then_start
+            then_len: then_len
+            else_start: else_start
+            else_len: else_len
+        }
+        .For { key_idx, val_idx, iter_idx, body_start, body_len } => .For {
+            key_idx: key_idx
+            val_idx: val_idx
+            iter_idx: iter_idx
+            body_start: body_start
+            body_len: body_len
+        }
+        .SetExpr { name_idx, expr_idx } => .SetExpr { name_idx: name_idx, expr_idx: expr_idx }
+        .SetBlock { name_idx, body_start, body_len } => .SetBlock {
+            name_idx: name_idx
+            body_start: body_start
+            body_len: body_len
+        }
+    }
+}
+
+priv fn tb_push_node(mut b: TemplateBuilder, move node: NodeKind) -> u32 {
+    let idx: u32 = b.nodes.len().to_u32()
+    b.nodes.push(move node)
+    idx
+}
+
+priv fn compile_expr_slice(src: str, start: u64, end: u64, mut b: TemplateBuilder) -> u32 fails { TemplateError } {
+    let ep: ExprParser = ExprParser { src: src.clone(), pos: start, end: end }
+    let idx: u32 = ep_parse_expr(mut ep, mut b)?
+    ep_skip_ws(mut ep)
+    if ep.pos != ep.end {
+        fail TemplateError { message: "unexpected trailing characters in expression at byte ${ep.pos}" }
+    }
+    idx
+}
+
+/// Compiles a Tera-compatible template string into a flat indexed `Template`.
+pub fn Template.compile(src: str, trim_lines: bool) -> Template fails { TemplateError } {
+    let toks: Vec<TokKind> = tokenize_template(src)?
+    let b: TemplateBuilder = TemplateBuilder {
+        nodes: []
+        exprs: []
+        filter_args: []
+        path_segs: []
+        strings: []
+    }
+    let stack: Vec<ParseFrame> = []
+    stack.push(.Root { items: [] })
+
+    for ti in 0..toks.len() {
+        let tok: TokKind = toks[ti]
+        match tok {
+            .Text { start, end, .. } => {
+                if end > start {
+                    let v: view str = src[start..end]
+                    let s_idx: u32 = tb_intern(mut b, v.to_owned())
+                    let n_idx: u32 = tb_push_node(mut b, .Text { str_idx: s_idx })
+                    push_child(mut stack, n_idx)
+                }
+            }
+            .Expr { start, end, .. } => {
+                let e_idx: u32 = compile_expr_slice(src, start, end, mut b)?
+                let n_idx: u32 = tb_push_node(mut b, .Output { expr_idx: e_idx })
+                push_child(mut stack, n_idx)
+            }
+            .Tag { start, end, .. } => {
+                let ep: ExprParser = ExprParser { src: src.clone(), pos: start, end: end }
+                let .Some(kw) = ep_read_ident(mut ep) else {
+                    fail TemplateError { message: "empty template tag" }
+                }
+                if kw == "if" {
+                    let cond_idx: u32 = ep_parse_expr(mut ep, mut b)?
+                    ep_skip_ws(mut ep)
+                    stack.push(.IfThen {
+                        cond_idx: cond_idx
+                        then_items: []
+                        else_items: []
+                        in_else: false
+                        elif_depth: 0
+                    })
+                } else if kw == "elif" {
+                    if stack.len() <= 1 {
+                        fail TemplateError { message: "unexpected 'elif' outside 'if' block" }
+                    }
+                    let top: u64 = stack.len() - 1
+                    let prev: ParseFrame = std.mem.replace(mut stack[top], .Root { items: [] })
+                    match move prev {
+                        .IfThen { cond_idx, then_items, else_items, in_else, elif_depth } => {
+                            if in_else {
+                                stack[top] = .IfThen {
+                                    cond_idx: cond_idx
+                                    then_items: move then_items
+                                    else_items: move else_items
+                                    in_else: true
+                                    elif_depth: elif_depth
+                                }
+                                fail TemplateError { message: "'elif' cannot follow 'else'" }
+                            }
+                            stack[top] = .IfThen {
+                                cond_idx: cond_idx
+                                then_items: move then_items
+                                else_items: move else_items
+                                in_else: true
+                                elif_depth: elif_depth
+                            }
+                        }
+                        other => {
+                            stack[top] = move other
+                            fail TemplateError { message: "unexpected 'elif' without matching 'if'" }
+                        }
+                    }
+                    let cond_idx: u32 = ep_parse_expr(mut ep, mut b)?
+                    stack.push(.IfThen {
+                        cond_idx: cond_idx
+                        then_items: []
+                        else_items: []
+                        in_else: false
+                        elif_depth: 1
+                    })
+                } else if kw == "else" {
+                    if stack.len() <= 1 {
+                        fail TemplateError { message: "unexpected 'else' outside 'if' block" }
+                    }
+                    let top: u64 = stack.len() - 1
+                    let prev: ParseFrame = std.mem.replace(mut stack[top], .Root { items: [] })
+                    match move prev {
+                        .IfThen { cond_idx, then_items, else_items, elif_depth, .. } => {
+                            stack[top] = .IfThen {
+                                cond_idx: cond_idx
+                                then_items: move then_items
+                                else_items: move else_items
+                                in_else: true
+                                elif_depth: elif_depth
+                            }
+                        }
+                        other => {
+                            stack[top] = move other
+                            fail TemplateError { message: "unexpected 'else' without matching 'if'" }
+                        }
+                    }
+                } else if kw == "endif" {
+                    loop {
+                        let popped: ParseFrame = try {
+                            stack.pop()?
+                        } catch {
+                            NotFound => fail TemplateError { message: "unexpected 'endif'" }
+                        }
+                        match move popped {
+                            .IfThen { cond_idx, then_items, else_items, elif_depth, .. } => {
+                                let (t_start, t_len) = finalize_children(mut b, then_items.view_of())
+                                let (e_start, e_len) = finalize_children(mut b, else_items.view_of())
+                                let n_idx: u32 = tb_push_node(mut b, .If {
+                                    cond_idx: cond_idx
+                                    then_start: t_start
+                                    then_len: t_len
+                                    else_start: e_start
+                                    else_len: e_len
+                                })
+                                push_child(mut stack, n_idx)
+                                if elif_depth == 0 {
+                                    break
+                                }
+                            }
+                            _ => fail TemplateError { message: "mismatched 'endif'" }
+                        }
+                    }
+                } else if kw == "for" {
+                    let .Some(first_var) = ep_read_ident(mut ep) else {
+                        fail TemplateError { message: "expected loop variable after 'for'" }
+                    }
+                    let key_idx: u32 = NO_NODE
+                    let val_idx: u32 = tb_intern(mut b, first_var)
+                    if ep_consume_str(mut ep, ",") {
+                        let .Some(second_var) = ep_read_ident(mut ep) else {
+                            fail TemplateError { message: "expected second loop variable after ','" }
+                        }
+                        key_idx = val_idx
+                        val_idx = tb_intern(mut b, second_var)
+                    }
+                    if !ep_consume_keyword(mut ep, "in") {
+                        fail TemplateError { message: "expected 'in' in 'for' tag" }
+                    }
+                    let iter_idx: u32 = ep_parse_expr(mut ep, mut b)?
+                    stack.push(.ForLoop {
+                        key_idx: key_idx
+                        val_idx: val_idx
+                        iter_idx: iter_idx
+                        body_items: []
+                    })
+                } else if kw == "endfor" {
+                    let popped: ParseFrame = try {
+                        stack.pop()?
+                    } catch {
+                        NotFound => fail TemplateError { message: "unexpected 'endfor'" }
+                    }
+                    match move popped {
+                        .ForLoop { key_idx, val_idx, iter_idx, body_items } => {
+                            let (b_start, b_len) = finalize_children(mut b, body_items.view_of())
+                            let n_idx: u32 = tb_push_node(mut b, .For {
+                                key_idx: key_idx
+                                val_idx: val_idx
+                                iter_idx: iter_idx
+                                body_start: b_start
+                                body_len: b_len
+                            })
+                            push_child(mut stack, n_idx)
+                        }
+                        _ => fail TemplateError { message: "mismatched 'endfor'" }
+                    }
+                } else if kw == "set" {
+                    let .Some(var_name) = ep_read_ident(mut ep) else {
+                        fail TemplateError { message: "expected variable name after 'set'" }
+                    }
+                    let name_idx: u32 = tb_intern(mut b, var_name)
+                    if ep_consume_str(mut ep, "=") {
+                        let expr_idx: u32 = ep_parse_expr(mut ep, mut b)?
+                        let n_idx: u32 = tb_push_node(mut b, .SetExpr { name_idx: name_idx, expr_idx: expr_idx })
+                        push_child(mut stack, n_idx)
+                    } else {
+                        stack.push(.SetCapture { name_idx: name_idx, body_items: [] })
+                    }
+                } else if kw == "endset" {
+                    let popped: ParseFrame = try {
+                        stack.pop()?
+                    } catch {
+                        NotFound => fail TemplateError { message: "unexpected 'endset'" }
+                    }
+                    match move popped {
+                        .SetCapture { name_idx, body_items } => {
+                            let (b_start, b_len) = finalize_children(mut b, body_items.view_of())
+                            let n_idx: u32 = tb_push_node(mut b, .SetBlock {
+                                name_idx: name_idx
+                                body_start: b_start
+                                body_len: b_len
+                            })
+                            push_child(mut stack, n_idx)
+                        }
+                        _ => fail TemplateError { message: "mismatched 'endset'" }
+                    }
+                } else {
+                    fail TemplateError { message: "unsupported template tag '${kw}'" }
+                }
+            }
+        }
+    }
+
+    if stack.len() != 1 {
+        fail TemplateError { message: "unclosed block tag in template" }
+    }
+    let root_frame: ParseFrame = try {
+        stack.pop()?
+    } catch {
+        NotFound => fail TemplateError { message: "corrupted template parse stack" }
+    }
+    let root_items: Vec<u32> = match move root_frame {
+        .Root { items } => move items
+        _ => fail TemplateError { message: "corrupted template parse stack" }
+    }
+    let (r_start, r_len) = finalize_children(mut b, root_items.view_of())
+    let roots: Vec<u32> = Vec.with_capacity<u32>(r_len.to_u64())
+    for i in 0..r_len {
+        roots.push(r_start + i)
+    }
+    Template {
+        nodes: move b.nodes
+        exprs: move b.exprs
+        filter_args: move b.filter_args
+        path_segs: move b.path_segs
+        strings: move b.strings
+        root_nodes: move roots
+        trim_lines: trim_lines
+    }
+}
+
+// --- Pure UTC Date Formatter (Zero caps, zero pkg/time) ---
+
+priv fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q: i64 = a / b
+    let r: i64 = a % b
+    if r < 0 { q - 1 } else { q }
+}
+
+/// Howard Hinnant civil-from-days returning `(year, month 1..=12, day 1..=31)`.
+pub fn utc_civil_from_unix_secs(secs: i64) -> (i64, u8, u8, u8, u8, u8) {
+    let days: i64 = floor_div_i64(secs, 86400)
+    let rem: i64 = secs - days * 86400
+    let hour: u8 = (rem / 3600).to_u8()
+    let min_sec: i64 = rem % 3600
+    let minute: u8 = (min_sec / 60).to_u8()
+    let second: u8 = (min_sec % 60).to_u8()
+
+    let z: i64 = days + 719468
+    let era: i64 = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: u8 = (doy - (153 * mp + 2) / 5 + 1).to_u8()
+    let m: u8 = (if mp < 10 { mp + 3 } else { mp - 9 }).to_u8()
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+    (year, m, d, hour, minute, second)
+}
+
+priv fn push_2digit(mut out: std.bytes.Bytes, v: u8) {
+    out.push_byte('0' + v / 10)
+    out.push_byte('0' + v % 10)
+}
+
+priv fn push_4digit_year(mut out: std.bytes.Bytes, year: i64) {
+    let y: i64 = if year < 0 {
+        out.push_byte('-')
+        0 - year
+    } else {
+        year
+    }
+    if y < 1000 {
+        out.push_byte('0')
+    }
+    if y < 100 {
+        out.push_byte('0')
+    }
+    if y < 10 {
+        out.push_byte('0')
+    }
+    out.push_i64(y)
+}
+
+/// Appends UTC-formatted timestamp into `out` with zero heap allocations.
+pub fn push_utc_date_fmt_into(secs: i64, fmt: str, mut out: std.bytes.Bytes) {
+    let (year, month, day, hour, minute, second) = utc_civil_from_unix_secs(secs)
+    let days: i64 = floor_div_i64(secs, 86400)
+    let fbytes: [u8] = fmt
+    let i: u64 = 0
+    while i < fbytes.len() {
+        let ch: u8 = fbytes[i]
+        if ch == '%' && i + 1 < fbytes.len() {
+            let code: u8 = fbytes[i + 1]
+            if code == 'Y' {
+                push_4digit_year(mut out, year)
+            } else if code == 'y' {
+                let yy: i64 = ((year % 100) + 100) % 100
+                push_2digit(mut out, yy.to_u8())
+            } else if code == 'm' {
+                push_2digit(mut out, month)
+            } else if code == 'd' {
+                push_2digit(mut out, day)
+            } else if code == 'e' {
+                if day < 10 {
+                    out.push_byte(' ')
+                    out.push_byte('0' + day)
+                } else {
+                    push_2digit(mut out, day)
+                }
+            } else if code == 'H' {
+                push_2digit(mut out, hour)
+            } else if code == 'M' {
+                push_2digit(mut out, minute)
+            } else if code == 'S' {
+                push_2digit(mut out, second)
+            } else if code == 'F' {
+                push_4digit_year(mut out, year)
+                out.push_byte('-')
+                push_2digit(mut out, month)
+                out.push_byte('-')
+                push_2digit(mut out, day)
+            } else if code == 'T' {
+                push_2digit(mut out, hour)
+                out.push_byte(':')
+                push_2digit(mut out, minute)
+                out.push_byte(':')
+                push_2digit(mut out, second)
+            } else if code == 'a' || code == 'A' {
+                if days >= std.time.CIVIL_MIN_DAY && days <= std.time.CIVIL_MAX_DAY {
+                    let wd: std.time.Weekday = std.time.weekday(std.time.civil_from_days(days))
+                    if code == 'a' {
+                        out.push_str(std.time.weekday_short(wd))
+                    } else {
+                        out.push_str(std.time.weekday_long(wd))
+                    }
+                }
+            } else if code == 'b' || code == 'B' {
+                let m_ref: std.time.Month = std.time.Month(month)
+                if code == 'b' {
+                    out.push_str(std.time.month_short(m_ref))
+                } else {
+                    out.push_str(std.time.month_long(m_ref))
+                }
+            } else if code == '%' {
+                out.push_byte('%')
+            } else {
+                out.push_byte('%')
+                out.push_byte(code)
+            }
+            i += 2
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+}
+
+/// Formats UTC Unix seconds as RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_utc_rfc3339(secs: i64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24)
+    push_utc_date_fmt_into(secs, "%Y-%m-%dT%H:%M:%SZ", mut out)
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => "1970-01-01T00:00:00Z"
+    }
+}
+
+// --- Zero-Alloc Ready Iterative Evaluator ---
+
+priv struct EvalFrame {
+    kind: u8
+    start: u32
+    end: u32
+    pos: u32
+    scope_mark: u32
+    iter_items: Vec<TemplateValue>
+    iter_idx: u64
+    key_name: u32
+    val_name: u32
+    set_name: u32
+}
+
+priv const FRAME_SEQ: u8 = 1
+priv const FRAME_FOR: u8 = 2
+priv const FRAME_SET: u8 = 3
+
+pub struct TemplateScratch {
+    priv frames: Vec<EvalFrame>
+    priv locals: Vec<TemplateField>
+    priv tmp_bytes: std.bytes.Bytes
+    priv raw_buf: std.bytes.Bytes
+}
+
+pub fn TemplateScratch.new() -> TemplateScratch {
+    TemplateScratch {
+        frames: Vec.with_capacity<EvalFrame>(16)
+        locals: Vec.with_capacity<TemplateField>(16)
+        tmp_bytes: std.bytes.Bytes.with_capacity(256)
+        raw_buf: std.bytes.Bytes.with_capacity(256)
+    }
+}
+
+pub fn TemplateScratch.clear(mut sc: TemplateScratch) {
+    sc.frames.clear()
+    sc.locals.clear()
+    sc.tmp_bytes.clear()
+    sc.raw_buf.clear()
+}
+
+priv fn push_value_into(val: view TemplateValue, mut out: std.bytes.Bytes) {
+    match val {
+        .Null => ()
+        .Bool { v } => out.push_str(if v { "true" } else { "false" })
+        .Int { v } => out.push_i64(v)
+        .Str { v } => out.push_str(v)
+        .List { items } => {
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push_str(", ")
+                }
+                push_value_into(items[i], mut out)
+            }
+        }
+        .Object { .. } => out.push_str("[object]")
+        .Pair { key, .. } => out.push_str(key)
+    }
+}
+
+priv fn value_to_str(val: view TemplateValue, mut tmp: std.bytes.Bytes) -> str fails { TemplateError } {
+    match val {
+        .Str { v } => v.clone()
+        .Null => ""
+        .Bool { v } => if v { "true" } else { "false" }
+        _ => {
+            tmp.clear()
+            push_value_into(val, mut tmp)
+            try {
+                tmp.to_str()?
+            } catch {
+                std.Malformed { .. } => fail TemplateError { message: "invalid UTF-8 in template value" }
+            }
+        }
+    }
+}
+
+priv fn lookup_var_view(
+    ctx: TemplateContext
+    locals: [TemplateField]
+    key: str
+) -> Option<view TemplateValue> {
+    let i: u64 = locals.len()
+    while i > 0 {
+        i -= 1
+        if locals[i].key == key {
+            return .Some(locals[i].value)
+        }
+    }
+    ctx.get_view(key)
+}
+
+priv fn resolve_path_view(
+    tpl: Template
+    ctx: TemplateContext
+    locals: [TemplateField]
+    seg_start: u32
+    seg_len: u32
+) -> Option<view TemplateValue> {
+    if seg_len == 0 {
+        return .None
+    }
+    let root_name: str = tpl.strings[tpl.path_segs[seg_start.to_u64()].to_u64()]
+    let cur_opt: Option<view TemplateValue> = lookup_var_view(ctx, locals, root_name)
+    for i in 1..seg_len {
+        let .Some(cur) = cur_opt else {
+            return .None
+        }
+        let seg_name: str = tpl.strings[tpl.path_segs[(seg_start + i).to_u64()].to_u64()]
+        cur_opt = cur.get_field(seg_name)
+    }
+    cur_opt
+}
+
+priv fn values_equal(a: view TemplateValue, b: view TemplateValue) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true
+        (.Bool { v: x }, .Bool { v: y }) => x == y
+        (.Int { v: x }, .Int { v: y }) => x == y
+        (.Str { v: x }, .Str { v: y }) => x == y
+        _ => false
+    }
+}
+
+priv fn compare_values(a: view TemplateValue, b: view TemplateValue) -> i64 {
+    match (a, b) {
+        (.Int { v: x }, .Int { v: y }) => if x < y { -1 } else if x > y { 1 } else { 0 }
+        (.Str { v: x }, .Str { v: y }) => if x < y { -1 } else if x > y { 1 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 'a' && b <= 'z' { b - 32 } else { b }
+}
+
+priv fn upper_first_str(s: str) -> str {
+    let bytes: [u8] = s
+    if bytes.len() == 0 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    out.push_byte(ascii_upper_byte(bytes[0]))
+    if bytes.len() > 1 {
+        out.push_bytes(bytes[1..bytes.len()])
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn lower_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn upper_str(s: str) -> str {
+    let bytes: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0..bytes.len() {
+        out.push_byte(ascii_upper_byte(bytes[i]))
+    }
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn find_filter_arg(
+    tpl: Template
+    arg_start: u32
+    arg_len: u32
+    want_name: str
+    pos_fallback: u32
+) -> Option<u32> {
+    for i in 0..arg_len {
+        let arg: FilterArg = tpl.filter_args[(arg_start + i).to_u64()]
+        if arg.name_idx != NO_NODE && tpl.strings[arg.name_idx.to_u64()] == want_name {
+            return .Some(arg.expr_idx)
+        }
+    }
+    if pos_fallback < arg_len {
+        let arg: FilterArg = tpl.filter_args[(arg_start + pos_fallback).to_u64()]
+        if arg.name_idx == NO_NODE {
+            return .Some(arg.expr_idx)
+        }
+    }
+    .None
+}
+
+priv fn sort_template_values(mut items: Vec<TemplateValue>, attr_opt: Option<str>) {
+    let n: u64 = items.len()
+    if n < 2 {
+        return ()
+    }
+    // Simple insertion sort preserves stability and avoids closure captures over attr_opt.
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 {
+            let cmp: i64 = match attr_opt {
+                .Some(attr) => {
+                    let a_opt: Option<view TemplateValue> = items[j - 1].get_field(attr)
+                    let b_opt: Option<view TemplateValue> = items[j].get_field(attr)
+                    match (a_opt, b_opt) {
+                        (.Some(av), .Some(bv)) => compare_values(av, bv)
+                        _ => 0
+                    }
+                }
+                .None => compare_values(items[j - 1], items[j])
+            }
+            if cmp <= 0 {
+                break
+            }
+            let tmp: TemplateValue = std.mem.replace(mut items[j - 1], .Null)
+            let cur: TemplateValue = std.mem.replace(mut items[j], move tmp)
+            items[j - 1] = move cur
+            j -= 1
+        }
+    }
+}
+
+priv fn sort_pair_groups(mut groups: Vec<TemplateValue>) {
+    let n: u64 = groups.len()
+    if n < 2 {
+        return ()
+    }
+    for i in 1..n {
+        let j: u64 = i
+        while j > 0 {
+            let k_prev: str = match groups[j - 1] {
+                .Pair { key, .. } => key.clone()
+                _ => ""
+            }
+            let k_cur: str = match groups[j] {
+                .Pair { key, .. } => key.clone()
+                _ => ""
+            }
+            if k_prev <= k_cur {
+                break
+            }
+            let tmp: TemplateValue = std.mem.replace(mut groups[j - 1], .Null)
+            let cur: TemplateValue = std.mem.replace(mut groups[j], move tmp)
+            groups[j - 1] = move cur
+            j -= 1
+        }
+    }
+}
+
+priv fn eval_expr_into_fast(
+    tpl: Template
+    ctx: TemplateContext
+    locals: [TemplateField]
+    expr_idx: u32
+    mut out: std.bytes.Bytes
+    mut tmp: std.bytes.Bytes
+) -> bool fails { TemplateError } {
+    // Zero-alloc fast path for plain variable / dotted field / string / int / bool literals.
+    match tpl.exprs[expr_idx.to_u64()] {
+        .Path { seg_start, seg_len } => {
+            match resolve_path_view(tpl, ctx, locals, seg_start, seg_len) {
+                .Some(v) => push_value_into(v, mut out)
+                .None => ()
+            }
+            true
+        }
+        .StrLit { str_idx } => {
+            out.push_str(tpl.strings[str_idx.to_u64()])
+            true
+        }
+        .IntLit { v } => {
+            out.push_i64(v)
+            true
+        }
+        .BoolLit { v } => {
+            out.push_str(if v { "true" } else { "false" })
+            true
+        }
+        .NullLit => true
+        _ => {
+            let val: TemplateValue = eval_expr(tpl, ctx, locals, expr_idx, mut tmp)?
+            push_value_into(val, mut out)
+            true
+        }
+    }
+}
+
+priv fn eval_expr_truthy(
+    tpl: Template
+    ctx: TemplateContext
+    locals: [TemplateField]
+    expr_idx: u32
+    mut tmp: std.bytes.Bytes
+) -> bool fails { TemplateError } {
+    match tpl.exprs[expr_idx.to_u64()] {
+        .Path { seg_start, seg_len } => {
+            match resolve_path_view(tpl, ctx, locals, seg_start, seg_len) {
+                .Some(v) => v.is_truthy()
+                .None => false
+            }
+        }
+        .BoolLit { v } => v
+        .NullLit => false
+        .StrLit { str_idx } => !tpl.strings[str_idx.to_u64()].is_empty()
+        .IntLit { v } => v != 0
+        _ => {
+            let val: TemplateValue = eval_expr(tpl, ctx, locals, expr_idx, mut tmp)?
+            val.is_truthy()
+        }
+    }
+}
+
+priv fn eval_expr(
+    tpl: Template
+    ctx: TemplateContext
+    locals: [TemplateField]
+    expr_idx: u32
+    mut tmp: std.bytes.Bytes
+) -> TemplateValue fails { TemplateError } {
+    match tpl.exprs[expr_idx.to_u64()] {
+        .NullLit => .Null
+        .BoolLit { v } => .Bool { v: v }
+        .IntLit { v } => .Int { v: v }
+        .StrLit { str_idx } => .Str { v: tpl.strings[str_idx.to_u64()].clone() }
+        .Path { seg_start, seg_len } => {
+            match resolve_path_view(tpl, ctx, locals, seg_start, seg_len) {
+                .Some(v) => clone_value(v)
+                .None => .Null
+            }
+        }
+        .Not { operand } => {
+            let inner: TemplateValue = eval_expr(tpl, ctx, locals, operand, mut tmp)?
+            .Bool { v: !inner.is_truthy() }
+        }
+        .Binary { op, left, right } => {
+            if op == OP_OR {
+                let lv: TemplateValue = eval_expr(tpl, ctx, locals, left, mut tmp)?
+                if lv.is_truthy() { return lv }
+                return eval_expr(tpl, ctx, locals, right, mut tmp)?
+            }
+            if op == OP_AND {
+                let lv: TemplateValue = eval_expr(tpl, ctx, locals, left, mut tmp)?
+                if !lv.is_truthy() { return lv }
+                return eval_expr(tpl, ctx, locals, right, mut tmp)?
+            }
+            let lv: TemplateValue = eval_expr(tpl, ctx, locals, left, mut tmp)?
+            let rv: TemplateValue = eval_expr(tpl, ctx, locals, right, mut tmp)?
+            if op == OP_EQ {
+                .Bool { v: values_equal(lv, rv) }
+            } else if op == OP_NE {
+                .Bool { v: !values_equal(lv, rv) }
+            } else if op == OP_LT {
+                .Bool { v: compare_values(lv, rv) < 0 }
+            } else if op == OP_LE {
+                .Bool { v: compare_values(lv, rv) <= 0 }
+            } else if op == OP_GT {
+                .Bool { v: compare_values(lv, rv) > 0 }
+            } else if op == OP_GE {
+                .Bool { v: compare_values(lv, rv) >= 0 }
+            } else if op == OP_CONCAT {
+                let ls: str = value_to_str(lv, mut tmp)?
+                let rs: str = value_to_str(rv, mut tmp)?
+                .Str { v: "${ls}${rs}" }
+            } else if op == OP_ADD {
+                match (lv, rv) {
+                    (.Int { v: a }, .Int { v: b }) => .Int { v: a + b }
+                    _ => fail TemplateError { message: "addition requires integer operands" }
+                }
+            } else if op == OP_SUB {
+                match (lv, rv) {
+                    (.Int { v: a }, .Int { v: b }) => .Int { v: a - b }
+                    _ => fail TemplateError { message: "subtraction requires integer operands" }
+                }
+            } else {
+                .Null
+            }
+        }
+        .Filter { target, name_idx, arg_start, arg_len } => {
+            let val: TemplateValue = eval_expr(tpl, ctx, locals, target, mut tmp)?
+            let fname: str = tpl.strings[name_idx.to_u64()]
+            apply_filter(tpl, ctx, locals, fname, move val, arg_start, arg_len, mut tmp)?
+        }
+    }
+}
+
+priv fn apply_filter(
+    tpl: Template
+    ctx: TemplateContext
+    locals: [TemplateField]
+    fname: str
+    move val: TemplateValue
+    arg_start: u32
+    arg_len: u32
+    mut tmp: std.bytes.Bytes
+) -> TemplateValue fails { TemplateError } {
+    if fname == "upper_first" {
+        let s: str = value_to_str(val, mut tmp)?
+        .Str { v: upper_first_str(s) }
+    } else if fname == "lower" {
+        let s: str = value_to_str(val, mut tmp)?
+        .Str { v: lower_str(s) }
+    } else if fname == "upper" {
+        let s: str = value_to_str(val, mut tmp)?
+        .Str { v: upper_str(s) }
+    } else if fname == "trim" {
+        let s: str = value_to_str(val, mut tmp)?
+        .Str { v: s.trim() }
+    } else if fname == "length" {
+        let len: i64 = match val {
+            .Str { v } => std.text.char_count(v).to_i64()
+            .List { items } => items.len().to_i64()
+            .Object { fields } => fields.len().to_i64()
+            _ => 0
+        }
+        .Int { v: len }
+    } else if fname == "default" {
+        match val {
+            .Null => match find_filter_arg(tpl, arg_start, arg_len, "value", 0) {
+                .Some(ae) => eval_expr(tpl, ctx, locals, ae, mut tmp)?
+                .None => .Null
+            }
+            _ => move val
+        }
+    } else if fname == "replace" {
+        let s: str = value_to_str(val, mut tmp)?
+        let from_s: str = match find_filter_arg(tpl, arg_start, arg_len, "from", 0) {
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .None => ""
+        }
+        let to_s: str = match find_filter_arg(tpl, arg_start, arg_len, "to", 1) {
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .None => ""
+        }
+        .Str { v: s.replace(from_s, to_s) }
+    } else if fname == "split" {
+        let s: str = value_to_str(val, mut tmp)?
+        let pat_s: str = match find_filter_arg(tpl, arg_start, arg_len, "pat", 0) {
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .None => ""
+        }
+        let parts: Vec<str> = s.split(pat_s)
+        let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(parts.len())
+        for i in 0..parts.len() {
+            out.push(.Str { v: parts[i].clone() })
+        }
+        .List { items: move out }
+    } else if fname == "join" {
+        let sep_s: str = match find_filter_arg(tpl, arg_start, arg_len, "sep", 0) {
+            .Some(ae) => value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?
+            .None => ""
+        }
+        match val {
+            .List { items } => {
+                let parts: Vec<str> = Vec.with_capacity<str>(items.len())
+                for i in 0..items.len() {
+                    parts.push(value_to_str(items[i], mut tmp)?)
+                }
+                .Str { v: std.text.join(parts, sep_s) }
+            }
+            _ => .Str { v: value_to_str(val, mut tmp)? }
+        }
+    } else if fname == "reverse" {
+        match move val {
+            .List { items } => {
+                let out: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(items.len())
+                let i: u64 = items.len()
+                while i > 0 {
+                    i -= 1
+                    out.push(clone_value(items[i]))
+                }
+                .List { items: move out }
+            }
+            .Str { v } => {
+                let bytes: [u8] = v
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+                let i: u64 = bytes.len()
+                while i > 0 {
+                    i -= 1
+                    out.push_byte(bytes[i])
+                }
+                let rev_s: str = try {
+                    out.to_str()?
+                } catch {
+                    std.Malformed { .. } => v.clone()
+                }
+                .Str { v: rev_s }
+            }
+            other => move other
+        }
+    } else if fname == "sort" {
+        let attr_opt: Option<str> = match find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) {
+            .Some(ae) => .Some(value_to_str(eval_expr(tpl, ctx, locals, ae, mut tmp)?, mut tmp)?)
+            .None => .None
+        }
+        match move val {
+            .List { items } => {
+                sort_template_values(mut items, attr_opt)
+                .List { items: move items }
+            }
+            other => move other
+        }
+    } else if fname == "filter" {
+        let .Some(attr_e) = find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) else {
+            return move val
+        }
+        let attr: str = value_to_str(eval_expr(tpl, ctx, locals, attr_e, mut tmp)?, mut tmp)?
+        let want_opt: Option<TemplateValue> = match find_filter_arg(tpl, arg_start, arg_len, "value", 1) {
+            .Some(ve) => .Some(eval_expr(tpl, ctx, locals, ve, mut tmp)?)
+            .None => .None
+        }
+        match val {
+            .List { items } => {
+                let out: Vec<TemplateValue> = []
+                for i in 0..items.len() {
+                    let matched: bool = match items[i].get_field(attr) {
+                        .Some(fv) => match want_opt {
+                            .Some(wv) => values_equal(fv, wv)
+                            .None => fv.is_truthy()
+                        }
+                        .None => false
+                    }
+                    if matched {
+                        out.push(clone_value(items[i]))
+                    }
+                }
+                .List { items: move out }
+            }
+            other => clone_value(other)
+        }
+    } else if fname == "group_by" {
+        let .Some(attr_e) = find_filter_arg(tpl, arg_start, arg_len, "attribute", 0) else {
+            fail TemplateError { message: "filter 'group_by' requires 'attribute' argument" }
+        }
+        let attr: str = value_to_str(eval_expr(tpl, ctx, locals, attr_e, mut tmp)?, mut tmp)?
+        match val {
+            .List { items } => {
+                let groups: Vec<TemplateValue> = []
+                for i in 0..items.len() {
+                    let gkey_opt: Option<str> = match items[i].get_field(attr) {
+                        .Some(.Str { v }) => .Some(v.clone())
+                        .Some(.Null) => .None
+                        .Some(fv) => .Some(value_to_str(fv, mut tmp)?)
+                        .None => .None
+                    }
+                    let .Some(gkey) = gkey_opt else {
+                        continue
+                    }
+                    let found_idx: Option<u64> = .None
+                    for gi in 0..groups.len() {
+                        match groups[gi] {
+                            .Pair { key, .. } => {
+                                if key == gkey {
+                                    found_idx = .Some(gi)
+                                    break
+                                }
+                            }
+                            _ => ()
+                        }
+                    }
+                    match found_idx {
+                        .Some(gi) => {
+                            let existing_g: TemplateValue = std.mem.replace(mut groups[gi], .Null)
+                            match move existing_g {
+                                .Pair { key, items: gitems } => {
+                                    let gi_vec: Vec<TemplateValue> = move gitems
+                                    gi_vec.push(clone_value(items[i]))
+                                    groups[gi] = .Pair { key: move key, items: move gi_vec }
+                                }
+                                other => {
+                                    groups[gi] = move other
+                                }
+                            }
+                        }
+                        .None => {
+                            let new_items: Vec<TemplateValue> = []
+                            new_items.push(clone_value(items[i]))
+                            groups.push(.Pair { key: gkey, items: move new_items })
+                        }
+                    }
+                }
+                sort_pair_groups(mut groups)
+                .List { items: move groups }
+            }
+            _ => .List { items: [] }
+        }
+    } else if fname == "date" {
+        let fmt: str = match find_filter_arg(tpl, arg_start, arg_len, "format", 0) {
+            .Some(fe) => value_to_str(eval_expr(tpl, ctx, locals, fe, mut tmp)?, mut tmp)?
+            .None => "%Y-%m-%d"
+        }
+        let secs: i64 = match val {
+            .Int { v } => v
+            _ => fail TemplateError { message: "filter 'date' requires an integer Unix timestamp" }
+        }
+        tmp.clear()
+        push_utc_date_fmt_into(secs, fmt, mut tmp)
+        let formatted: str = try {
+            tmp.to_str()?
+        } catch {
+            std.Malformed { .. } => fail TemplateError { message: "formatted date produced invalid UTF-8" }
+        }
+        .Str { v: formatted }
+    } else if fname == "truncate" {
+        let s: str = value_to_str(val, mut tmp)?
+        let max_len: u64 = match find_filter_arg(tpl, arg_start, arg_len, "length", 0) {
+            .Some(le) => match eval_expr(tpl, ctx, locals, le, mut tmp)? {
+                .Int { v } => if v < 0 { 0 } else { v.to_u64() }
+                _ => 255
+            }
+            .None => 255
+        }
+        let end_s: str = match find_filter_arg(tpl, arg_start, arg_len, "end", 1) {
+            .Some(ee) => value_to_str(eval_expr(tpl, ctx, locals, ee, mut tmp)?, mut tmp)?
+            .None => "…"
+        }
+        if std.text.char_count(s) <= max_len {
+            .Str { v: s }
+        } else {
+            let cut: u64 = std.text.floor_char_boundary(s, max_len)
+            let prefix: view str = s[0..cut]
+            .Str { v: "${prefix}${end_s}" }
+        }
+    } else {
+        fail TemplateError { message: "unknown template filter '${fname}'" }
+    }
+}
+
+priv fn push_trimmed_lines_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    let n: u64 = raw.len()
+    while i < n {
+        let line_end: u64 = i
+        while line_end < n && raw[line_end] != '\n' {
+            line_end += 1
+        }
+        let cr_end: u64 = if line_end > i && raw[line_end - 1] == '\r' {
+            line_end - 1
+        } else {
+            line_end
+        }
+        let lo: u64 = i
+        while lo < cr_end && (raw[lo] == ' ' || raw[lo] == '\t') {
+            lo += 1
+        }
+        let hi: u64 = cr_end
+        while hi > lo && (raw[hi - 1] == ' ' || raw[hi - 1] == '\t') {
+            hi -= 1
+        }
+        if hi > lo {
+            out.push_bytes(raw[lo..hi])
+        }
+        if line_end < n {
+            if cr_end < line_end {
+                out.push_byte('\r')
+            }
+            out.push_byte('\n')
+            i = line_end + 1
+        } else {
+            break
+        }
+    }
+}
+
+/// Renders a precompiled `Template` into reusable `out` using reusable `scratch`.
+/// Zero-allocation on fast variable/text/if paths when `out` and `scratch` are pre-sized.
+pub fn render_into(
+    tpl: Template
+    ctx: TemplateContext
+    mut out: std.bytes.Bytes
+    mut scratch: TemplateScratch
+) -> () fails { TemplateError } {
+    scratch.clear()
+    let capture_stack: Vec<std.bytes.Bytes> = []
+    let writing_capture: bool = false
+
+    // Push root sequence using sentinel if root_nodes is contiguous (always true after compile).
+    if !tpl.root_nodes.is_empty() {
+        let r0: u32 = tpl.root_nodes[0]
+        let rend: u32 = r0 + tpl.root_nodes.len().to_u32()
+        scratch.frames.push(EvalFrame {
+            kind: FRAME_SEQ
+            start: r0
+            end: rend
+            pos: r0
+            scope_mark: 0
+            iter_items: []
+            iter_idx: 0
+            key_name: NO_NODE
+            val_name: NO_NODE
+            set_name: NO_NODE
+        })
+    }
+
+    while !scratch.frames.is_empty() {
+        let top_idx: u64 = scratch.frames.len() - 1
+        let fkind: u8 = scratch.frames[top_idx].kind
+        if fkind == FRAME_SET {
+            let set_name_idx: u32 = scratch.frames[top_idx].set_name
+            let mark: u64 = scratch.frames[top_idx].scope_mark.to_u64()
+            match (try scratch.frames.pop()) {
+                .Ok(_) => ()
+                .Err(NotFound) => break
+            }
+            while scratch.locals.len() > mark {
+                match (try scratch.locals.pop()) {
+                    .Ok(_) => ()
+                    .Err(NotFound) => break
+                }
+            }
+            let captured_buf: std.bytes.Bytes = try {
+                capture_stack.pop()?
+            } catch {
+                NotFound => std.bytes.Bytes.new()
+            }
+            writing_capture = !capture_stack.is_empty()
+            let captured_str: str = try {
+                captured_buf.to_str()?
+            } catch {
+                std.Malformed { .. } => fail TemplateError { message: "captured set block produced invalid UTF-8" }
+            }
+            let name: str = tpl.strings[set_name_idx.to_u64()].clone()
+            scratch.locals.push(TemplateField { key: name, value: .Str { v: captured_str } })
+            continue
+        }
+        if fkind == FRAME_FOR {
+            let next_i: u64 = scratch.frames[top_idx].iter_idx
+            let total: u64 = scratch.frames[top_idx].iter_items.len()
+            let mark: u64 = scratch.frames[top_idx].scope_mark.to_u64()
+            while scratch.locals.len() > mark {
+                match (try scratch.locals.pop()) {
+                    .Ok(_) => ()
+                    .Err(NotFound) => break
+                }
+            }
+            if next_i >= total {
+                match (try scratch.frames.pop()) {
+                    .Ok(_) => ()
+                    .Err(NotFound) => break
+                }
+                continue
+            }
+            let b_start: u32 = scratch.frames[top_idx].start
+            let b_end: u32 = scratch.frames[top_idx].end
+            let key_idx: u32 = scratch.frames[top_idx].key_name
+            let val_idx: u32 = scratch.frames[top_idx].val_name
+            scratch.frames[top_idx].iter_idx = next_i + 1
+
+            let item_clone: TemplateValue = clone_value(scratch.frames[top_idx].iter_items[next_i])
+            if key_idx != NO_NODE {
+                let kname: str = tpl.strings[key_idx.to_u64()].clone()
+                let vname: str = tpl.strings[val_idx.to_u64()].clone()
+                match move item_clone {
+                    .Pair { key, items } => {
+                        scratch.locals.push(TemplateField { key: kname, value: .Str { v: key } })
+                        scratch.locals.push(TemplateField { key: vname, value: .List { items: move items } })
+                    }
+                    other => {
+                        scratch.locals.push(TemplateField { key: kname, value: .Int { v: next_i.to_i64() } })
+                        scratch.locals.push(TemplateField { key: vname, value: move other })
+                    }
+                }
+            } else {
+                let vname: str = tpl.strings[val_idx.to_u64()].clone()
+                scratch.locals.push(TemplateField { key: vname, value: move item_clone })
+            }
+            // Push `loop` helper object
+            let loop_obj: TemplateValue = .Object { fields: [] }
+            loop_obj.object_set("index", .Int { v: (next_i + 1).to_i64() })
+            loop_obj.object_set("index0", .Int { v: next_i.to_i64() })
+            loop_obj.object_set("first", .Bool { v: next_i == 0 })
+            loop_obj.object_set("last", .Bool { v: next_i + 1 == total })
+            scratch.locals.push(TemplateField { key: "loop", value: move loop_obj })
+
+            if b_end > b_start {
+                scratch.frames.push(EvalFrame {
+                    kind: FRAME_SEQ
+                    start: b_start
+                    end: b_end
+                    pos: b_start
+                    scope_mark: scratch.locals.len().to_u32()
+                    iter_items: []
+                    iter_idx: 0
+                    key_name: NO_NODE
+                    val_name: NO_NODE
+                    set_name: NO_NODE
+                })
+            }
+            continue
+        }
+
+        // FRAME_SEQ
+        let cur_pos: u32 = scratch.frames[top_idx].pos
+        let cur_end: u32 = scratch.frames[top_idx].end
+        if cur_pos >= cur_end {
+            match (try scratch.frames.pop()) {
+                .Ok(_) => ()
+                .Err(NotFound) => break
+            }
+            continue
+        }
+        scratch.frames[top_idx].pos = cur_pos + 1
+
+        match tpl.nodes[cur_pos.to_u64()] {
+            .Text { str_idx } => {
+                if writing_capture {
+                    let ctop: u64 = capture_stack.len() - 1
+                    capture_stack[ctop].push_str(tpl.strings[str_idx.to_u64()])
+                } else if tpl.trim_lines {
+                    scratch.raw_buf.push_str(tpl.strings[str_idx.to_u64()])
+                } else {
+                    out.push_str(tpl.strings[str_idx.to_u64()])
+                }
+            }
+            .Output { expr_idx } => {
+                if writing_capture {
+                    let ctop: u64 = capture_stack.len() - 1
+                    let _ = eval_expr_into_fast(tpl, ctx, scratch.locals.view_of(), expr_idx, mut capture_stack[ctop], mut scratch.tmp_bytes)?
+                } else if tpl.trim_lines {
+                    let _ = eval_expr_into_fast(tpl, ctx, scratch.locals.view_of(), expr_idx, mut scratch.raw_buf, mut scratch.tmp_bytes)?
+                } else {
+                    let _ = eval_expr_into_fast(tpl, ctx, scratch.locals.view_of(), expr_idx, mut out, mut scratch.tmp_bytes)?
+                }
+            }
+            .If { cond_idx, then_start, then_len, else_start, else_len } => {
+                let cond_ok: bool = eval_expr_truthy(tpl, ctx, scratch.locals.view_of(), cond_idx, mut scratch.tmp_bytes)?
+                let b_start: u32 = if cond_ok { then_start } else { else_start }
+                let b_len: u32 = if cond_ok { then_len } else { else_len }
+                if b_len > 0 {
+                    scratch.frames.push(EvalFrame {
+                        kind: FRAME_SEQ
+                        start: b_start
+                        end: b_start + b_len
+                        pos: b_start
+                        scope_mark: scratch.locals.len().to_u32()
+                        iter_items: []
+                        iter_idx: 0
+                        key_name: NO_NODE
+                        val_name: NO_NODE
+                        set_name: NO_NODE
+                    })
+                }
+            }
+            .For { key_idx, val_idx, iter_idx, body_start, body_len } => {
+                let iter_val: TemplateValue = eval_expr(tpl, ctx, scratch.locals.view_of(), iter_idx, mut scratch.tmp_bytes)?
+                let items: Vec<TemplateValue> = match move iter_val {
+                    .List { items: xs } => move xs
+                    .Object { fields } => {
+                        let pairs: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(fields.len())
+                        for i in 0..fields.len() {
+                            let v_list: Vec<TemplateValue> = []
+                            v_list.push(clone_value(fields[i].value))
+                            pairs.push(.Pair { key: fields[i].key.clone(), items: move v_list })
+                        }
+                        move pairs
+                    }
+                    _ => []
+                }
+                if !items.is_empty() && body_len > 0 {
+                    scratch.frames.push(EvalFrame {
+                        kind: FRAME_FOR
+                        start: body_start
+                        end: body_start + body_len
+                        pos: body_start
+                        scope_mark: scratch.locals.len().to_u32()
+                        iter_items: move items
+                        iter_idx: 0
+                        key_name: key_idx
+                        val_name: val_idx
+                        set_name: NO_NODE
+                    })
+                }
+            }
+            .SetExpr { name_idx, expr_idx } => {
+                let val: TemplateValue = eval_expr(tpl, ctx, scratch.locals.view_of(), expr_idx, mut scratch.tmp_bytes)?
+                let name: str = tpl.strings[name_idx.to_u64()].clone()
+                scratch.locals.push(TemplateField { key: name, value: move val })
+            }
+            .SetBlock { name_idx, body_start, body_len } => {
+                capture_stack.push(std.bytes.Bytes.with_capacity(64))
+                writing_capture = true
+                scratch.frames.push(EvalFrame {
+                    kind: FRAME_SET
+                    start: 0
+                    end: 0
+                    pos: 0
+                    scope_mark: scratch.locals.len().to_u32()
+                    iter_items: []
+                    iter_idx: 0
+                    key_name: NO_NODE
+                    val_name: NO_NODE
+                    set_name: name_idx
+                })
+                if body_len > 0 {
+                    scratch.frames.push(EvalFrame {
+                        kind: FRAME_SEQ
+                        start: body_start
+                        end: body_start + body_len
+                        pos: body_start
+                        scope_mark: scratch.locals.len().to_u32()
+                        iter_items: []
+                        iter_idx: 0
+                        key_name: NO_NODE
+                        val_name: NO_NODE
+                        set_name: NO_NODE
+                    })
+                }
+            }
+        }
+    }
+
+    if tpl.trim_lines {
+        push_trimmed_lines_into(scratch.raw_buf.view_of(), mut out)
+    }
+}
+
+/// Compiles and renders a template string using `ctx`.
+pub fn render_template(template_src: str, ctx: TemplateContext) -> str fails { TemplateError } {
+    let tpl: Template = Template.compile(template_src, false)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(template_src.len() + 64)
+    let sc: TemplateScratch = TemplateScratch.new()
+    render_into(tpl, ctx, mut out, mut sc)?
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail TemplateError { message: "rendered template produced invalid UTF-8" }
+    }
+}
+
+/// Compiles and renders a template string with optional per-line whitespace trimming (git-cliff style).
+pub fn render_template_trimmed(template_src: str, ctx: TemplateContext, trim_lines: bool) -> str fails { TemplateError } {
+    let tpl: Template = Template.compile(template_src, trim_lines)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(template_src.len() + 64)
+    let sc: TemplateScratch = TemplateScratch.new()
+    render_into(tpl, ctx, mut out, mut sc)?
+    try {
+        out.to_str()?
+    } catch {
+        std.Malformed { .. } => fail TemplateError { message: "rendered template produced invalid UTF-8" }
+    }
+}
+
+// --- Release-plz Template Helpers (matching tera.rs) ---
+
+pub const PACKAGE_VAR: str = "package"
+pub const VERSION_VAR: str = "version"
+pub const CHANGELOG_VAR: str = "changelog"
+pub const REMOTE_VAR: str = "remote"
+pub const RELEASES_VAR: str = "releases"
+
+pub fn tera_var(var_name: str) -> str {
+    "{{ ${var_name} }}"
+}
+
+pub fn default_tag_name(is_multi_package: bool, package_name: str, version: str) -> str {
+    if is_multi_package {
+        "${package_name}-v${version}"
+    } else {
+        "v${version}"
+    }
+}
+
+pub fn default_tag_name_template(is_multi_package: bool) -> str {
+    default_tag_name(is_multi_package, tera_var(PACKAGE_VAR), tera_var(VERSION_VAR))
+}
+
+pub fn tera_context(package_name: str, version: str) -> TemplateContext {
+    let ctx: TemplateContext = TemplateContext.with_capacity(4)
+    ctx.insert_str(PACKAGE_VAR, package_name)
+    ctx.insert_str(VERSION_VAR, version)
+    ctx
+}
+
+pub fn release_body_from_template(
+    package_name: str
+    version: str
+    changelog_text: str
+    remote: Remote
+    body_template: Option<str>
+) -> str fails { TemplateError } {
+    let .Some(tpl_src) = body_template else {
+        return changelog_text.clone()
+    }
+    let ctx: TemplateContext = tera_context(package_name, version)
+    ctx.insert_str(CHANGELOG_VAR, changelog_text)
+    ctx.insert(REMOTE_VAR, remote_to_template_value(remote))
+    render_template(tpl_src, ctx)?
+}

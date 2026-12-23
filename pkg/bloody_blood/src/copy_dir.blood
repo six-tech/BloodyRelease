@@ -1,0 +1,343 @@
+// .gitignore-aware workspace copy helper over service Fs.
+namespace bloody_blood
+
+@derive(Eq, Show)
+pub struct GitIgnoreRule {
+    pub base_dir: str
+    pub pattern: str
+    pub negated: bool
+    pub dir_only: bool
+    pub anchored: bool
+}
+
+pub struct GitIgnoreRules {
+    pub rules: Vec<GitIgnoreRule>
+}
+
+pub fn GitIgnoreRules.new() -> GitIgnoreRules {
+    GitIgnoreRules { rules: [] }
+}
+
+priv fn trim_cr(line: str) -> str {
+    if line.ends_with("\r") {
+        let v: view str = line[0..line.len() - 1]
+        v.to_owned()
+    } else {
+        line.clone()
+    }
+}
+
+pub fn GitIgnoreRules.add_file(mut gi: GitIgnoreRules, base_dir: str, content: str) {
+    let lines: Vec<str> = content.split("\n")
+    let norm_base: str = norm_rel_path(base_dir)
+    for i in 0..lines.len() {
+        let raw_line: str = trim_cr(lines[i])
+        if raw_line.is_empty() || raw_line.starts_with("#") {
+            continue
+        }
+        let negated: bool = raw_line.starts_with("!")
+        let body0: str = if negated {
+            let v: view str = raw_line[1..raw_line.len()]
+            v.to_owned()
+        } else {
+            raw_line
+        }
+        if body0.is_empty() {
+            continue
+        }
+        let dir_only: bool = body0.ends_with("/")
+        let body1: str = if dir_only {
+            let v: view str = body0[0..body0.len() - 1]
+            v.to_owned()
+        } else {
+            body0
+        }
+        let anchored: bool = body1.starts_with("/") || body1.contains("/")
+        let pat: str = if body1.starts_with("/") {
+            let v: view str = body1[1..body1.len()]
+            v.to_owned()
+        } else {
+            body1
+        }
+        if !pat.is_empty() {
+            gi.rules.push(GitIgnoreRule {
+                base_dir: norm_base.clone()
+                pattern: pat
+                negated: negated
+                dir_only: dir_only
+                anchored: anchored
+            })
+        }
+    }
+}
+
+priv fn glob_match_bytes(pat: [u8], text: [u8], pi_start: u64, ti_start: u64) -> bool {
+    let pn: u64 = pat.len()
+    let tn: u64 = text.len()
+    let (ok, _): (bool, u64) = loop (pi: u64 = pi_start, ti: u64 = ti_start, star_p: Option<u64> = .None, star_t: u64 = 0) {
+        if pi < pn && pat[pi] == '*' {
+            // Double-star matches across '/'.
+            if pi + 1 < pn && pat[pi + 1] == '*' {
+                let next_p: u64 = if pi + 2 < pn && pat[pi + 2] == '/' { pi + 3 } else { pi + 2 }
+                // Try matching zero or more chars including '/'.
+                let matched: bool = loop (k: u64 = ti) {
+                    if glob_match_bytes(pat, text, next_p, k) {
+                        break true
+                    }
+                    if k >= tn {
+                        break false
+                    }
+                    continue(k + 1)
+                }
+                break (matched, ti)
+            }
+            continue(pi + 1, ti, .Some(pi + 1), ti)
+        }
+        if pi < pn && ti < tn && (pat[pi] == '?' && text[ti] != '/' || pat[pi] == text[ti]) {
+            continue(pi + 1, ti + 1, star_p, star_t)
+        }
+        if ti < tn {
+            match star_p {
+                .Some(sp) => {
+                    if text[star_t] == '/' {
+                        break (false, ti)
+                    }
+                    continue(sp, star_t + 1, .Some(sp), star_t + 1)
+                }
+                .None => break (false, ti)
+            }
+        }
+        if pi == pn {
+            break (true, ti)
+        }
+        break (false, ti)
+    }
+    ok
+}
+
+priv fn rule_matches_rel(rule: view GitIgnoreRule, rel_path: str, is_entry_dir: bool) -> bool {
+    if rule.dir_only && !is_entry_dir {
+        return false
+    }
+    let rel_norm: str = norm_rel_path(rel_path)
+    let scoped_opt: Option<str> = if rule.base_dir == "." || rule.base_dir.is_empty() {
+        .Some(rel_norm)
+    } else if rel_norm.starts_with("${rule.base_dir}/") {
+        let v: view str = rel_norm[rule.base_dir.len() + 1..rel_norm.len()]
+        .Some(v.to_owned())
+    } else {
+        .None
+    }
+    let .Some(scoped) = scoped_opt else { return false }
+    if rule.anchored {
+        glob_match_bytes(rule.pattern, scoped, 0, 0)
+    } else {
+        let base_name: str = path_file_name(scoped)
+        glob_match_bytes(rule.pattern, base_name, 0, 0)
+    }
+}
+
+pub fn GitIgnoreRules.is_ignored(gi: GitIgnoreRules, rel_path: str, is_entry_dir: bool) -> bool {
+    let ignored: bool = false
+    for i in 0..gi.rules.len() {
+        if rule_matches_rel(gi.rules[i], rel_path, is_entry_dir) {
+            ignored = !gi.rules[i].negated
+        }
+    }
+    ignored
+}
+
+priv fn copy_single_file_tolerate_missing(
+    src_file: str
+    dst_file: str
+    overwrite: bool
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    if !overwrite && bloody_core.Fs.exists(dst_file) {
+        return
+    }
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(bloody_core.Fs.read_bytes(src_file)?)
+    } catch {
+        bloody_core.FsError.NotFound { .. } => .None
+        err => fail .Io { message: "failed to read '${src_file}': $err" }
+    }
+    let .Some(data) = bytes_opt else { return }
+    let parent: str = manifest_dir(dst_file)
+    if parent != "." && !parent.is_empty() {
+        bloody_core.Fs.make_dir_all(parent) catch {
+            err => fail .Io { message: "failed to create dir '${parent}': $err" }
+        }
+    }
+    bloody_core.Fs.write_bytes(dst_file, data.view_of()) catch {
+        err => fail .Io { message: "failed to write '${dst_file}': $err" }
+    }
+}
+
+priv fn copy_git_metadata_dir(src_path: str, dst_path: str) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    if !bloody_core.Fs.exists(src_path) {
+        return
+    }
+    if !bloody_core.Fs.is_dir(src_path) {
+        // Worktree .git pointer file: copy verbatim without ignore filtering.
+        copy_single_file_tolerate_missing(src_path, dst_path, true)?
+        return
+    }
+    bloody_core.Fs.make_dir_all(dst_path) catch {
+        err => fail .Io { message: "failed to create '${dst_path}': $err" }
+    }
+    let entries: Vec<str> = bloody_core.Fs.list_dir(src_path) catch {
+        err => fail .Io { message: "failed to list '${src_path}': $err" }
+    }
+    sort_strings_lex(mut entries)
+    for i in 0..entries.len() {
+        let name: str = entries[i].clone()
+        let child_src: str = join_norm_path(src_path, name)
+        let child_dst: str = join_norm_path(dst_path, name)
+        if bloody_core.Fs.is_dir(child_src) {
+            copy_git_metadata_dir(child_src, child_dst)?
+        } else {
+            // Preserve existing .git/objects entries without mutating originals.
+            let is_object: bool = child_src.contains("/.git/objects/") || child_src.starts_with(".git/objects/")
+            copy_single_file_tolerate_missing(child_src, child_dst, !is_object)?
+        }
+    }
+}
+
+priv fn copy_tree_filtered(
+    root_from: str
+    root_to: str
+    rel_dir: str
+    rules: GitIgnoreRules
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let cur_src: str = if rel_dir == "." { root_from.clone() } else { join_norm_path(root_from, rel_dir) }
+    let cur_dst: str = if rel_dir == "." { root_to.clone() } else { join_norm_path(root_to, rel_dir) }
+    bloody_core.Fs.make_dir_all(cur_dst) catch {
+        err => fail .Io { message: "failed to create '${cur_dst}': $err" }
+    }
+    let local_rules: GitIgnoreRules = GitIgnoreRules { rules: rules.rules.clone() }
+    let gi_path: str = join_norm_path(cur_src, ".gitignore")
+    if bloody_core.Fs.exists(gi_path) && !bloody_core.Fs.is_dir(gi_path) {
+        let gi_opt: Option<str> = try {
+            .Some(bloody_core.Fs.read_text(gi_path)?)
+        } catch {
+            bloody_core.FsError.NotFound { .. } => .None
+            err => fail .Io { message: "failed to read '${gi_path}': $err" }
+        }
+        match gi_opt {
+            .Some(text) => local_rules.add_file(rel_dir, text)
+            .None => ()
+        }
+    }
+    let entries: Vec<str> = bloody_core.Fs.list_dir(cur_src) catch {
+        bloody_core.FsError.NotFound { .. } => return
+        err => fail .Io { message: "failed to list '${cur_src}': $err" }
+    }
+    sort_strings_lex(mut entries)
+    for i in 0..entries.len() {
+        let name: str = entries[i].clone()
+        if rel_dir == "." && name == ".git" {
+            continue
+        }
+        let child_rel: str = if rel_dir == "." { name.clone() } else { join_norm_path(rel_dir, name) }
+        let child_src: str = join_norm_path(cur_src, name)
+        let child_dst: str = join_norm_path(cur_dst, name)
+        if bloody_core.Fs.is_dir(child_src) {
+            if local_rules.is_ignored(child_rel, true) {
+                continue
+            }
+            copy_tree_filtered(root_from, root_to, child_rel, local_rules)?
+        } else {
+            if local_rules.is_ignored(child_rel, false) {
+                continue
+            }
+            copy_single_file_tolerate_missing(child_src, child_dst, true)?
+        }
+    }
+}
+
+priv fn remove_stale_tracked_conflict(dst_path: str, src_is_dir: bool) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    if !bloody_core.Fs.exists(dst_path) {
+        return
+    }
+    let dst_is_dir: bool = bloody_core.Fs.is_dir(dst_path)
+    if dst_is_dir && !src_is_dir {
+        bloody_core.Fs.remove_dir_all(dst_path) catch {
+            err => fail .Io { message: "failed to replace dir '${dst_path}': $err" }
+        }
+    } else if !dst_is_dir && src_is_dir {
+        bloody_core.Fs.remove_file(dst_path) catch {
+            err => fail .Io { message: "failed to replace file '${dst_path}': $err" }
+        }
+    }
+}
+
+priv fn copy_tracked_overlay(
+    root_from: str
+    root_to: str
+    tracked_files: [str]
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    for i in 0..tracked_files.len() {
+        let rel: str = tracked_files[i].clone()
+        let src_path: str = join_norm_path(root_from, rel)
+        let dst_path: str = join_norm_path(root_to, rel)
+        if !bloody_core.Fs.exists(src_path) {
+            // Preserve tracked deletion (including file replaced by directory).
+            if bloody_core.Fs.exists(dst_path) && !bloody_core.Fs.is_dir(dst_path) {
+                bloody_core.Fs.remove_file(dst_path) catch {
+                    err => fail .Io { message: "failed to remove deleted tracked file '${dst_path}': $err" }
+                }
+            }
+            continue
+        }
+        if bloody_core.Fs.is_dir(src_path) {
+            // Ignored tracked file replaced by directory preserves deletion of the file.
+            if bloody_core.Fs.exists(dst_path) && !bloody_core.Fs.is_dir(dst_path) {
+                bloody_core.Fs.remove_file(dst_path) catch {
+                    err => fail .Io { message: "failed to remove replaced tracked file '${dst_path}': $err" }
+                }
+            }
+            continue
+        }
+        remove_stale_tracked_conflict(dst_path, false)?
+        copy_single_file_tolerate_missing(src_path, dst_path, true)?
+    }
+}
+
+/// Copies `from` directly into `dest`, honoring nested `.gitignore` while always copying `.git`
+/// and any explicitly tracked paths (even if ignored). Preserves existing destination files only
+/// for `.git/objects/` so originals are never altered.
+pub fn copy_dir_into(
+    from: str
+    dest: str
+    tracked_files: [str]
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let norm_from: str = norm_rel_path(from)
+    let norm_dest: str = norm_rel_path(dest)
+    if !bloody_core.Fs.is_dir(norm_from) {
+        fail .Io { message: "not a directory: '${norm_from}'" }
+    }
+    let rules: GitIgnoreRules = GitIgnoreRules.new()
+    copy_tree_filtered(norm_from, norm_dest, ".", rules)?
+    let git_src: str = join_norm_path(norm_from, ".git")
+    let git_dst: str = join_norm_path(norm_dest, ".git")
+    copy_git_metadata_dir(git_src, git_dst)?
+    copy_tracked_overlay(norm_from, norm_dest, tracked_files)?
+}
+
+/// Copies `from` into `to/<basename(from)>` using service Fs.
+pub fn copy_dir(from: str, to: str) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let empty_tracked: Vec<str> = []
+    copy_dir_with_tracked(from, to, empty_tracked.view_of())?
+}
+
+/// Copies `from` into `to/<basename(from)>` while also copying ignored tracked files verbatim.
+pub fn copy_dir_with_tracked(
+    from: str
+    to: str
+    tracked_files: [str]
+) needs { bloody_core.Fs } fails { bloody_core.BackendError } {
+    let norm_from: str = norm_rel_path(from)
+    let name: str = path_file_name(norm_from)
+    let dest: str = join_norm_path(to, name)
+    copy_dir_into(norm_from, dest, tracked_files)?
+}

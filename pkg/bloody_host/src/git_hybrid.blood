@@ -1,0 +1,531 @@
+// Hybrid Git adapter: pure zero-subprocess pkg/git + pkg/walk local reads with git_cmd fallback & writes.
+namespace bloody_host
+
+priv fn is_shallow_repo(r: git.Repo) -> bool needs { std.sys.Fs } {
+    let shallow_path: str = std.path.join_in(std.path.host_flavor(), r.common_dir, "shallow")
+    std.sys.Fs.exists(shallow_path) catch {
+        std.sys.IoError { .. } => true
+    }
+}
+
+priv fn strip_trailing_sep(p: str) -> str {
+    let end: u64 = p.len()
+    while end > 1 && (p.byte(end - 1) == '/' || p.byte(end - 1) == '\\') {
+        end -= 1
+    }
+    if end == p.len() { p.clone() } else { p[0..end].clone() }
+}
+
+
+priv fn try_repo_root(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(path)?
+        if r.bare || r.root.is_empty() {
+            .None
+        } else {
+            .Some(strip_trailing_sep(r.root))
+        }
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_current_branch(repo: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        .Some(git.refs.head_branch(r)?)
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_is_clean(repo: str) -> Option<bool> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        if r.bare {
+            return .None
+        }
+        let entries: Vec<git.status.Entry> = git.status.status(r, git.status.Options.default())?
+        let clean: bool = for i in 0..entries.len() {
+            let e: view git.status.Entry = entries[i]
+            let is_staged_typechange: bool = (e.index is .TypeChanged) && (e.worktree is .Unchanged)
+            if is_staged_typechange {
+                continue
+            }
+            if !(e.conflict is .None) || !(e.index is .Unchanged) || (!(e.worktree is .Unchanged) && !(e.worktree is .Ignored)) {
+                break false
+            }
+        } else {
+            true
+        }
+        .Some(clean)
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_head_commit(repo: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        if git.refs.resolve_head(r)? is .Some(oid) {
+            .Some(oid.to_hex())
+        } else {
+            .None
+        }
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_list_tags(repo: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        let refs: Vec<git.refs.Ref> = git.refs.list_tags(r)?
+        let prefix: str = "refs/tags/"
+        let tags: Vec<str> = Vec.with_capacity(refs.len())
+        for i in 0..refs.len() {
+            let name: str = refs[i].name
+            if name.starts_with(prefix) {
+                tags.push(name[prefix.len()..name.len()].clone())
+            } else {
+                tags.push(name.clone())
+            }
+        }
+        .Some(tags)
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_tag_commit(repo: str, tag: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        let store: git.object.Store = git.object.Store.open(r)?
+        let ref_name: str = "refs/tags/${tag}"
+        let oid_res: Result<git.Oid, git.Error> = try {
+            .Ok(git.refs.resolve_ref(r, ref_name)?)
+        } catch {
+            git.Error.RefNotFound { .. } => return .Some(.None)
+            std.sys.IoError { .. } => return .None
+            e => .Err(e)
+        }
+        match oid_res {
+            .Ok(oid) => {
+                let (commit_oid, _): (git.Oid, git.object.Commit) = store.peel_to_commit(oid)?
+                .Some(.Some(commit_oid.to_hex()))
+            }
+            .Err(err) => {
+                let _ = err
+                .None
+            }
+        }
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<Option<str>> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        let store: git.object.Store = git.object.Store.open(r)?
+        let base_oid: git.Oid = git.rev.rev_parse(r, mut store, git_ref)?
+        let tree_oid: git.Oid = store.peel_to_tree(base_oid)?
+        let entry_res: Result<git.object.TreeEntry, git.Error> = try {
+            .Ok(store.read_tree_path(tree_oid, rel_path)?)
+        } catch {
+            git.Error.ObjectNotFound { .. } => return .Some(.None)
+            git.Error.PathNotFound { .. } => return .Some(.None)
+            git.Error.BadRevSpec { .. } => return .Some(.None)
+            std.sys.IoError { .. } => return .None
+            e => .Err(e)
+        }
+        match entry_res {
+            .Ok(ent) => {
+                if !ent.is_file() {
+                    return .Some(.None)
+                }
+                let raw: Vec<u8> = store.read_blob(ent.oid)?
+                let text: str = std.text.from_utf8(raw) catch {
+                    std.Malformed { .. } => return .None
+                }
+                .Some(.Some(text))
+            }
+            .Err(err) => {
+                let _ = err
+                .None
+            }
+        }
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_changed_files_between(repo: str, range: DiffRange) -> Option<Vec<str>> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        if is_shallow_repo(r) {
+            return .None
+        }
+        let store: git.object.Store = git.object.Store.open(r)?
+        let base_oid: git.Oid = git.rev.rev_parse(r, mut store, range.base_ref)?
+        let head_oid: git.Oid = git.rev.rev_parse(r, mut store, range.head_ref)?
+        let base_tree: git.Oid = store.peel_to_tree(base_oid)?
+        let head_tree: git.Oid = store.peel_to_tree(head_oid)?
+        let diffs: Vec<git.diff.FileDiff> = git.diff.diff_trees(
+            mut store,
+            .Some(base_tree),
+            .Some(head_tree),
+            git.diff.TreeDiffOptions { prefix: range.prefix.clone() },
+        )?
+        let paths: Vec<str> = Vec.with_capacity(diffs.len())
+        for i in 0..diffs.len() {
+            paths.push(diffs[i].path.clone())
+        }
+        .Some(paths)
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn try_commits_range_no_paths(
+    repo: str,
+    from_ref: Option<str>,
+    to_ref: str,
+    max_count: u64,
+) -> Option<Vec<bloody_core.RawCommit>> needs { std.sys.Fs } {
+    try {
+        let r: git.Repo = git.open(repo)?
+        if is_shallow_repo(r) {
+            return .None
+        }
+        let store: git.object.Store = git.object.Store.open(r)?
+        let to_oid: git.Oid = git.rev.rev_parse(r, mut store, to_ref)?
+        let w: git.rev.Walk = git.rev.Walk.new(git.rev.WalkOptions {
+            order: .CommitDate
+            first_parent: false
+            max_count: max_count
+            max_visited: git.rev.DEFAULT_MAX_VISITED
+        })
+        w.push(to_oid)
+        if from_ref is .Some(fr) {
+            if !fr.is_empty() {
+                let from_oid: git.Oid = git.rev.rev_parse(r, mut store, fr)?
+                w.hide(from_oid)
+            }
+        }
+        let entries: Vec<git.rev.Entry> = w.walk(mut store)?
+        let out: Vec<bloody_core.RawCommit> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            let e: view git.rev.Entry = entries[i]
+            let parents: Vec<str> = Vec.with_capacity(e.commit.parents.len())
+            for p in 0..e.commit.parents.len() {
+                parents.push(e.commit.parents[p].to_hex())
+            }
+            out.push(bloody_core.RawCommit {
+                id: e.oid.to_hex()
+                message: e.commit.message.trim()
+                author_name: e.commit.author.name.clone()
+                author_email: e.commit.author.email.clone()
+                timestamp_secs: e.commit.author.timestamp
+                committer_name: e.commit.committer.name.clone()
+                committer_email: e.commit.committer.email.clone()
+                parent_ids: parents
+            })
+        }
+        .Some(out)
+    } catch {
+        git.Error.NotARepo => .None
+        git.Error.BadGitFile => .None
+        git.Error.InvalidOid => .None
+        git.Error.ObjectNotFound => .None
+        git.Error.AmbiguousPrefix => .None
+        git.Error.BadObject { .. } => .None
+        git.Error.BadPack { .. } => .None
+        git.Error.BadPackIndex { .. } => .None
+        git.Error.BadDelta { .. } => .None
+        git.Error.DeltaDepthExceeded => .None
+        git.Error.DeltaCycle => .None
+        git.Error.ObjectTooLarge { .. } => .None
+        git.Error.ChecksumMismatch => .None
+        git.Error.DecompressFailed => .None
+        git.Error.RefNotFound => .None
+        git.Error.BadRef => .None
+        git.Error.RefLoop => .None
+        git.Error.BadRevSpec => .None
+        git.Error.PathNotFound => .None
+        git.Error.UnsupportedFormat => .None
+        git.Error.Index { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Lists non-ignored files beneath `dir` using `pkg/walk` (`walk.Walk`) respecting `.gitignore`.
+pub fn list_unignored_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let opts: walk.Options = walk.Options.new([dir.clone()])
+    let w: walk.Walk = walk.Walk.new(opts)
+    let files: Vec<str> = []
+    loop {
+        if w.next() is .Some(entry) {
+            if entry.kind is .File {
+                files.push(entry.rel.clone())
+            }
+            continue
+        }
+        break
+    }
+    files
+}
+
+pub layer Git.Hybrid: bloody_core.Git needs { bloody_core.Process, std.sys.Fs } {
+    fn repo_root(path: str) -> str fails { bloody_core.GitError } {
+        if try_repo_root(path) is .Some(root) { root } else { cmd_repo_root(path)? }
+    }
+
+    fn current_branch(repo: str) -> Option<str> fails { bloody_core.GitError } {
+        if try_current_branch(repo) is .Some(branch) { branch } else { cmd_current_branch(repo)? }
+    }
+
+    fn is_clean(repo: str) -> bool fails { bloody_core.GitError } {
+        if try_is_clean(repo) is .Some(clean) { clean } else { cmd_is_clean(repo)? }
+    }
+
+    fn head_commit(repo: str) -> str fails { bloody_core.GitError } {
+        if try_head_commit(repo) is .Some(sha) { sha } else { cmd_head_commit(repo)? }
+    }
+
+    fn remote_url(repo: str, remote: str) -> str fails { bloody_core.GitError } {
+        cmd_remote_url(repo, remote)?
+    }
+
+    fn list_tags(repo: str) -> Vec<str> fails { bloody_core.GitError } {
+        if try_list_tags(repo) is .Some(tags) { tags } else { cmd_list_tags(repo)? }
+    }
+
+    fn tag_commit(repo: str, tag: str) -> Option<str> fails { bloody_core.GitError } {
+        if try_tag_commit(repo, tag) is .Some(res) { res } else { cmd_tag_commit(repo, tag)? }
+    }
+
+    fn commits_range(
+        repo: str,
+        from_ref: Option<str>,
+        to_ref: str,
+        paths: [str],
+        max_count: u64,
+    ) -> Vec<bloody_core.RawCommit> fails { bloody_core.GitError } {
+        if paths.is_empty() {
+            if try_commits_range_no_paths(repo, from_ref, to_ref, max_count) is .Some(commits) {
+                return commits
+            }
+        }
+        cmd_commits_range(repo, from_ref, to_ref, paths, max_count)?
+    }
+
+    fn commit_signatures(repo: str, shas: [str]) -> Map<str, str> fails { bloody_core.GitError } {
+        cmd_commit_signatures(repo, shas)?
+    }
+
+    fn file_at_ref(repo: str, git_ref: str, rel_path: str) -> Option<str> fails { bloody_core.GitError } {
+        if try_file_at_ref(repo, git_ref, rel_path) is .Some(res) { res } else { cmd_file_at_ref(repo, git_ref, rel_path)? }
+    }
+
+    fn changed_files_between(repo: str, base_ref: str, head_ref: str, prefix: str) -> Vec<str> fails { bloody_core.GitError } {
+        let range: DiffRange = DiffRange { base_ref: base_ref.clone(), head_ref: head_ref.clone(), prefix: prefix.clone() }
+        if try_changed_files_between(repo, range) is .Some(files) {
+            files
+        } else {
+            cmd_changed_files_between(repo, range)?
+        }
+    }
+
+    fn checkout_branch(repo: str, branch: str, create: bool) -> () fails { bloody_core.GitError } {
+        cmd_checkout_branch(repo, branch, create)?
+    }
+
+    fn add_all_and_commit(repo: str, message: str) -> str fails { bloody_core.GitError } {
+        cmd_add_all_and_commit(repo, message)?
+    }
+
+    fn create_tag(repo: str, tag: str, message: Option<str>) -> () fails { bloody_core.GitError } {
+        cmd_create_tag(repo, tag, message)?
+    }
+
+    fn push(repo: str, remote: str, refspec: str, force: bool) -> () fails { bloody_core.GitError } {
+        cmd_push(repo, remote, refspec, force)?
+    }
+
+    fn add_worktree(repo: str, dir: str, git_ref: str) -> () fails { bloody_core.GitError } {
+        cmd_add_worktree(repo, dir, git_ref)?
+    }
+
+    fn remove_worktree(repo: str, dir: str) -> () fails { bloody_core.GitError } {
+        cmd_remove_worktree(repo, dir)?
+    }
+}

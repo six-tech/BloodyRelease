@@ -1,0 +1,473 @@
+// Contract tests for forge_github, forge_gitlab, forge_gitea, and http_retry (REQ-06).
+// Ports upstream forge.rs, github_graphql.rs, and gitlab_graphql.rs tests using Http.Mock (zero TCP).
+namespace bloody_core
+
+priv fn req_body_str(req: view HttpRequest) -> str {
+    try {
+        std.text.from_utf8_slice(req.body.view_of())?
+    } catch {
+        std.Malformed { .. } => "<non-utf8>"
+    }
+}
+
+priv fn find_header(req: view HttpRequest, name: str) -> Option<str> {
+    for i in 0..req.headers.len() {
+        if req.headers[i].name == name {
+            return .Some(req.headers[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn sample_release_req(make_latest: Option<bool>, gen_notes: bool) -> NewReleaseRequest {
+    NewReleaseRequest {
+        tag_name: "v1.0.0"
+        name: "Version 1.0.0"
+        body: "Custom introduction"
+        draft: false
+        prerelease: false
+        make_latest: make_latest
+        generate_release_notes: gen_notes
+    }
+}
+
+// --- forge.rs tests ---
+
+test "forge: generated_release_notes sent only when configured on GitHub" {
+    let cases: Vec<(ForgeKind, bool)> = [
+        (.GitHub, true)
+        (.GitHub, false)
+        (.Gitea, false)
+    ]
+    for i in 0..cases.len() {
+        let (kind, gen_notes) = cases[i]
+        let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+        defer Shared.release_mutex(move mock_st)
+        Shared.with_mutex(mock_st) { mut st =>
+            st.push_response(201, "{\"id\":7,\"tag_name\":\"v1.0.0\",\"html_url\":\"https://example.test/r/7\",\"draft\":false,\"prerelease\":false}")
+        }
+        match kind {
+            .GitHub => {
+                let client: GitHubClient = GitHubClient.new("owner", "repo", SecretToken.new("tok"))
+                    .with_base_url("https://mock.test")
+                provide { Http.Mock(mock_st.share()), Forge.GitHub(move client) } {
+                    let rel: GitRelease = Forge.create_release(sample_release_req(.None, gen_notes))?
+                    assert rel.tag_name == "v1.0.0"
+                }
+            }
+            .Gitea => {
+                let url: RepoUrl = RepoUrl.parse("https://gitea.test/owner/repo")?
+                let client: GiteaClient = GiteaClient.from_repo_url(url, SecretToken.new("tok"))?
+                provide { Http.Mock(mock_st.share()), Forge.Gitea(move client) } {
+                    let rel: GitRelease = Forge.create_release(sample_release_req(.None, gen_notes))?
+                    assert rel.tag_name == "v1.0.0"
+                }
+            }
+            .GitLab => ()
+        }
+        let body: str = Shared.with_mutex(mock_st) { mut st =>
+            assert st.requests.len() == 1
+            assert st.requests[0].method == .Post
+            assert st.requests[0].url.ends_with("/repos/owner/repo/releases")
+            req_body_str(st.requests[0])
+        }
+        if kind == .GitHub && gen_notes {
+            assert body.contains("\"generate_release_notes\":true")
+        } else {
+            assert !body.contains("generate_release_notes")
+        }
+    }
+}
+
+test "forge: generated_release_notes and make_latest reject unsupported forges" {
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    let gl_url: RepoUrl = RepoUrl.parse("https://gitlab.com/owner/repo")?
+    let gl_client: GitLabClient = GitLabClient.from_repo_url(gl_url, SecretToken.new("tok"))
+    provide { Http.Mock(mock_st.share()), Forge.GitLab(move gl_client) } {
+        let msg: str = match (try Forge.create_release(sample_release_req(.None, true))) {
+            .Err(.Unsupported { message }) => message.clone()
+            .Err(other) => "$other"
+            .Ok(_) => "<unexpected ok>"
+        }
+        assert msg.contains("git_release_generate_notes")
+    }
+
+    let gt_url: RepoUrl = RepoUrl.parse("https://gitea.example.com/owner/repo")?
+    let gt_client: GiteaClient = GiteaClient.from_repo_url(gt_url, SecretToken.new("tok"))?
+    provide { Http.Mock(mock_st.share()), Forge.Gitea(move gt_client) } {
+        let msg1: str = match (try Forge.create_release(sample_release_req(.None, true))) {
+            .Err(.Unsupported { message }) => message.clone()
+            .Err(other) => "$other"
+            .Ok(_) => "<unexpected ok>"
+        }
+        assert msg1.contains("git_release_generate_notes")
+        let msg2: str = match (try Forge.create_release(sample_release_req(.Some(true), false))) {
+            .Err(.Unsupported { message }) => message.clone()
+            .Err(other) => "$other"
+            .Ok(_) => "<unexpected ok>"
+        }
+        assert msg2.contains("git_release_latest")
+    }
+}
+
+test "forge: remote commit username read from GitHub and Gitea REST" {
+    let gh_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move gh_st)
+    Shared.with_mutex(gh_st) { mut st =>
+        st.push_response(200, "{\"sha\":\"abc\",\"author\":{\"login\":\"bob\"}}")
+    }
+    let gh_client: GitHubClient = GitHubClient.new("owner", "repo", SecretToken.new("gh_tok"))
+    provide { Http.Mock(gh_st.share()), Forge.GitHub(move gh_client) } {
+        assert Forge.commit_author_login("abc")? == .Some("bob")
+    }
+    Shared.with_mutex(gh_st) { mut st =>
+        assert st.requests[0].url == "https://api.github.com/repos/owner/repo/commits/abc"
+        assert find_header(st.requests[0], "Authorization") == .Some("Bearer gh_tok")
+    }
+
+    let gt_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move gt_st)
+    Shared.with_mutex(gt_st) { mut st =>
+        st.push_response(200, "{\"sha\":\"abc\",\"author\":{\"login\":\"alice\"}}")
+    }
+    let gt_url: RepoUrl = RepoUrl.parse("https://gitea.example.com/owner/repo")?
+    let gt_client: GiteaClient = GiteaClient.from_repo_url(gt_url, SecretToken.new("gt_tok"))?
+    provide { Http.Mock(gt_st.share()), Forge.Gitea(move gt_client) } {
+        assert Forge.commit_author_login("abc")? == .Some("alice")
+    }
+    Shared.with_mutex(gt_st) { mut st =>
+        assert st.requests[0].url == "https://gitea.example.com/api/v1/repos/owner/repo/git/commits/abc"
+        assert find_header(st.requests[0], "Authorization") == .Some("token gt_tok")
+    }
+}
+
+test "forge: rejected PR close surfaces forge error body" {
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(403, "{\"message\":\"Resource not accessible by integration\"}")
+    }
+    let client: GitHubClient = GitHubClient.new("owner", "repo", SecretToken.new("tok"))
+    provide { Http.Mock(mock_st.share()), Forge.GitHub(move client) } {
+        let msg: str = match (try Forge.close_pr(42)) {
+            .Err(.Http { status, message }) => {
+                assert status == 403
+                message.clone()
+            }
+            .Err(other) => "$other"
+            .Ok(_) => "<unexpected ok>"
+        }
+        assert msg.contains("Resource not accessible by integration")
+    }
+    Shared.with_mutex(mock_st) { mut st =>
+        assert st.requests.len() == 1
+        assert st.requests[0].method == .Patch
+        assert st.requests[0].url == "https://api.github.com/repos/owner/repo/pulls/42"
+        assert req_body_str(st.requests[0]) == "{\"state\":\"closed\"}"
+    }
+}
+
+test "forge: contributors exclude PR author, bots, and gitea-actions" {
+    let commits: Vec<PrCommitInfo> = [
+        PrCommitInfo { author: .Some(PrAuthor { id: 1, login: "bob" }), sha: "abc" }
+        PrCommitInfo { author: .Some(PrAuthor { id: 2, login: "marco" }), sha: "abc" }
+        PrCommitInfo { author: .Some(PrAuthor { id: 2, login: "marco" }), sha: "abd" }
+        PrCommitInfo { author: .Some(PrAuthor { id: 3, login: "release[bot]" }), sha: "abc" }
+        PrCommitInfo { author: .Some(PrAuthor { id: -2, login: "gitea-actions" }), sha: "abc" }
+        PrCommitInfo { author: .None, sha: "abc" }
+    ]
+    assert contributors_from_commits(commits.view_of(), .Gitea) == ["marco"]
+}
+
+test "forge: validate_labels enforces length, trim, non-empty, uniqueness" {
+    validate_labels(["release", "semver-minor"])?
+    let bad_empty: bool = match (try validate_labels([""])) { .Err(.Protocol { .. }) => true, _ => false }
+    let bad_trim: bool = match (try validate_labels([" rel"])) { .Err(.Protocol { .. }) => true, _ => false }
+    let bad_dup: bool = match (try validate_labels(["a", "a"])) { .Err(.Protocol { .. }) => true, _ => false }
+    let long_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(51)
+    for _ in 0..51 { long_bytes.push_byte('a') }
+    let bad_len: bool = match (try validate_labels([long_bytes.to_str()?])) { .Err(.Protocol { .. }) => true, _ => false }
+    assert bad_empty && bad_trim && bad_dup && bad_len
+}
+
+// --- github_graphql.rs tests ---
+
+test "github_graphql: endpoint derivation for dotcom, GHES, and GHES with port" {
+    assert github_graphql_endpoint("https://api.github.com/") == "https://api.github.com/graphql"
+    assert github_graphql_endpoint("https://github.example.com/api/v3/") == "https://github.example.com/api/graphql"
+    assert github_graphql_endpoint("https://github.example.com:8443/api/v3/") == "https://github.example.com:8443/api/graphql"
+}
+
+test "github_graphql: createCommitOnBranch payload and response parsing" {
+    let req: VerifiedCommitRequest = VerifiedCommitRequest {
+        branch: "main"
+        expected_head_oid: "head123"
+        headline: "chore: release"
+        body: "details"
+        additions: [FileUpdate { path: "added.txt", content: "added" }]
+        deletions: ["removed.txt"]
+    }
+    let payload: str = build_github_commit_query_json("owner/repo", req)?
+    assert payload.contains("\"mutation($$input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$$input){commit{oid}}}\"")
+    assert payload.contains("\"contents\":\"YWRkZWQ=\"")
+    assert payload.contains("\"deletions\":[{\"path\":\"removed.txt\"}]")
+    assert payload.contains("\"expectedHeadOid\":\"head123\"")
+
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(200, "{\"data\":{\"createCommitOnBranch\":{\"commit\":{\"oid\":\"new_oid_456\"}}}}")
+        st.push_response(200, "{\"errors\":[{\"message\":\"branch protected\"}]}")
+    }
+    let client: GitHubClient = GitHubClient.new("owner", "repo", SecretToken.new("tok"))
+    provide { Http.Mock(mock_st.share()), Forge.GitHub(move client) } {
+        let oid: str = Forge.create_commit_on_branch(VerifiedCommitRequest {
+            branch: "main"
+            expected_head_oid: "head123"
+            headline: "chore: release"
+            body: ""
+            additions: []
+            deletions: []
+        })?
+        assert oid == "new_oid_456"
+        let err_msg: str = match (try Forge.create_commit_on_branch(VerifiedCommitRequest {
+            branch: "main"
+            expected_head_oid: "head123"
+            headline: "chore: release"
+            body: ""
+            additions: []
+            deletions: []
+        })) {
+            .Err(.Protocol { message }) => message.clone()
+            .Err(other) => "$other"
+            .Ok(_) => "<unexpected ok>"
+        }
+        assert err_msg.contains("branch protected")
+    }
+}
+
+// --- gitlab_graphql.rs tests (7/7) ---
+
+priv fn make_gitlab_client() -> GitLabClient fails { RepoUrlError } {
+    let url: RepoUrl = RepoUrl.parse("https://gitlab.example.com:8443/group/subgroup/repo")?
+    GitLabClient.from_repo_url(url, SecretToken.new("token"))
+}
+
+test "gitlab_graphql: endpoint derived from REST base" {
+    assert gitlab_graphql_endpoint("https://gitlab.com/api/v4/projects/group%2Frepo") == "https://gitlab.com/api/graphql"
+    assert gitlab_graphql_endpoint("https://gitlab.example.com:8443/api/v4/projects/group%2Fsubgroup%2Frepo") == "https://gitlab.example.com:8443/api/graphql"
+}
+
+test "gitlab_graphql: username read, null author, missing commit, and error paths" {
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(200, "{\"data\":{\"project\":{\"repository\":{\"commit\":{\"author\":{\"username\":\"bob\"}}}}}}")
+        st.push_response(200, "{\"data\":{\"project\":{\"repository\":{\"commit\":{\"author\":null}}}}}")
+        st.push_response(200, "{\"data\":{\"project\":{\"repository\":{\"commit\":null}}}}")
+        st.push_response(200, "{\"data\":{\"project\":null}}")
+        st.push_response(200, "{\"data\":{\"project\":{\"repository\":null}}}")
+        st.push_response(200, "{\"data\":null,\"errors\":[{\"message\":\"query is too complex\"}]}")
+    }
+    let client: GitLabClient = make_gitlab_client()?
+    provide { Http.Mock(mock_st.share()), Forge.GitLab(move client) } {
+        assert Forge.commit_author_login("abc")? == .Some("bob")
+        assert Forge.commit_author_login("abc")?.is_none()
+        assert Forge.commit_author_login("abc")?.is_none()
+        let e_proj: str = match (try Forge.commit_author_login("abc")) { .Err(.NotFound { message }) => message.clone(), .Err(.Protocol { message }) => message.clone(), .Err(other) => "$other", .Ok(_) => "<unexpected ok>" }
+        assert e_proj.contains("`group/subgroup/repo` not found")
+        let e_repo: str = match (try Forge.commit_author_login("abc")) { .Err(.Protocol { message }) => message.clone(), .Err(other) => "$other", .Ok(_) => "<unexpected ok>" }
+        assert e_repo.contains("can't read the repository of GitLab project `group/subgroup/repo`")
+        let e_gql: str = match (try Forge.commit_author_login("abc")) { .Err(.Protocol { message }) => message.clone(), .Err(other) => "$other", .Ok(_) => "<unexpected ok>" }
+        assert e_gql.contains("query is too complex")
+    }
+    Shared.with_mutex(mock_st) { mut st =>
+        assert st.requests.len() == 6
+        assert st.requests[0].url == "https://gitlab.example.com:8443/api/graphql"
+        assert find_header(st.requests[0], "PRIVATE-TOKEN") == .Some("token")
+    }
+}
+
+// --- Full REST protocol tests across all 3 forges ---
+
+test "forge: GitHub opened_prs, open_pr with labels, update_pr, associated_prs" {
+    let pr_json: str = "{\"number\":10,\"html_url\":\"https://github.com/o/r/pull/10\",\"head\":{\"ref\":\"bloody-release-1\",\"sha\":\"s1\"},\"title\":\"chore: release\",\"body\":\"hi\",\"user\":{\"login\":\"bot\"},\"labels\":[{\"id\":1,\"name\":\"release\"}]}"
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(200, "[${pr_json}]")
+        st.push_response(201, pr_json)
+        st.push_response(200, "[]")
+        st.push_response(200, pr_json)
+        st.push_response(404, "{}")
+    }
+    let client: GitHubClient = GitHubClient.new("o", "r", SecretToken.new("tok"))
+    provide { Http.Mock(mock_st.share()), Forge.GitHub(move client) } {
+        let opened: Vec<PullRequest> = Forge.opened_prs("bloody-release-")?
+        assert opened.len() == 1
+        assert opened[0].number == 10
+        let created: PullRequest = Forge.open_pr(NewPrRequest {
+            base_branch: "main"
+            head_branch: "bloody-release-1"
+            title: "chore: release"
+            body: "hi"
+            draft: false
+            labels: ["release"]
+        })?
+        assert created.number == 10
+        let updated: PullRequest = Forge.update_pr(10, "t2", "b2")?
+        assert updated.number == 10
+        assert Forge.associated_prs("missing_sha")?.is_empty()
+    }
+}
+
+test "forge: GitLab MR REST flow and PRIVATE-TOKEN header" {
+    let mr_json: str = "{\"iid\":5,\"web_url\":\"https://gitlab.com/g/r/-/merge_requests/5\",\"sha\":\"s5\",\"source_branch\":\"bloody-release-5\",\"title\":\"chore: release\",\"description\":\"desc\",\"author\":{\"id\":1,\"username\":\"bot\"},\"labels\":[\"rel\"]}"
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(200, "[${mr_json}]")
+        st.push_response(201, mr_json)
+        st.push_response(200, "{}")
+        st.push_response(200, mr_json)
+        st.push_response(200, "{}")
+    }
+    let url: RepoUrl = RepoUrl.parse("https://gitlab.com/g/r")?
+    let client: GitLabClient = GitLabClient.from_repo_url(url, SecretToken.new("gl_secret"))
+    provide { Http.Mock(mock_st.share()), Forge.GitLab(move client) } {
+        let opened: Vec<PullRequest> = Forge.opened_prs("bloody-release-")?
+        assert opened.len() == 1
+        assert opened[0].number == 5
+        let _ = Forge.open_pr(NewPrRequest {
+            base_branch: "main"
+            head_branch: "bloody-release-5"
+            title: "chore: release"
+            body: "desc"
+            draft: true
+            labels: ["a", "b"]
+        })?
+        let _ = Forge.update_pr(5, "new", "body")?
+        Forge.close_pr(5)?
+    }
+    Shared.with_mutex(mock_st) { mut st =>
+        assert find_header(st.requests[1], "PRIVATE-TOKEN") == .Some("gl_secret")
+        assert req_body_str(st.requests[1]).contains("\"remove_source_branch\":true")
+        assert req_body_str(st.requests[2]) == "{\"add_labels\":\"a,b\"}"
+        assert req_body_str(st.requests[4]) == "{\"state_event\":\"close\"}"
+    }
+}
+
+test "forge: Gitea add_labels creates missing labels and posts IDs" {
+    let pr_json: str = "{\"number\":3,\"html_url\":\"https://gitea.test/o/r/pulls/3\",\"head\":{\"ref\":\"rel\",\"sha\":\"s3\"},\"title\":\"t\",\"body\":null,\"user\":{\"login\":\"bot\"},\"labels\":[]}"
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(200, "[{\"id\":10,\"name\":\"existing\"}]")
+        st.push_response(200, pr_json)
+        st.push_response(201, "{\"id\":20,\"name\":\"newlabel\"}")
+        st.push_response(200, "[]")
+        st.push_response(200, pr_json)
+    }
+    let url: RepoUrl = RepoUrl.parse("https://gitea.test/o/r")?
+    let client: GiteaClient = GiteaClient.from_repo_url(url, SecretToken.new("gt_tok"))?
+    provide { Http.Mock(mock_st.share()), Forge.Gitea(move client) } {
+        Forge.add_labels(3, ["existing", "newlabel"])?
+        let assoc: Vec<PullRequest> = Forge.associated_prs("s3")?
+        assert assoc.len() == 1
+        assert assoc[0].number == 3
+    }
+    Shared.with_mutex(mock_st) { mut st =>
+        assert req_body_str(st.requests[2]) == "{\"name\":\"newlabel\",\"color\":\"#FFFFFF\"}"
+        assert req_body_str(st.requests[3]) == "{\"labels\":[10,20]}"
+    }
+    let ssh_url: RepoUrl = RepoUrl.parse("git@gitea.test:o/r.git")?
+    let bad_scheme: bool = match (try GiteaClient.from_repo_url(ssh_url, SecretToken.new("t"))) {
+        .Err(.Protocol { .. }) => true
+        .Err(_) => false
+        .Ok(_) => false
+    }
+    assert bad_scheme
+}
+
+// --- http_retry.blood tests ---
+
+test "http_retry: exponential backoff math clamps cleanly without overflow" {
+    let policy: RetryPolicy = RetryPolicy {
+        max_retries: 3
+        base_delay_ms: 500
+        max_delay_ms: 1500
+        backoff_factor: 2
+    }
+    assert backoff_delay_ms(policy, 0) == 500
+    assert backoff_delay_ms(policy, 1) == 1000
+    assert backoff_delay_ms(policy, 2) == 1500
+    assert backoff_delay_ms(policy, 50) == 1500
+    assert is_retryable_status(429)
+    assert is_retryable_status(503)
+    assert !is_retryable_status(401)
+    assert !is_retryable_status(404)
+    assert !is_retryable_status(422)
+}
+
+test "http_retry: retries 5xx, 429, and transient network errors with recorded backoff" {
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    let delays_st: Shared<Mutex<Vec<u64>>> = Shared.new_mutex([])
+    defer Shared.release_mutex(move delays_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(503, "down")
+        st.push_response(429, "slow")
+        st.push_error(.Network { message: "reset" })
+        st.push_response(200, "ok")
+    }
+    let req: HttpRequest = HttpRequest {
+        method: .Get
+        url: "https://example.test/api"
+        headers: []
+        body: []
+        timeout_ms: 1000
+    }
+    provide {
+        Http.Mock(mock_st.share())
+        RetryWait.Record(delays_st.share())
+        Http.WithRetryWait(RetryPolicy.default())
+    } {
+        let resp: HttpResponse = Http.send(req)?
+        assert resp.status == 200
+    }
+    Shared.with_mutex(mock_st) { mut st =>
+        assert st.requests.len() == 4
+    }
+    Shared.with_mutex(delays_st) { mut delays =>
+        assert delays.len() == 3
+        assert delays[0] == 500
+        assert delays[1] == 1000
+        assert delays[2] == 2000
+    }
+}
+
+test "http_retry: never retries 401/403/404 and works pure without RetryWait" {
+    let mock_st: Shared<Mutex<MockHttpState>> = Shared.new_mutex(MockHttpState.new())
+    defer Shared.release_mutex(move mock_st)
+    Shared.with_mutex(mock_st) { mut st =>
+        st.push_response(401, "unauthorized")
+    }
+    let req: HttpRequest = HttpRequest {
+        method: .Get
+        url: "https://example.test/auth"
+        headers: []
+        body: []
+        timeout_ms: 1000
+    }
+    provide {
+        Http.Mock(mock_st.share())
+        Http.WithRetry(RetryPolicy.default())
+    } {
+        let resp: HttpResponse = Http.send(req)?
+        assert resp.status == 401
+    }
+    Shared.with_mutex(mock_st) { mut st =>
+        assert st.requests.len() == 1
+    }
+}

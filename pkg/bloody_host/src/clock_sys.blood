@@ -1,0 +1,8 @@
+// Production Clock adapter backed by std.sys.Clock.
+namespace bloody_host
+
+pub layer Clock.System: bloody_core.Clock needs { std.sys.Clock } {
+    fn now_utc_unix_secs() -> i64 {
+        std.time.wall_ns() / 1_000_000_000i64
+    }
+}

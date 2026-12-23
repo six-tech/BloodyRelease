@@ -1,0 +1,28 @@
+// Zero-Unsafe C23 slice ABI binding for audited OS TLS HTTP requests.
+namespace bloody_http
+
+pub const RESULT_OK: i32 = 0
+pub const RESULT_ERR_NETWORK: i32 = 1
+pub const RESULT_ERR_TIMEOUT: i32 = 2
+pub const RESULT_ERR_INVALID_URL: i32 = 3
+pub const RESULT_ERR_TLS: i32 = 4
+pub const RESULT_ERR_TOO_LARGE: i32 = 5
+
+pub const COPY_HEADERS: i32 = 0
+pub const COPY_BODY: i32 = 1
+pub const COPY_ERROR: i32 = 2
+
+pub shareable extern service NativeHttpSys {
+    fn request(
+        method: i32,
+        url: [u8],
+        headers: [u8],
+        body: [u8],
+        timeout_ms: u64,
+        mut out_meta: [u64],
+    ) -> i32 = "bloody_http_request"
+
+    fn copy(token: u64, kind: i32, mut dst: [u8]) -> u64 = "bloody_http_copy"
+    fn free_result(token: u64) = "bloody_http_free"
+    fn live_tokens() -> u64 = "bloody_http_live_tokens"
+}

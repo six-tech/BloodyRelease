@@ -1,4 +1,13 @@
-// Wave 1 stub: implemented by blood-backend.
+// Pure capability-free Blood manifest, workspace, lockfile, copy-dir, and verify backend.
+// Modules in this namespace:
+// - manifest_parser.blood: span-preserving parser for Package, Workspace, and Lock/PackageLock
+// - manifest_patch.blood: zero-alloc patch planning and lossless surgical byte-span patcher
+// - workspace_discovery.blood: single-package and workspace glob discovery into WorkspaceGraph
+// - lock_compare.blood: dependency-closure comparison across two package.lock snapshots
+// - package_compare.blood: packaged file listing, byte comparison, README & git-ref diffs
+// - copy_dir.blood: .gitignore-aware workspace copy helper over service Fs
+// - verify_gate.blood: optional pre-release blood check/lint/test runner over service Process
+// - backend.blood: PackageBackend layer wiring discovery, patching, diffing, and verify
 namespace bloody_blood
 
 pub fn backend_version() -> str {

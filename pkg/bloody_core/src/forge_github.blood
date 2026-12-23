@@ -1,0 +1,331 @@
+// Pure `caps: []` GitHub REST & GraphQL protocol codec implementing `service Forge` over `service Http`.
+namespace bloody_core
+
+pub struct GitHubClient {
+    pub owner: str
+    pub repo: str
+    pub base_url: str
+    pub token: SecretToken
+}
+
+pub fn GitHubClient.new(owner: str, repo: str, move token: SecretToken) -> GitHubClient {
+    GitHubClient {
+        owner: owner.clone()
+        repo: repo.clone()
+        base_url: "https://api.github.com/"
+        token: move token
+    }
+}
+
+pub fn GitHubClient.from_repo_url(url: RepoUrl, move token: SecretToken) -> GitHubClient {
+    let api_url: str = url.github_api_url()
+    GitHubClient {
+        owner: url.owner.clone()
+        repo: url.name.clone()
+        base_url: api_url
+        token: move token
+    }
+}
+
+pub fn GitHubClient.with_base_url(move client: GitHubClient, base_url: str) -> GitHubClient {
+    let normalized: str = if base_url.ends_with("/") { base_url.clone() } else { "${base_url}/" }
+    GitHubClient {
+        owner: move client.owner
+        repo: move client.repo
+        base_url: normalized
+        token: move client.token
+    }
+}
+
+pub fn github_graphql_endpoint(rest_base: str) -> str {
+    let is_dotcom: bool = rest_base.starts_with("https://api.github.com/")
+        || rest_base == "https://api.github.com"
+        || rest_base.starts_with("http://api.github.com/")
+    if is_dotcom {
+        url_with_path(rest_base, "/graphql")
+    } else {
+        url_with_path(rest_base, "/api/graphql")
+    }
+}
+
+pub fn github_commit_mutation() -> str {
+    "mutation($$input:CreateCommitOnBranchInput!){createCommitOnBranch(input:$$input){commit{oid}}}"
+}
+
+pub fn build_github_commit_query_json(
+    owner_slash_repo: str
+    req: VerifiedCommitRequest
+) -> str fails { ForgeError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    json_push_str_field(mut out, "query", github_commit_mutation(), false)
+    out.push_str(",\"variables\":{\"input\":{\"branch\":{")
+    json_push_str_field(mut out, "repositoryNameWithOwner", owner_slash_repo, false)
+    json_push_str_field(mut out, "branchName", req.branch, true)
+    out.push_str("},\"message\":{")
+    json_push_str_field(mut out, "headline", req.headline, false)
+    if !req.body.is_empty() {
+        json_push_str_field(mut out, "body", req.body, true)
+    }
+    out.push_str("},")
+    json_push_str_field(mut out, "expectedHeadOid", req.expected_head_oid, false)
+    out.push_str(",\"fileChanges\":{\"deletions\":[")
+    for i in 0..req.deletions.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_byte('{')
+        json_push_str_field(mut out, "path", req.deletions[i], false)
+        out.push_byte('}')
+    }
+    out.push_str("],\"additions\":[")
+    for i in 0..req.additions.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        let encoded: str = std.enc.base64_str(req.additions[i].content, .Standard)
+        out.push_byte('{')
+        json_push_str_field(mut out, "path", req.additions[i].path, false)
+        json_push_str_field(mut out, "contents", encoded, true)
+        out.push_byte('}')
+    }
+    out.push_str("]}}}")
+    bytes_to_str(out)?
+}
+
+priv fn gh_repo_url(client: GitHubClient) -> str {
+    "${client.base_url}repos/${client.owner}/${client.repo}"
+}
+
+priv fn gh_headers(client: GitHubClient) -> Vec<HttpHeader> {
+    let tok: view str = client.token.expose_str()
+    [
+        HttpHeader { name: "Accept", value: "application/vnd.github+json" }
+        HttpHeader { name: "Authorization", value: "Bearer ${tok}" }
+        HttpHeader { name: "Content-Type", value: "application/json" }
+        HttpHeader { name: "User-Agent", value: "bloody-release/0.1.0" }
+    ]
+}
+
+priv fn gh_request(
+    client: GitHubClient
+    method: HttpMethod
+    url: str
+    body_text: str
+) -> HttpRequest {
+    HttpRequest {
+        method: method
+        url: url.clone()
+        headers: gh_headers(client)
+        body: std.bytes.of_str(body_text)
+        timeout_ms: 30000
+    }
+}
+
+priv fn gh_opened_prs(client: GitHubClient, branch_prefix: str) -> Vec<PullRequest> needs { Http } fails { ForgeError } {
+    let page: u64 = 1
+    let page_size: u64 = 30
+    let out: Vec<PullRequest> = []
+    loop {
+        let url: str = "${gh_repo_url(client)}/pulls?state=open&page=${page}&per_page=${page_size}"
+        let resp: HttpResponse = successful_status(forge_http_send(gh_request(client, .Get, url, ""))?)?
+        let body: str = response_body_text(resp)?
+        let page_prs: Vec<PullRequest> = parse_github_prs_json(body)?
+        let count: u64 = page_prs.len()
+        for i in 0..count {
+            if page_prs[i].branch.starts_with(branch_prefix) {
+                out.push(page_prs[i].clone())
+            }
+        }
+        if count < page_size {
+            break
+        }
+        page += 1
+    }
+    out
+}
+
+priv fn gh_associated_prs(client: GitHubClient, commit_sha: str) -> Vec<PullRequest> needs { Http } fails { ForgeError } {
+    let url: str = "${gh_repo_url(client)}/commits/${commit_sha}/pulls"
+    let resp: HttpResponse = forge_http_send(gh_request(client, .Get, url, ""))?
+    if resp.status == 404 || resp.status == 422 {
+        return []
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    let body: str = response_body_text(ok_resp)?
+    parse_github_prs_json(body)?
+}
+
+priv fn gh_add_labels(client: GitHubClient, number: u64, labels: [str]) -> () needs { Http } fails { ForgeError } {
+    if labels.len() == 0 {
+        return ()
+    }
+    validate_labels(labels)?
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    buf.push_byte('{')
+    json_push_str_array_field(mut buf, "labels", labels, false)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gh_repo_url(client)}/issues/${number}/labels"
+    let _ = successful_status(forge_http_send(gh_request(client, .Post, url, payload))?)?
+}
+
+priv fn gh_open_pr(client: GitHubClient, req: NewPrRequest) -> PullRequest needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "title", req.title, false)
+    json_push_str_field(mut buf, "body", req.body, true)
+    json_push_str_field(mut buf, "base", req.base_branch, true)
+    json_push_str_field(mut buf, "head", req.head_branch, true)
+    json_push_bool_field(mut buf, "draft", req.draft, .Next)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gh_repo_url(client)}/pulls"
+    let resp: HttpResponse = successful_status(forge_http_send(gh_request(client, .Post, url, payload))?)?
+    let pr: PullRequest = parse_github_pr_json(response_body_text(resp)?)?
+    gh_add_labels(client, pr.number, req.labels.view_of())?
+    pr
+}
+
+priv fn gh_update_pr(client: GitHubClient, number: u64, title: str, body: str) -> PullRequest needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "title", title, false)
+    json_push_str_field(mut buf, "body", body, true)
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gh_repo_url(client)}/pulls/${number}"
+    let resp: HttpResponse = successful_status(forge_http_send(gh_request(client, .Patch, url, payload))?)?
+    parse_github_pr_json(response_body_text(resp)?)?
+}
+
+priv fn gh_close_pr(client: GitHubClient, number: u64) -> () needs { Http } fails { ForgeError } {
+    let url: str = "${gh_repo_url(client)}/pulls/${number}"
+    let _ = successful_status(forge_http_send(gh_request(client, .Patch, url, "{\"state\":\"closed\"}"))?)?
+}
+
+priv fn gh_create_commit(client: GitHubClient, req: VerifiedCommitRequest) -> str needs { Http } fails { ForgeError } {
+    let endpoint: str = github_graphql_endpoint(client.base_url)
+    let owner_slash_repo: str = "${client.owner}/${client.repo}"
+    let payload: str = build_github_commit_query_json(owner_slash_repo, req)?
+    let resp: HttpResponse = successful_status(forge_http_send(gh_request(client, .Post, endpoint, payload))?)?
+    let body: str = response_body_text(resp)?
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    let (gql_err_opt, oid_opt): (Option<str>, Option<str>) = try {
+        let gerr: Option<str> = match cur.opt_field("errors")? {
+            .Some(errs) => {
+                let raw_errs: [u8] = errs.raw()?
+                let err_txt: str = try {
+                    std.text.from_utf8_slice(raw_errs)?
+                } catch {
+                    std.Malformed { .. } => "graphql error"
+                }
+                if err_txt != "null" && err_txt != "[]" {
+                    .Some(err_txt)
+                } else {
+                    .None
+                }
+            }
+            .None => .None
+        }
+        if gerr.is_some() {
+            (gerr, .None)
+        } else {
+            let data: std.json.Cursor = cur.field("data")?
+            let cc: std.json.Cursor = data.field("createCommitOnBranch")?
+            let commit: std.json.Cursor = cc.field("commit")?
+            (.None, .Some(commit.field("oid")?.as_str()?))
+        }
+    } catch {
+        jb => fail .Protocol { message: "createCommitOnBranch did not return commit object: $jb" }
+    }
+    match gql_err_opt {
+        .Some(err_txt) => fail .Protocol { message: "createCommitOnBranch returned errors: ${err_txt}" }
+        .None => match oid_opt {
+            .Some(oid) => oid
+            .None => fail .Protocol { message: "createCommitOnBranch did not return commit object" }
+        }
+    }
+}
+
+priv fn gh_create_release(client: GitHubClient, req: NewReleaseRequest) -> GitRelease needs { Http } fails { ForgeError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('{')
+    json_push_str_field(mut buf, "tag_name", req.tag_name, false)
+    json_push_str_field(mut buf, "name", req.name, true)
+    json_push_str_field(mut buf, "body", req.body, true)
+    json_push_bool_field(mut buf, "draft", req.draft, .Next)
+    json_push_bool_field(mut buf, "prerelease", req.prerelease, .Next)
+    match req.make_latest {
+        .Some(latest) => json_push_str_field(mut buf, "make_latest", if latest { "true" } else { "false" }, true)
+        .None => ()
+    }
+    if req.generate_release_notes {
+        json_push_bool_field(mut buf, "generate_release_notes", true, .Next)
+    }
+    buf.push_byte('}')
+    let payload: str = bytes_to_str(buf)?
+    let url: str = "${gh_repo_url(client)}/releases"
+    let resp: HttpResponse = forge_http_send(gh_request(client, .Post, url, payload))?
+    if resp.status == 403 {
+        let body: str = response_body_text(resp)?
+        fail .Http {
+            status: 403
+            message: "Make sure your token has sufficient permissions.\nResponse body:\n${body}"
+        }
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    parse_release_response_json(response_body_text(ok_resp)?, req.tag_name, ReleaseFlags { draft: req.draft, prerelease: req.prerelease })?
+}
+
+priv fn gh_commit_author_login(client: GitHubClient, commit_sha: str) -> Option<str> needs { Http } fails { ForgeError } {
+    let url: str = "${gh_repo_url(client)}/commits/${commit_sha}"
+    let resp: HttpResponse = forge_http_send(gh_request(client, .Get, url, ""))?
+    if resp.status == 404 || resp.status == 422 {
+        return .None
+    }
+    let ok_resp: HttpResponse = successful_status(move resp)?
+    let body: str = response_body_text(ok_resp)?
+    let cur: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        match cur.opt_field("author")? {
+            .Some(author) => author.opt_str("login")?
+            .None => .None
+        }
+    } catch {
+        err => fail .Protocol { message: "can't parse commit JSON: $err" }
+    }
+}
+
+pub layer Forge.GitHub(move client: GitHubClient): Forge needs { Http } {
+    fn forge_kind() -> ForgeKind {
+        .GitHub
+    }
+    fn opened_prs(branch_prefix: str) -> Vec<PullRequest> fails { ForgeError } {
+        gh_opened_prs(client, branch_prefix)?
+    }
+    fn associated_prs(commit_sha: str) -> Vec<PullRequest> fails { ForgeError } {
+        gh_associated_prs(client, commit_sha)?
+    }
+    fn open_pr(req: NewPrRequest) -> PullRequest fails { ForgeError } {
+        gh_open_pr(client, req)?
+    }
+    fn update_pr(number: u64, title: str, body: str) -> PullRequest fails { ForgeError } {
+        gh_update_pr(client, number, title, body)?
+    }
+    fn close_pr(number: u64) -> () fails { ForgeError } {
+        gh_close_pr(client, number)?
+    }
+    fn add_labels(number: u64, labels: [str]) -> () fails { ForgeError } {
+        gh_add_labels(client, number, labels)?
+    }
+    fn create_commit_on_branch(req: VerifiedCommitRequest) -> str fails { ForgeError } {
+        gh_create_commit(client, req)?
+    }
+    fn create_release(req: NewReleaseRequest) -> GitRelease fails { ForgeError } {
+        gh_create_release(client, req)?
+    }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { ForgeError } {
+        gh_commit_author_login(client, commit_sha)?
+    }
+}

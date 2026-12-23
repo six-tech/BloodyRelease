@@ -1,0 +1,227 @@
+// Release PR title/body rendering matching release-plz pr.rs.
+namespace bloody_core
+
+pub const DEFAULT_BRANCH_PREFIX: str = "bloody-release-"
+pub const MAX_PR_BODY_LEN: u64 = 65536
+
+pub const DEFAULT_PR_BODY_TEMPLATE: str = "{% set changes %}{%- for release in releases %}{%- if release.changelog %}{% if releases | length > 1 %}\n## `{{ release.package }}`\n{% endif %}\n<blockquote>\n\n{% if release.title %}## {{ release.title }}\n{% endif %}\n{{ release.changelog }}\n</blockquote>{% endif %}{% endfor %}{% endset %}\n## 🤖 New release\n{% for release in releases %}* `{{ release.package }}`: {% if release.previous_version and release.previous_version != release.next_version %}{{ release.previous_version }} -> {% endif %}{{ release.next_version }}{% if release.semver_check == \"incompatible\" %} (⚠ API breaking changes){% elif release.semver_check == \"compatible\" %} (✓ API compatible changes){% endif %}\n{%- endfor %}{%- for release in releases %}{% if release.breaking_changes %}\n\n### ⚠ `{{ release.package }}` breaking changes\n\n```text\n{{ release.breaking_changes }}\n```{% endif %}{% endfor %}\n{% if changes %}<details><summary><i><b>Changelog</b></i></summary><p>\n{{ changes }}\n</p></details>\n{% endif %}---\nThis PR was generated with [BloodyRelease](https://github.com/six-tech/BloodyRelease)."
+
+@derive(Eq, Show)
+pub struct ReleaseInfo {
+    pub package: str
+    pub title: Option<str> = .None
+    pub changelog: Option<str> = .None
+    pub previous_version: Option<str> = .None
+    pub next_version: str
+    pub breaking_changes: Option<str> = .None
+    pub semver_check: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct PrSpec {
+    pub base_branch: str
+    pub branch: str
+    pub title: str
+    pub body: str
+    pub draft: bool = false
+    pub labels: Vec<str> = []
+}
+
+/// Formats a deterministic release branch name using UTC RFC 3339 with `:` replaced by `-`.
+pub fn format_release_branch(prefix: str, now_utc_unix_secs: i64) -> str {
+    let ts: str = format_utc_rfc3339(now_utc_unix_secs)
+    let safe_ts: str = ts.replace(":", "-")
+    "${prefix}${safe_ts}"
+}
+
+pub fn release_info_to_value(info: view ReleaseInfo) -> TemplateValue {
+    let obj: TemplateValue = .Object { fields: [] }
+    obj.object_set("package", .Str { v: info.package.clone() })
+    match info.title {
+        .Some(t) => obj.object_set("title", .Str { v: t.clone() })
+        .None => obj.object_set("title", .Null)
+    }
+    match info.changelog {
+        .Some(c) => obj.object_set("changelog", .Str { v: c.clone() })
+        .None => obj.object_set("changelog", .Null)
+    }
+    match info.previous_version {
+        .Some(pv) => obj.object_set("previous_version", .Str { v: pv.clone() })
+        .None => obj.object_set("previous_version", .Null)
+    }
+    obj.object_set("next_version", .Str { v: info.next_version.clone() })
+    match info.breaking_changes {
+        .Some(bc) => obj.object_set("breaking_changes", .Str { v: bc.clone() })
+        .None => obj.object_set("breaking_changes", .Null)
+    }
+    match info.semver_check {
+        .Some(sc) => obj.object_set("semver_check", .Str { v: sc.clone() })
+        .None => obj.object_set("semver_check", .Null)
+    }
+    obj
+}
+
+pub fn render_pr_title(
+    updates: [PlannedPackageUpdate]
+    has_multiple_pub_packages: bool
+    title_template: Option<str>
+) -> str fails { TemplateError } {
+    if updates.len() == 0 {
+        return "chore: release"
+    }
+    let first_version: str = updates[0].next_version
+    let all_equal: bool = for i in 1..updates.len() {
+        if updates[i].next_version != first_version {
+            break false
+        }
+    } else {
+        true
+    }
+    match title_template {
+        .Some(tpl) => {
+            let ctx: TemplateContext = TemplateContext.with_capacity(2)
+            if updates.len() == 1 {
+                ctx.insert_str(PACKAGE_VAR, updates[0].name)
+            }
+            if all_equal {
+                ctx.insert_str(VERSION_VAR, first_version)
+            }
+            render_template(tpl, ctx)?
+        }
+        .None => {
+            if updates.len() == 1 && has_multiple_pub_packages {
+                "chore(${updates[0].name}): release v${first_version}"
+            } else if updates.len() > 1 && !all_equal {
+                "chore: release"
+            } else {
+                "chore: release v${first_version}"
+            }
+        }
+    }
+}
+
+priv fn trim_pr_body(body: str) -> str {
+    if std.text.char_count(body) <= MAX_PR_BODY_LEN {
+        return body.clone()
+    }
+    // Truncate cleanly at a valid UTF-8 code-point boundary.
+    let chars_seen: u64 = 0
+    let byte_end: u64 = 0
+    let total: u64 = body.len()
+    while byte_end < total && chars_seen < MAX_PR_BODY_LEN {
+        let dec: std.text.Decoded = std.text.decode_char(body, byte_end)
+        byte_end += dec.len
+        chars_seen += 1
+    }
+    let prefix: view str = body[0..byte_end]
+    prefix.to_owned()
+}
+
+pub fn render_pr_body(
+    releases: [ReleaseInfo]
+    body_template: Option<str>
+) -> str fails { TemplateError } {
+    let tpl: str = body_template.clone() ?? DEFAULT_PR_BODY_TEMPLATE
+    let ctx: TemplateContext = TemplateContext.with_capacity(2)
+    let list: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(releases.len())
+    for i in 0..releases.len() {
+        list.push(release_info_to_value(releases[i]))
+    }
+    ctx.insert(RELEASES_VAR, .List { items: move list })
+    let first: str = render_template(tpl, ctx)?
+    if std.text.char_count(first) <= MAX_PR_BODY_LEN {
+        return first
+    }
+    // Retry with full changelog and title omitted when body exceeds GitHub's 65536-char cap.
+    let compact_list: Vec<TemplateValue> = Vec.with_capacity<TemplateValue>(releases.len())
+    for i in 0..releases.len() {
+        let stripped: ReleaseInfo = ReleaseInfo {
+            package: releases[i].package.clone()
+            title: .None
+            changelog: .None
+            previous_version: releases[i].previous_version.clone()
+            next_version: releases[i].next_version.clone()
+            breaking_changes: releases[i].breaking_changes.clone()
+            semver_check: releases[i].semver_check.clone()
+        }
+        compact_list.push(release_info_to_value(stripped))
+    }
+    let compact_ctx: TemplateContext = TemplateContext.with_capacity(2)
+    compact_ctx.insert(RELEASES_VAR, .List { items: move compact_list })
+    let second: str = render_template(tpl, compact_ctx)?
+    trim_pr_body(second)
+}
+
+pub fn release_infos_from_updates(updates: [PlannedPackageUpdate]) -> Vec<ReleaseInfo> {
+    let out: Vec<ReleaseInfo> = Vec.with_capacity<ReleaseInfo>(updates.len())
+    for i in 0..updates.len() {
+        let u: view PlannedPackageUpdate = updates[i]
+        let title_opt: Option<str> = match u.changelog_entry {
+            .Some(entry) => match last_release_from_str(entry) {
+                .Some(rel) => .Some(rel.title)
+                .None => .None
+            }
+            .None => .None
+        }
+        let prev_opt: Option<str> = if u.previous_version.is_empty() {
+            .None
+        } else {
+            .Some(u.previous_version.clone())
+        }
+        out.push(ReleaseInfo {
+            package: u.name.clone()
+            title: title_opt
+            changelog: u.changelog_entry.clone()
+            previous_version: prev_opt
+            next_version: u.next_version.clone()
+            breaking_changes: u.breaking_changes.clone()
+            semver_check: .None
+        })
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct PrOptions {
+    pub has_multiple_pub_packages: bool = false
+    pub branch_prefix: str = DEFAULT_BRANCH_PREFIX
+    pub title_template: Option<str> = .None
+    pub body_template: Option<str> = .None
+    pub draft: bool = false
+    pub labels: Vec<str> = []
+}
+
+pub fn PrSpec.from_updates(
+    base_branch: str
+    updates: [PlannedPackageUpdate]
+    options: PrOptions
+) -> PrSpec needs { Clock } fails { TemplateError } {
+    let now_secs: i64 = Clock.now_utc_unix_secs()
+    let branch: str = format_release_branch(options.branch_prefix, now_secs)
+    let title: str = render_pr_title(updates, options.has_multiple_pub_packages, options.title_template)?
+    let infos: Vec<ReleaseInfo> = release_infos_from_updates(updates)
+    let body: str = render_pr_body(infos.view_of(), options.body_template)?
+    let label_copy: Vec<str> = Vec.with_capacity<str>(options.labels.len())
+    for i in 0..options.labels.len() {
+        label_copy.push(options.labels[i].clone())
+    }
+    PrSpec {
+        base_branch: base_branch.clone()
+        branch: branch
+        title: title
+        body: body
+        draft: options.draft
+        labels: move label_copy
+    }
+}
+
+pub fn PrSpec.to_new_pr_request(spec: PrSpec) -> NewPrRequest {
+    NewPrRequest {
+        base_branch: spec.base_branch.clone()
+        head_branch: spec.branch.clone()
+        title: spec.title.clone()
+        body: spec.body.clone()
+        draft: spec.draft
+        labels: spec.labels.clone()
+    }
+}

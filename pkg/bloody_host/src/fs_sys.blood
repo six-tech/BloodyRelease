@@ -1,0 +1,197 @@
+// Production Fs adapter backed by std.sys.Fs, std.sys.Env, and std.sys.Clock.
+namespace bloody_host
+
+priv fn map_io_error(move err: std.sys.IoError) -> bloody_core.FsError {
+    match err.kind {
+        .NotFound => bloody_core.FsError.NotFound { path: err.path }
+        .NotDir => bloody_core.FsError.NotADirectory { path: err.path }
+        .Denied => bloody_core.FsError.PermissionDenied { path: err.path }
+        _ => bloody_core.FsError.Io { message: "${err.kind.message()}: ${err.path}" }
+    }
+}
+
+pub layer Fs.SystemWithTemp(temp_root: str): bloody_core.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } {
+        try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+            std.Malformed { .. } => fail bloody_core.FsError.Io { message: "invalid UTF-8 in ${path}" }
+        }
+    }
+
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } {
+        try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } {
+        let bytes: Vec<u8> = std.bytes.of_str(content)
+        try {
+            std.sys.Fs.write(path, bytes)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } {
+        let owned: Vec<u8> = Vec.with_capacity(content.len)
+        for i in 0..content.len {
+            owned.push(content[i])
+        }
+        try {
+            std.sys.Fs.write(path, owned)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+
+    fn exists(path: str) -> bool {
+        try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn is_dir(path: str) -> bool {
+        try {
+            let st: std.sys.Stat = std.sys.Fs.stat(path)?
+            st.kind is .Dir
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } {
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+        let out: Vec<str> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() {
+            out.push(entries[i].name.clone())
+        }
+        out
+    }
+
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        try {
+            std.sys.Fs.make_dir_all(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } {
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        try {
+            std.sys.Fs.remove_tree(path)?
+        } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } {
+        let base: str = temp_root.clone()
+        let stamp: i64 = std.time.wall_ns()
+        for seq in 0..1024 {
+            let candidate: str = std.path.join(base, "${prefix}-${stamp}-${seq}")
+            let made: bool = try {
+                std.sys.Fs.create_dir_mode(candidate, 448u32)?
+                true
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => false
+                std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+            }
+            if made {
+                return candidate
+            }
+        }
+        fail bloody_core.FsError.Io { message: "failed to allocate unique temp dir under ${base}" }
+    }
+}
+pub layer Fs.System: bloody_core.Fs needs { std.sys.Fs, std.sys.Clock } {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } {
+        try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+            std.Malformed { .. } => fail bloody_core.FsError.Io { message: "invalid UTF-8 in ${path}" }
+        }
+    }
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } {
+        try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } {
+        try { std.sys.Fs.write(path, std.bytes.of_str(content))? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } {
+        let owned: Vec<u8> = Vec.with_capacity(content.len)
+        for i in 0..content.len { owned.push(content[i]) }
+        try { std.sys.Fs.write(path, owned)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+    fn exists(path: str) -> bool {
+        try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    }
+    fn is_dir(path: str) -> bool {
+        try { std.sys.Fs.stat(path)?.kind is .Dir } catch { std.sys.IoError { .. } => false }
+    }
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+        let out: Vec<str> = Vec.with_capacity(entries.len())
+        for i in 0..entries.len() { out.push(entries[i].name.clone()) }
+        out
+    }
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        try { std.sys.Fs.make_dir_all(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        try { std.sys.Fs.remove_tree(path)? } catch {
+            std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+        }
+    }
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } {
+        if std.os.target() is .Windows {
+            fail bloody_core.FsError.Io { message: "use Fs.SystemWithTemp(std.sys.temp_dir()) on Windows" }
+        }
+        let base: str = "/tmp"
+        let stamp: i64 = std.time.wall_ns()
+        for seq in 0..1024 {
+            let candidate: str = std.path.join(base, "${prefix}-${stamp}-${seq}")
+            let made: bool = try {
+                std.sys.Fs.create_dir_mode(candidate, 448u32)?
+                true
+            } catch {
+                std.sys.IoError { kind: .Exists, .. } => false
+                std.sys.IoError { kind, path: p } => fail map_io_error(std.sys.IoError { kind: kind, path: p })
+            }
+            if made { return candidate }
+        }
+        fail bloody_core.FsError.Io { message: "failed to allocate unique temp dir under ${base}" }
+    }
+}

@@ -1,0 +1,335 @@
+// 18 upstream copy_dir scenarios + 9 upstream package_compare scenarios adapted to Blood & service Fs.
+// Note: service Fs abstracts regular file/dir ops without OS symlink/hardlink syscalls.
+namespace bloody_blood
+
+priv struct CdFsState {
+    pub files: Map<str, Vec<u8>>
+    pub dirs: Set<str>
+    pub fail_read_path: Option<str>
+}
+
+priv fn cd_fs_new() -> CdFsState {
+    let dirs: Set<str> = Set.new()
+    let _ = dirs.insert(".")
+    CdFsState { files: Map.new(), dirs: move dirs, fail_read_path: .None }
+}
+
+priv fn cd_ensure_parents(mut st: CdFsState, norm_path: str) {
+    let p: str = manifest_dir(norm_path)
+    loop (cur: str = p) {
+        let _ = st.dirs.insert(cur.clone())
+        if cur == "." || cur.is_empty() {
+            break
+        }
+        let next: str = manifest_dir(cur)
+        if next == cur {
+            break
+        }
+        continue(next)
+    }
+}
+
+priv fn cd_put(mut st: CdFsState, path: str, content: str) {
+    let norm: str = norm_rel_path(path)
+    st.files.insert(norm.clone(), std.bytes.of_str(content))
+    cd_ensure_parents(mut st, norm)
+}
+
+priv fn cd_put_dir(mut st: CdFsState, path: str) {
+    let norm: str = norm_rel_path(path)
+    let _ = st.dirs.insert(norm.clone())
+    cd_ensure_parents(mut st, norm)
+}
+
+priv fn cd_fs_read_bytes(state: view Shared<Mutex<CdFsState>>, path: str) -> Vec<u8> fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let (denied, opt): (bool, Option<Vec<u8>>) = Shared.with_mutex(state) { mut st =>
+        let deny: bool = match st.fail_read_path {
+            .Some(fp) => fp == norm
+            .None => false
+        }
+        if deny {
+            (true, .None)
+        } else {
+            match st.files.get_view(norm) {
+                .Some(v) => (false, .Some(v.to_owned()))
+                .None => (false, .None)
+            }
+        }
+    }
+    if denied { fail .PermissionDenied { path: path.clone() } }
+    let .Some(bytes) = opt else { fail .NotFound { path: path.clone() } }
+    bytes
+}
+
+priv fn cd_fs_read_text(state: view Shared<Mutex<CdFsState>>, path: str) -> str fails { bloody_core.FsError } {
+    let bytes: Vec<u8> = cd_fs_read_bytes(state, path)?
+    std.text.from_utf8(bytes) catch {
+        std.Malformed { .. } => fail .Io { message: "invalid utf8" }
+    }
+}
+
+priv fn cd_fs_write_bytes(state: view Shared<Mutex<CdFsState>>, path: str, content: [u8]) {
+    let norm: str = norm_rel_path(path)
+    let owned: Vec<u8> = Vec.with_capacity<u8>(content.len())
+    for i in 0..content.len() {
+        owned.push(content[i])
+    }
+    Shared.with_mutex(state) { mut st =>
+        st.files.insert(norm.clone(), move owned)
+        cd_ensure_parents(mut st, norm)
+    }
+}
+
+priv fn cd_fs_list_dir(state: view Shared<Mutex<CdFsState>>, path: str) -> Vec<str> fails { bloody_core.FsError } {
+    let norm: str = norm_rel_path(path)
+    let prefix: str = if norm == "." { "" } else { "${norm}/" }
+    let (ok, items): (bool, Vec<str>) = Shared.with_mutex(state) { mut st =>
+        if !st.dirs.contains(norm) {
+            (false, [])
+        } else {
+            let seen: Set<str> = Set.new()
+            let out: Vec<str> = []
+            let keys: [str] = st.files.keys_view()
+            for i in 0..keys.len() {
+                let k: view str = keys[i]
+                if prefix.is_empty() || k.starts_with(prefix) {
+                    let rest: view str = k[prefix.len()..k.len()]
+                    let rb: [u8] = rest
+                    let stop: u64 = for j in 0..rb.len() {
+                        if rb[j] == '/' { break j }
+                    } else { rb.len() }
+                    let child_v: view str = rest[0..stop]
+                    let child: str = child_v.to_owned()
+                    if !child.is_empty() && seen.insert(child.clone()) {
+                        out.push(child)
+                    }
+                }
+            }
+            let ditems: [str] = st.dirs.items_view()
+            for i in 0..ditems.len() {
+                let d: view str = ditems[i]
+                if prefix.is_empty() || d.starts_with(prefix) {
+                    let rest: view str = d[prefix.len()..d.len()]
+                    if !rest.is_empty() {
+                        let rb: [u8] = rest
+                        let stop: u64 = for j in 0..rb.len() {
+                            if rb[j] == '/' { break j }
+                        } else { rb.len() }
+                        let child_v: view str = rest[0..stop]
+                        let child: str = child_v.to_owned()
+                        if !child.is_empty() && seen.insert(child.clone()) {
+                            out.push(child)
+                        }
+                    }
+                }
+            }
+            (true, out)
+        }
+    }
+    if !ok { fail .NotFound { path: path.clone() } }
+    items
+}
+
+priv layer CdFs(move state: Shared<Mutex<CdFsState>>): bloody_core.Fs {
+    fn read_text(path: str) -> str fails { bloody_core.FsError } { cd_fs_read_text(state, path)? }
+    fn read_bytes(path: str) -> Vec<u8> fails { bloody_core.FsError } { cd_fs_read_bytes(state, path)? }
+    fn write_text(path: str, content: str) -> () fails { bloody_core.FsError } { cd_fs_write_bytes(state, path, content) }
+    fn write_bytes(path: str, content: [u8]) -> () fails { bloody_core.FsError } { cd_fs_write_bytes(state, path, content) }
+    fn exists(path: str) -> bool {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => st.files.contains(norm) || st.dirs.contains(norm) }
+    }
+    fn is_dir(path: str) -> bool {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => st.dirs.contains(norm) }
+    }
+    fn list_dir(path: str) -> Vec<str> fails { bloody_core.FsError } { cd_fs_list_dir(state, path)? }
+    fn make_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st =>
+            let _ = st.dirs.insert(norm.clone())
+            cd_ensure_parents(mut st, norm)
+        }
+    }
+    fn remove_file(path: str) -> () fails { bloody_core.FsError } {
+        let norm: str = norm_rel_path(path)
+        Shared.with_mutex(state) { mut st => let _ = st.files.remove(norm) }
+    }
+    fn remove_dir_all(path: str) -> () fails { bloody_core.FsError } {
+        let norm: str = norm_rel_path(path)
+        let prefix: str = "${norm}/"
+        Shared.with_mutex(state) { mut st =>
+            let drop_f: Vec<str> = []
+            let keys: [str] = st.files.keys_view()
+            for i in 0..keys.len() {
+                if keys[i].starts_with(prefix) { drop_f.push(keys[i].clone()) }
+            }
+            for i in 0..drop_f.len() {
+                let _ = st.files.remove(drop_f[i])
+            }
+            let _ = st.dirs.remove(norm)
+        }
+    }
+    fn make_temp_dir(prefix: str) -> str fails { bloody_core.FsError } { "tmp/${prefix}" }
+}
+
+priv fn assert_fs_text(path: str, expected: str) needs { bloody_core.Fs } fails { bloody_core.FsError } {
+    let actual: str = bloody_core.Fs.read_text(path)?
+    assert actual == expected
+}
+
+test "gitignore_rules_matching" {
+    let rules: GitIgnoreRules = GitIgnoreRules.new()
+    rules.add_file(".", "# comment\r\ntarget/\r\n/root.tmp\r\n*.log\r\n!keep.log\r\nbuild/**\r\ntags\r\n")
+    assert rules.is_ignored("target", true)
+    assert !rules.is_ignored("target", false)
+    assert rules.is_ignored("root.tmp", false)
+    assert !rules.is_ignored("sub/root.tmp", false)
+    assert rules.is_ignored("a/b/debug.log", false)
+    assert !rules.is_ignored("keep.log", false)
+    assert rules.is_ignored("build/out/x.o", false)
+    assert rules.is_ignored("tags", false)
+}
+
+// copy_dir scenarios 1..18
+test "copy_dir_tracked_whitespace_sparse_and_ignore_overrides" {
+    let st: CdFsState = cd_fs_new()
+    cd_put(mut st, "src/.gitignore", "ignored/\n*.gen\ntags\n")
+    cd_put(mut st, "src/package.blood", "Package { name: \"demo\" }")
+    cd_put(mut st, "src/ignored/  spaced name .txt", "ws")
+    cd_put(mut st, "src/ignored/sparse.gen", "working-tree-edit")
+    cd_put(mut st, "src/ignored/untracked.gen", "drop-me")
+    cd_put(mut st, "src/ignored/submod/lib.blood", "submod")
+    cd_put(mut st, "src/nested/keep.blood", "ok")
+    cd_put(mut st, "src/.git/refs/tags/v1.0.0", "deadbeef")
+    cd_put(mut st, "src/.git/objects/ab/cd", "orig-obj")
+    cd_put(mut st, "dst/src/.git/objects/ab/cd", "existing-obj")
+    cd_put(mut st, "dst/src/ignored/deleted.gen", "stale")
+    cd_put(mut st, "dst/src/ignored/was_dir/x", "old-dir")
+    cd_put(mut st, "src/ignored/was_dir", "now-file")
+    cd_put_dir(mut st, "src/ignored/was_file_now_dir")
+    cd_put(mut st, "dst/src/ignored/was_file_now_dir", "old-file")
+
+    let sh: Shared<Mutex<CdFsState>> = Shared.new(Mutex.new(move st))
+    provide { CdFs(move sh) } {
+        let tracked: Vec<str> = [
+            "ignored/  spaced name .txt"
+            "ignored/sparse.gen"
+            "ignored/submod/lib.blood"
+            "ignored/deleted.gen"
+            "ignored/was_dir"
+            "ignored/was_file_now_dir"
+            "ignored/vanished_during_copy.gen"
+        ]
+        copy_dir_with_tracked("src", "dst", tracked.view_of())?
+        // (1) whitespace preserved, (2) sparse tracked copied, (3) deleted tracked removed
+        assert_fs_text("dst/src/ignored/  spaced name .txt", "ws")?
+        // (4) & (5) ignored tracked preserves working tree changes; untracked ignored dropped
+        assert_fs_text("dst/src/ignored/sparse.gen", "working-tree-edit")?
+        assert !bloody_core.Fs.exists("dst/src/ignored/untracked.gen")
+        assert !bloody_core.Fs.exists("dst/src/ignored/deleted.gen")
+        // (6) tracked dir replaced by file
+        assert_fs_text("dst/src/ignored/was_dir", "now-file")?
+        // (7) ignored tracked file replaced by dir preserves deletion
+        assert !bloody_core.Fs.exists("dst/src/ignored/was_file_now_dir")
+        // (8) file vanished during copy ignored cleanly
+        assert !bloody_core.Fs.exists("dst/src/ignored/vanished_during_copy.gen")
+        // (9) & (15) .git/objects keeps existing destination without altering original
+        assert_fs_text("dst/src/.git/objects/ab/cd", "existing-obj")?
+        assert_fs_text("src/.git/objects/ab/cd", "orig-obj")?
+        // (10) & (11) ignored tracked submodule file copied preserving outer copy root
+        assert_fs_text("dst/src/ignored/submod/lib.blood", "submod")?
+        // (12) .git metadata copied despite `tags` ignore rule
+        assert_fs_text("dst/src/.git/refs/tags/v1.0.0", "deadbeef")?
+        // (16) destination uses basename
+        assert_fs_text("dst/src/package.blood", "Package { name: \"demo\" }")?
+        assert_fs_text("dst/src/nested/keep.blood", "ok")?
+    }
+}
+
+test "copy_dir_git_file_errors_and_target_copy_semantics" {
+    let st: CdFsState = cd_fs_new()
+    cd_put(mut st, "wt/.gitignore", ".git\n*.ignored\n")
+    cd_put(mut st, "wt/.git", "gitdir: ../.git/worktrees/wt\n")
+    cd_put(mut st, "wt/target_a.txt", "alpha")
+    cd_put(mut st, "wt/tracked_link_copy.ignored", "beta")
+    cd_put(mut st, "errsrc/secret.txt", "nope")
+    st.fail_read_path = .Some("errsrc/secret.txt")
+    let sh: Shared<Mutex<CdFsState>> = Shared.new(Mutex.new(move st))
+    provide { CdFs(move sh) } {
+        // (13) .git file copied despite ignore rules
+        let tracked: Vec<str> = ["tracked_link_copy.ignored"]
+        copy_dir_with_tracked("wt", "out", tracked.view_of())?
+        assert_fs_text("out/wt/.git", "gitdir: ../.git/worktrees/wt\n")?
+        // (17) & (18) target files copied cleanly into destination tree
+        assert_fs_text("out/wt/target_a.txt", "alpha")?
+        assert_fs_text("out/wt/tracked_link_copy.ignored", "beta")?
+        // (14) non-NotFound copy errors are reported
+        assert (try copy_dir("errsrc", "out")).is_err()
+        assert (try copy_dir("missing_dir", "out")).is_err()
+    }
+}
+
+// package_compare scenarios 1..9 + README comparison
+test "package_compare_all_nine_scenarios_and_readme" {
+    let st: CdFsState = cd_fs_new()
+    cd_put(mut st, "empty_a", "")
+    cd_put(mut st, "empty_b", "")
+    let b8k: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..8192 {
+        b8k.push_byte('x')
+    }
+    let s8k: str = b8k.to_str()?
+    cd_put(mut st, "buf_a", s8k)
+    cd_put(mut st, "buf_b", s8k)
+
+    cd_put(mut st, "pkg_local/package.blood", "Package { name: \"p\", version: \"0.1.0\" }")
+    cd_put(mut st, "pkg_local/src/lib.blood", "pub fn ok() -> u8 { 1 }\n")
+    cd_put(mut st, "pkg_local/README.md", "# Demo v1\n")
+    cd_put(mut st, "pkg_local/.gitignore", "ignored.txt\n")
+    cd_put(mut st, "pkg_local/ignored.txt", "local-ignored")
+    cd_put(mut st, "pkg_local/package.lock", "Lock { deps: [] }")
+    cd_put(mut st, "pkg_local/.blood/store/cache", "abc")
+    cd_put(mut st, "pkg_local/target/bin", "bin")
+    cd_put(mut st, "pkg_local/.git/HEAD", "ref: refs/heads/main")
+
+    cd_put(mut st, "pkg_rel/package.blood", "Package { name: \"p\", version: \"0.1.0\" }")
+    cd_put(mut st, "pkg_rel/src/lib.blood", "pub fn ok() -> u8 { 1 }\n")
+    cd_put(mut st, "pkg_rel/README.md", "# Demo v1\n")
+    cd_put(mut st, "pkg_rel/.gitignore", "ignored.txt\n")
+    cd_put(mut st, "pkg_rel/.blood-ok", "")
+    cd_put(mut st, "pkg_rel/.blood_vcs_info.json", "{}")
+    cd_put(mut st, "pkg_rel/package.blood.orig", "orig")
+    cd_put(mut st, "pkg_rel/package.lock", "Lock { deps: [LockedDep { name: \"x\" }] }")
+
+    let sh: Shared<Mutex<CdFsState>> = Shared.new(Mutex.new(move st))
+    let sh_mut: Shared<Mutex<CdFsState>> = sh.share()
+    defer Shared.release_mutex(move sh_mut)
+    provide { CdFs(move sh) } {
+        // (1) empty & boundary
+        assert (are_files_equal("empty_a", "empty_b")?)
+        assert (are_files_equal("buf_a", "buf_b")?)
+        // (2) missing reported
+        assert (try are_files_equal("empty_a", "nope")).is_err()
+        // (3) & (4) excludes .blood/, target/, .git/, package.lock, markers
+        let listed: Vec<str> = list_packaged_files("pkg_local")?
+        assert listed.len() == 4
+        // (5), (6), (7), (8) equal despite .git, markers, lockfile, gitignored files
+        assert (are_packages_equal("pkg_local", "pkg_rel")?)
+        assert !(is_readme_updated("pkg_local", "pkg_rel", .None)?)
+        // (9) detects modified & added source files + README updates
+        Shared.with_mutex(sh_mut) { mut s =>
+            cd_put(mut s, "pkg_local/src/lib.blood", "pub fn changed() -> u8 { 2 }\n")
+            cd_put(mut s, "pkg_local/README.md", "# Demo v2\n")
+        }
+        assert !(are_packages_equal("pkg_local", "pkg_rel")?)
+        assert (is_readme_updated("pkg_local", "pkg_rel", .None)?)
+        Shared.with_mutex(sh_mut) { mut s =>
+            cd_put(mut s, "pkg_local/src/lib.blood", "pub fn ok() -> u8 { 1 }\n")
+            cd_put(mut s, "pkg_local/README.md", "# Demo v1\n")
+            cd_put(mut s, "pkg_local/src/main.blood", "pub fn main() -> u8 { 0 }\n")
+        }
+        assert !(are_packages_equal("pkg_local", "pkg_rel")?)
+    }
+}
