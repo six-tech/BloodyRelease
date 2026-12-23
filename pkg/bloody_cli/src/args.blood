@@ -286,3 +286,49 @@ pub fn parse_output_format(s: str) -> bloody_core.cmd.OutputFormat fails { blood
 pub fn build_cli_spec() -> cli.Spec {
     cli.describe<CliArgs>("bloody-release")
 }
+/// Determines whether `release` requires a configured forge client for remote PR or release API calls.
+pub fn release_needs_forge(
+    config: bloody_core.Config
+    args: ReleaseArgs
+) -> bool {
+    let release_always: bool = if args.release_on_pr_merge {
+        false
+    } else {
+        config.workspace.release_always ?? true
+    }
+    if !release_always {
+        return true
+    }
+    if args.dry_run {
+        return false
+    }
+    let default_rel: bool = config.workspace.defaults.git_release_enable ?? true
+    if default_rel {
+        return true
+    }
+    for i in 0..config.packages.len() {
+        let ov_rel: bool = config.packages[i].common.git_release_enable ?? default_rel
+        if ov_rel {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates repository URL presence for `release` without fabricating a placeholder RepoUrl.
+pub fn require_release_repo_url(
+    resolved: Option<bloody_core.RepoUrl>
+    needs_forge: bool
+) -> Option<bloody_core.RepoUrl> fails { bloody_core.cmd.CommandError } {
+    match resolved {
+        .Some(url) => .Some(url.clone())
+        .None => {
+            if needs_forge {
+                fail bloody_core.cmd.CommandError {
+                    message: "cannot determine repository URL; pass --repo-url or configure git remote origin"
+                }
+            }
+            .None
+        }
+    }
+}

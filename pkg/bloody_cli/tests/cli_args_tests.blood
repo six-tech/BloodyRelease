@@ -293,3 +293,15 @@ test "config_cli: 06 supports custom regexes version_group changelog_include and
         .Err(_) => assert false
     }
 }
+test "cli_args: 09 release_needs_forge and require_release_repo_url reject missing remote without sentinel" {
+    let default_cfg: bloody_core.Config = bloody_core.Config.default()
+    let tag_only_cfg: bloody_core.Config = must_cfg("[workspace]\ngit_release_enable = false\n")
+    assert bloody_cli.release_needs_forge(default_cfg, bloody_cli.ReleaseArgs {})
+    assert !bloody_cli.release_needs_forge(default_cfg, bloody_cli.ReleaseArgs { dry_run: true })
+    assert bloody_cli.release_needs_forge(default_cfg, bloody_cli.ReleaseArgs { dry_run: true, release_on_pr_merge: true })
+    assert !bloody_cli.release_needs_forge(tag_only_cfg, bloody_cli.ReleaseArgs {})
+    assert (try bloody_cli.require_release_repo_url(.None, true)).is_err()
+    assert (try bloody_cli.require_release_repo_url(.None, false)) == .Ok(.None)
+    let sample_url: bloody_core.RepoUrl = must_repo_url("https://github.com/six-tech/BloodyRelease")
+    assert (try bloody_cli.require_release_repo_url(.Some(sample_url.clone()), true)) == .Ok(.Some(sample_url))
+}

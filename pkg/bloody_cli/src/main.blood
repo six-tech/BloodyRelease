@@ -38,6 +38,48 @@ priv layer Diagnostics.CliStderr(min_level: bloody_core.LogLevel): bloody_core.D
     }
 }
 
+priv layer Forge.Unavailable(kind: bloody_core.ForgeKind): bloody_core.Forge {
+    fn forge_kind() -> bloody_core.ForgeKind { kind }
+    fn opened_prs(branch_prefix: str) -> Vec<bloody_core.PullRequest> fails { bloody_core.ForgeError } {
+        let _ = branch_prefix
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn associated_prs(commit_sha: str) -> Vec<bloody_core.PullRequest> fails { bloody_core.ForgeError } {
+        let _ = commit_sha
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn open_pr(req: bloody_core.NewPrRequest) -> bloody_core.PullRequest fails { bloody_core.ForgeError } {
+        let _ = req
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn update_pr(number: u64, title: str, body: str) -> bloody_core.PullRequest fails { bloody_core.ForgeError } {
+        let _ = number
+        let _ = title
+        let _ = body
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn close_pr(number: u64) -> () fails { bloody_core.ForgeError } {
+        let _ = number
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn add_labels(number: u64, labels: [str]) -> () fails { bloody_core.ForgeError } {
+        let _ = number
+        let _ = labels
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn create_commit_on_branch(req: bloody_core.VerifiedCommitRequest) -> str fails { bloody_core.ForgeError } {
+        let _ = req
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn create_release(req: bloody_core.NewReleaseRequest) -> bloody_core.GitRelease fails { bloody_core.ForgeError } {
+        let _ = req
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+    fn commit_author_login(commit_sha: str) -> Option<str> fails { bloody_core.ForgeError } {
+        let _ = commit_sha
+        fail .Unsupported { message: "forge unavailable without repository URL" }
+    }
+}
 priv fn load_cli_config(
     explicit: Option<str>
     manifest_path: str
@@ -171,12 +213,18 @@ priv fn dispatch_forge_command(
             match fmt {
                 .Json => write_stdout_line(bloody_core.cmd.release_output_json(out))
                 .Text => {
-                    if out.releases.is_empty() {
+                    let active: Vec<bloody_core.cmd.PackageReleaseSummary> = out.active_steps()
+                    if active.is_empty() {
                         write_stdout_line("No packages released.")
                     } else {
-                        for i in 0..out.releases.len() {
-                            let r: view bloody_core.cmd.PackageReleaseSummary = out.releases[i]
-                            write_stdout_line("${r.package_name} ${r.version} (${r.tag_name})")
+                        for i in 0..active.len() {
+                            let r: view bloody_core.cmd.PackageReleaseSummary = active[i]
+                            match r.outcome {
+                                .Released { version, tag, .. } => write_stdout_line("${r.package_name} ${version} (${tag})")
+                                .DryRun => write_stdout_line("${r.package_name} ${r.version} (${r.tag_name}) [dry-run]")
+                                .AlreadyTagged => ()
+                                .SkippedDisabled => ()
+                            }
                         }
                     }
                 }
@@ -259,19 +307,19 @@ priv fn dispatch_command(
             let cfg: bloody_core.Config = load_cli_config(args.config, args.manifest_path)?
             let repo_dir: str = bloody_core.cmd.dirname_cmd(args.manifest_path)
             let url_opt: Option<bloody_core.RepoUrl> = bloody_core.cmd.resolve_repo_url(repo_dir, match args.repo_url { .Some(u) => .Some(u.clone()), .None => cfg.workspace.repo_url.clone() })
-            let repo_url: bloody_core.RepoUrl = match url_opt {
-                .Some(u) => u
-                .None => bloody_core.RepoUrl {
-                    scheme: "https"
-                    host: "github.com"
-                    port: .None
-                    owner: "owner"
-                    name: "repo"
-                    path: "owner/repo"
+            let needs_forge: bool = release_needs_forge(cfg, args)
+            let checked_url: Option<bloody_core.RepoUrl> = require_release_repo_url(url_opt, needs_forge)?
+            match checked_url {
+                .Some(repo_url) => {
+                    let token: bloody_core.SecretToken = bloody_core.SecretToken.new(raw_tok)
+                    dispatch_with_forge(.Release { args: args.clone() }, fk, move repo_url, move token)?
+                }
+                .None => {
+                    provide { bloody_core.Forge = Forge.Unavailable(fk) } {
+                        dispatch_forge_command(.Release { args: args.clone() })?
+                    }
                 }
             }
-            let token: bloody_core.SecretToken = bloody_core.SecretToken.new(raw_tok)
-            dispatch_with_forge(.Release { args: args.clone() }, fk, move repo_url, move token)?
         }
         .SetVersion { args } => {
             let fmt: bloody_core.cmd.OutputFormat = try {

@@ -25,11 +25,14 @@ A Blood-native port of [release-plz v0.5.0](https://github.com/release-plz/relea
 Prerequisites: Blood `0.0.19` and `git`. On Linux, install `clang` and `libcurl4-openssl-dev` (required by `pkg/bloody_http/c/http_linux.c`). On macOS, the Apple `Foundation` framework is preinstalled. On Windows, WinHTTP is built into the OS.
 
 ```sh
-blood build --opt 3 pkg/bloody_cli
+mkdir -p target
+blood build --opt 3 pkg/bloody_cli -o target/bloody-release
 ./target/bloody-release update
 ./target/bloody-release release-pr --forge github
 ./target/bloody-release release --dry-run
 ```
+
+*(On Windows, pass `-o target/bloody-release.exe` and invoke `.\target\bloody-release.exe`. `.github/workflows/release.yml` outputs the release asset to `dist/bloody-release`.)*
 
 ### Add `bloody_core` as a Blood library dependency
 
@@ -114,7 +117,8 @@ blood test --all-reaching
 blood test --release --all-reaching
 
 # Build CLI binary and run -O3 benchmarks
-blood build --opt 3 pkg/bloody_cli
+mkdir -p target
+blood build --opt 3 pkg/bloody_cli -o target/bloody-release
 blood bench -k bench_ --samples 7
 ```
 

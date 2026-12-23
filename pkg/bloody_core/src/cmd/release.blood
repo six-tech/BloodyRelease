@@ -18,31 +18,70 @@ pub struct ReleaseRequest {
     pub plan_override: Option<bloody_core.ReleasePlan> = .None
 }
 
+/// Closed outcome for a single package release step (zero coupled booleans).
+@derive(Eq, Show)
+pub enum ReleaseStepOutcome {
+    Released { version: str, tag: str, release_url: Option<str> }
+    AlreadyTagged
+    SkippedDisabled
+    DryRun
+}
+
 @derive(Eq, Show)
 pub struct PackageReleaseSummary {
     pub package_name: str
     pub version: str
     pub tag_name: str
-    pub release_url: Option<str>
     pub draft: bool
     pub prerelease: bool
-    pub tag_created: bool
-    pub release_created: bool
+    pub outcome: ReleaseStepOutcome
 }
 
 @derive(Eq, Show)
 pub struct ReleaseOutput {
-    pub releases: Vec<PackageReleaseSummary>
-    pub skipped: Vec<str>
-    pub dry_run: bool
+    pub steps: Vec<PackageReleaseSummary>
 }
 
-pub fn ReleaseOutput.empty(dry_run: bool) -> ReleaseOutput {
+pub fn ReleaseOutput.empty() -> ReleaseOutput {
     ReleaseOutput {
-        releases: []
-        skipped: []
-        dry_run: dry_run
+        steps: []
     }
+}
+
+/// Returns true if any step in `out` was executed in dry-run mode.
+pub fn ReleaseOutput.is_dry_run(out: ReleaseOutput) -> bool {
+    for i in 0..out.steps.len() {
+        if out.steps[i].outcome is .DryRun {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns names of packages whose step outcome is `AlreadyTagged` or `SkippedDisabled`.
+pub fn ReleaseOutput.skipped_names(out: ReleaseOutput) -> Vec<str> {
+    let names: Vec<str> = []
+    for i in 0..out.steps.len() {
+        match out.steps[i].outcome {
+            .AlreadyTagged => names.push(out.steps[i].package_name.clone())
+            .SkippedDisabled => names.push(out.steps[i].package_name.clone())
+            _ => ()
+        }
+    }
+    names
+}
+
+/// Returns all step summaries that are `Released` or `DryRun`.
+pub fn ReleaseOutput.active_steps(out: ReleaseOutput) -> Vec<PackageReleaseSummary> {
+    let active: Vec<PackageReleaseSummary> = []
+    for i in 0..out.steps.len() {
+        match out.steps[i].outcome {
+            .Released { .. } => active.push(out.steps[i].clone())
+            .DryRun => active.push(out.steps[i].clone())
+            _ => ()
+        }
+    }
+    active
 }
 
 priv fn build_head_release_plan(
@@ -188,33 +227,65 @@ priv fn build_release_body(
     }
 }
 
-/// Encodes ReleaseOutput as JSON for `-o json`.
+priv fn outcome_status_str(outcome: view ReleaseStepOutcome) -> str {
+    match outcome {
+        .Released { .. } => "released"
+        .AlreadyTagged => "already_tagged"
+        .SkippedDisabled => "skipped_disabled"
+        .DryRun => "dry_run"
+    }
+}
+
+/// Encodes ReleaseOutput as JSON for `-o json`, deriving all fields from `ReleaseStepOutcome`.
 pub fn release_output_json(out: ReleaseOutput) -> str {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    let dry_run: bool = out.is_dry_run()
+    let skipped: Vec<str> = out.skipped_names()
     buf.push_byte('{')
-    bloody_core.json_push_bool_field(mut buf, "dry_run", out.dry_run, .First)
+    bloody_core.json_push_bool_field(mut buf, "dry_run", dry_run, .First)
     buf.push_str(",\"releases\":[")
-    for i in 0..out.releases.len() {
-        if i > 0 {
-            buf.push_byte(',')
+    let wrote_any: bool = false
+    for i in 0..out.steps.len() {
+        let r: view PackageReleaseSummary = out.steps[i]
+        match r.outcome {
+            .Released { version, tag, release_url } => {
+                if wrote_any {
+                    buf.push_byte(',')
+                }
+                wrote_any = true
+                buf.push_byte('{')
+                bloody_core.json_push_str_field(mut buf, "package_name", r.package_name, false)
+                bloody_core.json_push_str_field(mut buf, "version", version, true)
+                bloody_core.json_push_str_field(mut buf, "tag_name", tag, true)
+                bloody_core.json_push_str_field(mut buf, "outcome", outcome_status_str(r.outcome), true)
+                match release_url {
+                    .Some(u) => bloody_core.json_push_str_field(mut buf, "release_url", u, true)
+                    .None => ()
+                }
+                bloody_core.json_push_bool_field(mut buf, "draft", r.draft, .Next)
+                bloody_core.json_push_bool_field(mut buf, "prerelease", r.prerelease, .Next)
+                buf.push_byte('}')
+            }
+            .DryRun => {
+                if wrote_any {
+                    buf.push_byte(',')
+                }
+                wrote_any = true
+                buf.push_byte('{')
+                bloody_core.json_push_str_field(mut buf, "package_name", r.package_name, false)
+                bloody_core.json_push_str_field(mut buf, "version", r.version, true)
+                bloody_core.json_push_str_field(mut buf, "tag_name", r.tag_name, true)
+                bloody_core.json_push_str_field(mut buf, "outcome", outcome_status_str(r.outcome), true)
+                bloody_core.json_push_bool_field(mut buf, "draft", r.draft, .Next)
+                bloody_core.json_push_bool_field(mut buf, "prerelease", r.prerelease, .Next)
+                buf.push_byte('}')
+            }
+            .AlreadyTagged => ()
+            .SkippedDisabled => ()
         }
-        let r: view PackageReleaseSummary = out.releases[i]
-        buf.push_byte('{')
-        bloody_core.json_push_str_field(mut buf, "package_name", r.package_name, false)
-        bloody_core.json_push_str_field(mut buf, "version", r.version, true)
-        bloody_core.json_push_str_field(mut buf, "tag_name", r.tag_name, true)
-        match r.release_url {
-            .Some(u) => bloody_core.json_push_str_field(mut buf, "release_url", u, true)
-            .None => ()
-        }
-        bloody_core.json_push_bool_field(mut buf, "draft", r.draft, .Next)
-        bloody_core.json_push_bool_field(mut buf, "prerelease", r.prerelease, .Next)
-        bloody_core.json_push_bool_field(mut buf, "tag_created", r.tag_created, .Next)
-        bloody_core.json_push_bool_field(mut buf, "release_created", r.release_created, .Next)
-        buf.push_byte('}')
     }
     buf.push_str("]")
-    bloody_core.json_push_str_array_field(mut buf, "skipped", out.skipped.view_of(), true)
+    bloody_core.json_push_str_array_field(mut buf, "skipped", skipped.view_of(), true)
     buf.push_byte('}')
     try {
         buf.to_str()?
@@ -250,7 +321,7 @@ pub fn run_release(
     }
     if !should_release_commit(repo, req.release_always, req.branch_prefix)? {
         bloody_core.Diagnostics.emit(.Info, "HEAD is not a merged release PR and release_always is false; skipping release")
-        return ReleaseOutput.empty(req.dry_run)
+        return ReleaseOutput.empty()
     }
     let plan: bloody_core.ReleasePlan = match req.plan_override {
         .Some(p) => p
@@ -263,8 +334,7 @@ pub fn run_release(
         err => fail CommandError { message: "failed to read HEAD commit: $err" }
     }
 
-    let released: Vec<PackageReleaseSummary> = []
-    let skipped: Vec<str> = []
+    let steps: Vec<PackageReleaseSummary> = []
 
     // Iterate strictly in ReleasePlan.release_order (dependencies before dependents).
     for oi in 0..plan.release_order.len() {
@@ -279,8 +349,16 @@ pub fn run_release(
         let .Some(u) = u_opt else { continue }
         let eff: bloody_core.EffectivePackageConfig = req.config.effective_package(u.name)
         let (enabled, do_tag, do_release) = effective_git_flags(u.mode, req.git_tag_override, req.git_release_override)
+        let is_pre: bool = should_mark_prerelease(eff.git_release_type, u.next_version)
         if !enabled || (!do_tag && !do_release) {
-            skipped.push(u.name.clone())
+            steps.push(PackageReleaseSummary {
+                package_name: u.name.clone()
+                version: u.next_version.clone()
+                tag_name: u.tag_name.clone()
+                draft: eff.git_release_draft
+                prerelease: is_pre
+                outcome: .SkippedDisabled
+            })
             continue
         }
         let existing_tag: Option<str> = try {
@@ -290,7 +368,14 @@ pub fn run_release(
         }
         if existing_tag.is_some() {
             bloody_core.Diagnostics.emit(.Info, "${u.name} ${u.next_version}: already released (tag ${u.tag_name} exists)")
-            skipped.push(u.name.clone())
+            steps.push(PackageReleaseSummary {
+                package_name: u.name.clone()
+                version: u.next_version.clone()
+                tag_name: u.tag_name.clone()
+                draft: eff.git_release_draft
+                prerelease: is_pre
+                outcome: .AlreadyTagged
+            })
             continue
         }
         if !req.no_verify && (eff.verify_check || eff.verify_lint || eff.verify_test) {
@@ -308,21 +393,17 @@ pub fn run_release(
             }
         }
         let release_name: str = resolve_release_name(eff, u.name, u.next_version, u.tag_name)?
-        let is_pre: bool = should_mark_prerelease(eff.git_release_type, u.next_version)
         if req.dry_run {
-            released.push(PackageReleaseSummary {
+            steps.push(PackageReleaseSummary {
                 package_name: u.name.clone()
                 version: u.next_version.clone()
                 tag_name: u.tag_name.clone()
-                release_url: .None
                 draft: eff.git_release_draft
                 prerelease: is_pre
-                tag_created: false
-                release_created: false
+                outcome: .DryRun
             })
             continue
         }
-        let tag_created: bool = false
         if do_tag {
             try {
                 bloody_core.Git.create_tag(repo, u.tag_name, .Some(release_name.clone()))?
@@ -330,10 +411,8 @@ pub fn run_release(
             } catch {
                 err => fail CommandError { message: "failed to create/push tag '${u.tag_name}': $err" }
             }
-            tag_created = true
         }
         let rel_url: Option<str> = .None
-        let rel_created: bool = false
         if do_release {
             let body: str = build_release_body(u, eff, repo_url, head_sha)?
             let rel_req: bloody_core.NewReleaseRequest = bloody_core.NewReleaseRequest {
@@ -351,23 +430,22 @@ pub fn run_release(
                 err => fail CommandError { message: "failed to create forge release for '${u.tag_name}': $err" }
             }
             rel_url = .Some(created.html_url)
-            rel_created = true
         }
-        released.push(PackageReleaseSummary {
+        steps.push(PackageReleaseSummary {
             package_name: u.name.clone()
             version: u.next_version.clone()
             tag_name: u.tag_name.clone()
-            release_url: rel_url
             draft: eff.git_release_draft
             prerelease: is_pre
-            tag_created: tag_created
-            release_created: rel_created
+            outcome: .Released {
+                version: u.next_version.clone()
+                tag: u.tag_name.clone()
+                release_url: rel_url
+            }
         })
     }
 
     ReleaseOutput {
-        releases: move released
-        skipped: move skipped
-        dry_run: req.dry_run
+        steps: move steps
     }
 }

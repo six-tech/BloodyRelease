@@ -120,7 +120,7 @@ test "git_only: 08 release mode enabled with git_tag only" {
     defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
     go_seed(fs_d, git_d, "0.2.0", "", "")
     match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\ngit_tag_enable = true\ngit_release_enable = false\n") {
-        .Ok(o) => { assert o.releases[0].tag_created; assert !o.releases[0].release_created }
+        .Ok(o) => { assert o.active_steps()[0].outcome is .Released { release_url: .None, .. }; assert Shared.with_mutex(git_d) { mut g => g.created_tags == ["v0.2.0"] } }
         .Err(_) => assert false
     }
 }
@@ -132,7 +132,7 @@ test "git_only: 09 release mode enabled with git_release only" {
     defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
     go_seed(fs_d, git_d, "0.2.0", "", "")
     match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\ngit_tag_enable = false\ngit_release_enable = true\n") {
-        .Ok(o) => { assert !o.releases[0].tag_created; assert o.releases[0].release_created }
+        .Ok(o) => { assert o.active_steps()[0].outcome is .Released { release_url: .Some(_), .. }; assert Shared.with_mutex(git_d) { mut g => g.created_tags.is_empty() } }
         .Err(_) => assert false
     }
 }
@@ -144,7 +144,7 @@ test "git_only: 10 release mode disabled skips tag and release" {
     defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
     go_seed(fs_d, git_d, "0.2.0", "", "")
     match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\nrelease = false\n") {
-        .Ok(o) => { assert o.releases.is_empty(); assert o.skipped == ["demo"] }
+        .Ok(o) => { assert o.active_steps().is_empty(); assert o.skipped_names() == ["demo"] }
         .Err(_) => assert false
     }
 }
@@ -156,7 +156,7 @@ test "git_only: 11 per-package override enables git_tag while workspace disables
     defer Shared.release_mutex(move fs_d); defer Shared.release_mutex(move git_d); defer Shared.release_mutex(move forge_d)
     go_seed(fs_d, git_d, "0.3.0", "", "")
     match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "[workspace]\nrelease = false\n[[package]]\nname = \"demo\"\nrelease = true\n") {
-        .Ok(o) => assert o.releases.len() == 1
+        .Ok(o) => assert o.active_steps().len() == 1
         .Err(_) => assert false
     }
 }
@@ -172,7 +172,7 @@ test "git_only: 12 multi-package tags follow dependency order" {
         d.put("repo/pkg/a_lib/package.blood", "Package {\n    name: \"a_lib\"\n    version: \"0.1.0\"\n    caps: []\n}\n")
     }
     match go_run_rel(fs_d, git_d, forge_d, "repo/workspace.blood", "") {
-        .Ok(o) => assert o.releases[0].tag_name == "a_lib-v0.1.0" && o.releases[1].tag_name == "z_app-v0.1.0"
+        .Ok(o) => assert o.active_steps()[0].tag_name == "a_lib-v0.1.0" && o.active_steps()[1].tag_name == "z_app-v0.1.0"
         .Err(_) => assert false
     }
 }
@@ -229,7 +229,7 @@ test "git_only: 17 existing tag skips second release run" {
     go_seed(fs_d, git_d, "1.0.0", "", "")
     assert go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "").is_ok()
     match go_run_rel(fs_d, git_d, forge_d, "repo/package.blood", "") {
-        .Ok(o) => { assert o.releases.is_empty(); assert o.skipped == ["demo"] }
+        .Ok(o) => { assert o.active_steps().is_empty(); assert o.skipped_names() == ["demo"] }
         .Err(_) => assert false
     }
 }
@@ -253,7 +253,7 @@ test "git_only: 19 multi-package skips already tagged member and releases untagg
     }
     Shared.with_mutex(git_d) { mut g => g.tags.insert("a-v1.0.0", "old") }
     match go_run_rel(fs_d, git_d, forge_d, "repo/workspace.blood", "") {
-        .Ok(o) => { assert o.releases.len() == 1; assert o.releases[0].package_name == "b"; assert o.skipped == ["a"] }
+        .Ok(o) => { assert o.active_steps().len() == 1; assert o.active_steps()[0].package_name == "b"; assert o.skipped_names() == ["a"] }
         .Err(_) => assert false
     }
 }
@@ -450,7 +450,7 @@ test "git_only: 34 real local git tag creation and push to bare remote" {
             }
         }
         match res {
-            .Ok(o) => assert o.releases.len() == 1 && o.releases[0].tag_name == "v0.3.0"
+            .Ok(o) => assert o.active_steps().len() == 1 && o.active_steps()[0].tag_name == "v0.3.0"
             .Err(_) => assert false
         }
     }

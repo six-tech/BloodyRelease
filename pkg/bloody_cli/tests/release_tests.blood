@@ -26,10 +26,9 @@ test "release: 01 single package creates tag pushes and creates forge release" {
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", bloody_core.Config.default()))
     match res {
         .Ok(out) => {
-            assert out.releases.len() == 1
-            assert out.releases[0].tag_name == "v0.2.0"
-            assert out.releases[0].tag_created
-            assert out.releases[0].release_created
+            assert out.active_steps().len() == 1
+            assert out.active_steps()[0].tag_name == "v0.2.0"
+            assert out.active_steps()[0].outcome is .Released { release_url: .Some(_), .. }
             let pushed: Vec<str> = Shared.with_mutex(git_d) { mut g => g.pushes.clone() }
             assert pushed == ["refs/tags/v0.2.0"]
         }
@@ -50,9 +49,9 @@ test "release: 02 topological order tags dependency before dependent" {
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/workspace.blood", bloody_core.Config.default()))
     match res {
         .Ok(out) => {
-            assert out.releases.len() == 2
-            assert out.releases[0].package_name == "core"
-            assert out.releases[1].package_name == "app"
+            assert out.active_steps().len() == 2
+            assert out.active_steps()[0].package_name == "core"
+            assert out.active_steps()[1].package_name == "app"
             let tags: Vec<str> = Shared.with_mutex(git_d) { mut g => g.created_tags.clone() }
             assert tags == ["core-v0.1.0", "app-v0.1.0"]
         }
@@ -70,8 +69,8 @@ test "release: 03 idempotent rerun skips already existing tag" {
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", bloody_core.Config.default()))
     match res {
         .Ok(out) => {
-            assert out.releases.is_empty()
-            assert out.skipped == ["demo"]
+            assert out.active_steps().is_empty()
+            assert out.skipped_names() == ["demo"]
         }
         .Err(_) => assert false
     }
@@ -87,10 +86,9 @@ test "release: 04 dry_run creates neither git tag nor forge release" {
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
     match res {
         .Ok(out) => {
-            assert out.dry_run
-            assert out.releases.len() == 1
-            assert !out.releases[0].tag_created
-            assert !out.releases[0].release_created
+            assert out.is_dry_run()
+            assert out.active_steps().len() == 1
+            assert out.active_steps()[0].outcome is .DryRun
             assert Shared.with_mutex(git_d) { mut g => g.created_tags.is_empty() }
             assert Shared.with_mutex(forge_d) { mut f => f.releases.is_empty() }
         }
@@ -122,7 +120,7 @@ test "release: 06 release_always false releases when associated PR has release p
     }
     let req = bloody_core.cmd.ReleaseRequest { manifest_path: "repo/package.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo"), release_always: false, no_verify: true }
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
-    match res { .Ok(out) => assert out.releases.len() == 1, .Err(_) => assert false }
+    match res { .Ok(out) => assert out.active_steps().len() == 1, .Err(_) => assert false }
 }
 
 test "release: 07 release disabled skips package" {
@@ -133,7 +131,7 @@ test "release: 07 release disabled skips package" {
     seed_single_rel(fs_d, "0.5.0")
     let cfg = must_cfg("[workspace]\nrelease = false\n")
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", cfg))
-    match res { .Ok(out) => { assert out.releases.is_empty(); assert out.skipped == ["demo"] }, .Err(_) => assert false }
+    match res { .Ok(out) => { assert out.active_steps().is_empty(); assert out.skipped_names() == ["demo"] }, .Err(_) => assert false }
 }
 
 test "release: 08 draft and prerelease auto flags propagate to forge" {
@@ -160,7 +158,7 @@ test "release: 09 git_release_type pre marks stable version as prerelease" {
     seed_single_rel(fs_d, "1.2.0")
     let cfg = must_cfg("[workspace]\ngit_release_type = \"pre\"\n")
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", cfg))
-    match res { .Ok(out) => assert out.releases[0].prerelease, .Err(_) => assert false }
+    match res { .Ok(out) => assert out.active_steps()[0].prerelease, .Err(_) => assert false }
 }
 
 test "release: 10 git_release_type prod marks rc version as non-prerelease" {
@@ -171,7 +169,7 @@ test "release: 10 git_release_type prod marks rc version as non-prerelease" {
     seed_single_rel(fs_d, "1.2.0-alpha.1")
     let cfg = must_cfg("[workspace]\ngit_release_type = \"prod\"\n")
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", cfg))
-    match res { .Ok(out) => assert !out.releases[0].prerelease, .Err(_) => assert false }
+    match res { .Ok(out) => assert !out.active_steps()[0].prerelease, .Err(_) => assert false }
 }
 
 test "release: 11 custom tag and release name and body templates render" {
@@ -217,23 +215,64 @@ test "release: 12 plan_override SSOT is honored verbatim without recomputing ver
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
     match res {
         .Ok(out) => {
-            assert out.releases[0].version == "9.9.9"
-            assert out.releases[0].tag_name == "v9.9.9"
+            assert out.active_steps()[0].version == "9.9.9"
+            assert out.active_steps()[0].tag_name == "v9.9.9"
         }
         .Err(_) => assert false
     }
 }
 
-test "release: 13 release_output_json encodes releases and skipped arrays" {
+test "release: 13 release_output_json encodes all ReleaseStepOutcome variants" {
     let out = bloody_core.cmd.ReleaseOutput {
-        releases: [bloody_core.cmd.PackageReleaseSummary { package_name: "demo", version: "1.0.0", tag_name: "v1.0.0", release_url: .Some("https://example.test/r/1"), draft: false, prerelease: false, tag_created: true, release_created: true }]
-        skipped: ["other"]
-        dry_run: false
+        steps: [
+            bloody_core.cmd.PackageReleaseSummary {
+                package_name: "demo"
+                version: "1.0.0"
+                tag_name: "v1.0.0"
+                draft: false
+                prerelease: false
+                outcome: .Released { version: "1.0.0", tag: "v1.0.0", release_url: .Some("https://example.test/r/1") }
+            }
+            bloody_core.cmd.PackageReleaseSummary {
+                package_name: "tagged"
+                version: "0.9.0"
+                tag_name: "v0.9.0"
+                draft: false
+                prerelease: false
+                outcome: .AlreadyTagged
+            }
+            bloody_core.cmd.PackageReleaseSummary {
+                package_name: "off"
+                version: "0.1.0"
+                tag_name: "v0.1.0"
+                draft: false
+                prerelease: false
+                outcome: .SkippedDisabled
+            }
+        ]
     }
+    assert !out.is_dry_run()
+    assert out.skipped_names() == ["tagged", "off"]
     let j: str = bloody_core.cmd.release_output_json(out)
     assert j.contains("\"package_name\":\"demo\"")
     assert j.contains("\"tag_name\":\"v1.0.0\"")
-    assert j.contains("\"skipped\":[\"other\"]")
+    assert j.contains("\"outcome\":\"released\"")
+    assert j.contains("\"skipped\":[\"tagged\",\"off\"]")
+    assert j.contains("\"dry_run\":false")
+    let dry_out = bloody_core.cmd.ReleaseOutput {
+        steps: [bloody_core.cmd.PackageReleaseSummary {
+            package_name: "dry"
+            version: "2.0.0"
+            tag_name: "v2.0.0"
+            draft: false
+            prerelease: false
+            outcome: .DryRun
+        }]
+    }
+    assert dry_out.is_dry_run()
+    let dj: str = bloody_core.cmd.release_output_json(dry_out)
+    assert dj.contains("\"outcome\":\"dry_run\"")
+    assert dj.contains("\"dry_run\":true")
 }
 
 test "release: 14 single_package filter releases only selected workspace member" {
@@ -248,7 +287,7 @@ test "release: 14 single_package filter releases only selected workspace member"
     }
     let req = bloody_core.cmd.ReleaseRequest { manifest_path: "repo/workspace.blood", config: bloody_core.Config.default(), repo_dir: .Some("repo"), no_verify: true, single_package: .Some("b") }
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), req)
-    match res { .Ok(out) => { assert out.releases.len() == 1; assert out.releases[0].package_name == "b" }, .Err(_) => assert false }
+    match res { .Ok(out) => { assert out.active_steps().len() == 1; assert out.active_steps()[0].package_name == "b" }, .Err(_) => assert false }
 }
 
 test "release: 15 git_tag false creates forge release without git tag" {
@@ -259,7 +298,7 @@ test "release: 15 git_tag false creates forge release without git tag" {
     seed_single_rel(fs_d, "0.6.0")
     let cfg = must_cfg("[workspace]\ngit_tag_enable = false\ngit_release_enable = true\n")
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", cfg))
-    match res { .Ok(out) => { assert !out.releases[0].tag_created; assert out.releases[0].release_created }, .Err(_) => assert false }
+    match res { .Ok(out) => { assert out.active_steps()[0].outcome is .Released { release_url: .Some(_), .. }; assert Shared.with_mutex(git_d) { mut g => g.created_tags.is_empty() } }, .Err(_) => assert false }
 }
 
 test "release: 16 git_release false creates git tag without forge release" {
@@ -270,7 +309,7 @@ test "release: 16 git_release false creates git tag without forge release" {
     seed_single_rel(fs_d, "0.7.0")
     let cfg = must_cfg("[workspace]\ngit_tag_enable = true\ngit_release_enable = false\n")
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", cfg))
-    match res { .Ok(out) => { assert out.releases[0].tag_created; assert !out.releases[0].release_created }, .Err(_) => assert false }
+    match res { .Ok(out) => { assert out.active_steps()[0].outcome is .Released { release_url: .None, .. }; assert Shared.with_mutex(git_d) { mut g => g.created_tags == ["v0.7.0"] } }, .Err(_) => assert false }
 }
 
 test "release: 17 both git_tag and git_release false skips package" {
@@ -281,7 +320,7 @@ test "release: 17 both git_tag and git_release false skips package" {
     seed_single_rel(fs_d, "0.7.0")
     let cfg = must_cfg("[workspace]\ngit_tag_enable = false\ngit_release_enable = false\n")
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/package.blood", cfg))
-    match res { .Ok(out) => { assert out.releases.is_empty(); assert out.skipped == ["demo"] }, .Err(_) => assert false }
+    match res { .Ok(out) => { assert out.active_steps().is_empty(); assert out.skipped_names() == ["demo"] }, .Err(_) => assert false }
 }
 
 test "release: 18 push failure aborts before creating forge release" {
@@ -373,9 +412,9 @@ test "release: 24 extracts PR contributors from changelog body" {
 }
 
 test "release: 25 release_empty output json format" {
-    let j: str = bloody_core.cmd.release_output_json(bloody_core.cmd.ReleaseOutput.empty(true))
+    let j: str = bloody_core.cmd.release_output_json(bloody_core.cmd.ReleaseOutput { steps: [bloody_core.cmd.PackageReleaseSummary { package_name: "demo", version: "0.1.0", tag_name: "v0.1.0", draft: false, prerelease: false, outcome: .DryRun }] })
     assert j.contains("\"dry_run\":true")
-    assert j.contains("\"releases\":[]")
+    assert j.contains("\"outcome\":\"dry_run\"")
 }
 
 test "release: 26 three-package diamond releases leaves before middle before top" {
@@ -393,9 +432,9 @@ test "release: 26 three-package diamond releases leaves before middle before top
     let res = run_release_in_mem(move fs_d.share(), git_d.share(), forge_d.share(), mk_rel_req("repo/workspace.blood", bloody_core.Config.default()))
     match res {
         .Ok(out) => {
-            assert out.releases.len() == 4
-            assert out.releases[0].package_name == "base"
-            assert out.releases[3].package_name == "top"
+            assert out.active_steps().len() == 4
+            assert out.active_steps()[0].package_name == "base"
+            assert out.active_steps()[3].package_name == "top"
         }
         .Err(_) => assert false
     }

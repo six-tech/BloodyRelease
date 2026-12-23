@@ -19,12 +19,12 @@ pub fn upstream_parity_ledger() -> Vec<ParityRow> {
         // crates/git_cmd (20)
         ParityRow { upstream_file: "crates/git_cmd/src/lib.rs", upstream_count: 20, blood_suite: "bloody_host/tests/git_cmd_tests.blood", disposition: "direct" }
         // crates/fake_package (3)
-        ParityRow { upstream_file: "crates/fake_package/src/package.rs", upstream_count: 3, blood_suite: "bloody_core/tests/fake_package.blood", disposition: "direct" }
+        ParityRow { upstream_file: "crates/fake_package/src/package.rs", upstream_count: 3, blood_suite: "bloody_core/tests/core_foundation_tests.blood", disposition: "direct" }
         // crates/cargo_utils (8 -> Blood token/version/package-backend equivalents)
         ParityRow { upstream_file: "crates/cargo_utils/src/token.rs", upstream_count: 3, blood_suite: "bloody_core/tests/core_foundation_tests.blood", disposition: "adapted-secret-token" }
         ParityRow { upstream_file: "crates/cargo_utils/src/version.rs", upstream_count: 1, blood_suite: "bloody_blood/tests/manifest_tests.blood", disposition: "adapted-blood-manifest" }
         ParityRow { upstream_file: "crates/cargo_utils/src/registry.rs", upstream_count: 4, blood_suite: "bloody_cli/tests/git_only_tests.blood", disposition: "adapted-git-tag-model" }
-        // crates/release_plz_core (166)
+        // crates/release_plz_core (191)
         ParityRow { upstream_file: "crates/release_plz_core/src/changelog.rs", upstream_count: 8, blood_suite: "bloody_core/tests/changelog_tests.blood", disposition: "direct" }
         ParityRow { upstream_file: "crates/release_plz_core/src/changelog_parser.rs", upstream_count: 8, blood_suite: "bloody_core/tests/changelog_tests.blood", disposition: "direct" }
         ParityRow { upstream_file: "crates/release_plz_core/src/tera.rs", upstream_count: 8, blood_suite: "bloody_core/tests/template_tests.blood", disposition: "direct" }
@@ -67,7 +67,7 @@ pub fn upstream_parity_ledger() -> Vec<ParityRow> {
         ParityRow { upstream_file: "crates/release_plz/src/generate_schema.rs", upstream_count: 2, blood_suite: "bloody_cli/tests/completions_schema_tests.blood", disposition: "direct" }
         ParityRow { upstream_file: "crates/release_plz/src/init/mod.rs", upstream_count: 4, blood_suite: "bloody_cli/tests/cli_args_tests.blood", disposition: "adapted-blood-workflow" }
         ParityRow { upstream_file: "crates/release_plz/src/update_checker.rs", upstream_count: 1, blood_suite: "bloody_cli/tests/cli_args_tests.blood", disposition: "direct" }
-        // crates/release_plz/tests/all integration tests (199)
+        // crates/release_plz/tests/all integration tests (200)
         ParityRow { upstream_file: "crates/release_plz/tests/all/changelog.rs", upstream_count: 8, blood_suite: "bloody_cli/tests/changelog_it_tests.blood", disposition: "direct" }
         ParityRow { upstream_file: "crates/release_plz/tests/all/completion_test.rs", upstream_count: 1, blood_suite: "bloody_cli/tests/completions_schema_tests.blood", disposition: "direct" }
         ParityRow { upstream_file: "crates/release_plz/tests/all/download.rs", upstream_count: 7, blood_suite: "bloody_cli/tests/completions_schema_tests.blood", disposition: "adapted-git-tag-download" }
