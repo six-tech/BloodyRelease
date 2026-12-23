@@ -59,3 +59,17 @@ Blood-native port of [release-plz v0.5.0](https://github.com/release-plz/release
 
 - All upstream behavioral parity scenarios adapted for Blood packages run deterministically via `Forge.InMemory` + `Http.Mock` + real local `git` bare repos (zero Docker required).
 - Final gate on clean default `.blood/store`: `blood check`, `blood lint --json` (`count: 0`), `blood test --all-reaching` (dev), `blood test --release --all-reaching` (release), `blood build pkg/bloody_cli`, and `blood bench -k bench_ --samples 7`.
+
+## Releases (BloodyRelease)
+
+`BloodyRelease` dogfoods itself for releases via `bloody-release.toml` (all 5 workspace packages share `version_group = "bloody-release"` and a single `vX.Y.Z` tag owned by `bloody_core`; `.github/workflows/release.yml` builds and publishes Linux, macOS, and Windows executables + `SHA256SUMS.txt`, so `git_release_enable = false`).
+
+- **Use Conventional Commits** (`feat:`, `fix:`, `perf:`, `feat!:`). **Do not manually bump `package.blood` versions, edit `CHANGELOG.md` release headers, or push `v*.*.*` tags by hand** — let `bloody-release` drive them.
+- **Install CLI:** download `bloody-release-{linux-x86_64,macos-arm64,windows-x86_64.exe}` from https://github.com/six-tech/BloodyRelease/releases/latest (or build locally via `blood build --opt 3 pkg/bloody_cli -o target/bloody-release`).
+- **Standard commands (run from repo root):**
+  - Preview next bump & tags: `bloody-release update --manifest-path workspace.blood --dry-run -o json`
+  - Apply version bumps & `CHANGELOG.md`: `bloody-release update --manifest-path workspace.blood`
+  - Open/update Release PR: `bloody-release release-pr --manifest-path workspace.blood --git-token "$GIT_TOKEN"`
+  - Preview/create release tag (`verify_check`, `verify_lint`, `verify_test` enabled): `bloody-release release --manifest-path workspace.blood --dry-run` (drop `--dry-run` and pass `--git-token "$GIT_TOKEN"` to tag & push)
+  - Explicit version override across all 5 packages: `bloody-release set-version <version> --manifest-path workspace.blood`
+  - Note: a tag pushed with default `GITHUB_TOKEN` will not trigger downstream `.github/workflows/release.yml`; use a PAT or GitHub App token when automating CI tag pushes.
