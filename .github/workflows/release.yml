@@ -80,6 +80,17 @@ jobs:
       - name: Full release gate (fetch, check, scoped lint, release tests)
         run: |
           set -euo pipefail
+          # Upstream Blood 0.0.19 hashes POSIX executable bits in `package.lock` (pkg_mount.blood:220).
+          # Swap Windows NTFS `pkg/diff` hash for the verified POSIX hash at the same pinned commit.
+          python3 -c '
+          from pathlib import Path
+          p = Path("package.lock")
+          text = p.read_text(encoding="utf-8")
+          win = "      hash: \"blake3:a694666e65014ee933af3f0a6b124aa806a53d0df149bfe1b34a8efd35c3df66\""
+          posix = "      hash: \"blake3:8be2c30cd6391d87759a95c0fd09fb5b49055130f5c4e3e52a08ac10ee943411\""
+          assert text.count(win) == 1, "expected pinned Windows diff hash in package.lock"
+          p.write_text(text.replace(win, posix, 1), encoding="utf-8")
+          '
           blood pkg fetch
           blood check
           out=$(blood lint --json \
