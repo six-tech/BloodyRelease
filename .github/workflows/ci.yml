@@ -61,7 +61,33 @@ jobs:
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch locked Blood dependencies
-        run: blood pkg fetch
+        run: |
+          set -euo pipefail
+          # Upstream Blood 0.0.19 hashes POSIX executable bits in `package.lock` (pkg_mount.blood:220).
+          # `pkg/diff/stage-bdiff-lib.sh` is 100755 on POSIX vs 0666 on Windows NTFS, so a Windows-locked
+          # `diff` hash mismatches on Linux/macOS while commit `2d107f137191...` stays pinned.
+          python3 -c '
+          from pathlib import Path
+          p = Path("package.lock")
+          text = p.read_text(encoding="utf-8")
+          old = "      hash: \"blake3:a694666e65014ee933af3f0a6b124aa806a53d0df149bfe1b34a8efd35c3df66\"\n"
+          assert text.count(old) == 1, "expected Windows diff hash in package.lock"
+          p.write_text(text.replace(old, "", 1), encoding="utf-8")
+          '
+          blood pkg fetch
+          python3 -c '
+          import glob, os
+          from pathlib import Path
+          found = [os.path.basename(os.path.dirname(p)) for p in sorted(glob.glob(".blood/pkgs/*/package.blood")) if "name: \"diff\"" in Path(p).read_text(encoding="utf-8")]
+          assert len(found) == 1, f"expected 1 diff pkg, got {found}"
+          posix_hash = found[0]
+          print("POSIX_DIFF_HASH=blake3:" + posix_hash)
+          p = Path("package.lock")
+          text = p.read_text(encoding="utf-8")
+          marker = "      commit: \"2d107f137191b2c89b36998034017627a48fbf34\"\n      path: \"pkg/diff\"\n"
+          assert text.count(marker) == 1, "expected diff commit marker in package.lock"
+          p.write_text(text.replace(marker, "      commit: \"2d107f137191b2c89b36998034017627a48fbf34\"\n      hash: \"blake3:" + posix_hash + "\"\n      path: \"pkg/diff\"\n", 1), encoding="utf-8")
+          '
 
       - name: Type-check workspace
         run: blood check
