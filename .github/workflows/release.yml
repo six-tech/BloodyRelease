@@ -77,9 +77,10 @@ jobs:
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           "$HOME/.blood/bin/blood" --version
 
-      - name: Full release gate (check, scoped lint, release tests)
+      - name: Full release gate (fetch, check, scoped lint, release tests)
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check
           out=$(blood lint --json \
             pkg/bloody_core/src/ pkg/bloody_core/tests/ \
