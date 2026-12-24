@@ -56,7 +56,7 @@ blood pkg add github:six-tech/BloodyRelease@v0.1.0 --path pkg/bloody_core
 
 Or add it directly in `package.blood`:
 
-```blood
+```rust
 Dep {
     name: "bloody_core"
     source: .Git {
