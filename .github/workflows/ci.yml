@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: "0.0.19"
+  BLOOD_VERSION: "0.0.28"
 
 jobs:
   test:
@@ -61,22 +61,7 @@ jobs:
           "$HOME/.blood/bin/blood" --version
 
       - name: Fetch locked Blood dependencies
-        run: |
-          set -euo pipefail
-          # Upstream Blood 0.0.19 hashes POSIX executable bits in `package.lock` (pkg_mount.blood:220).
-          # `pkg/diff/stage-bdiff-lib.sh` is 100755 on POSIX vs 0666 on Windows NTFS, so pin the verified
-          # POSIX BLAKE3 hash for commit `2d107f137191b2c89b36998034017627a48fbf34` on Linux/macOS runners
-          # (identical on ubuntu-24.04 and macos-15).
-          python3 -c '
-          from pathlib import Path
-          p = Path("package.lock")
-          text = p.read_text(encoding="utf-8")
-          win = "      hash: \"blake3:a694666e65014ee933af3f0a6b124aa806a53d0df149bfe1b34a8efd35c3df66\""
-          posix = "      hash: \"blake3:8be2c30cd6391d87759a95c0fd09fb5b49055130f5c4e3e52a08ac10ee943411\""
-          assert text.count(win) == 1, "expected pinned Windows diff hash in package.lock"
-          p.write_text(text.replace(win, posix, 1), encoding="utf-8")
-          '
-          blood pkg fetch
+        run: blood pkg fetch
 
       - name: Type-check workspace
         run: blood check

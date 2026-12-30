@@ -429,13 +429,14 @@ priv fn try_commits_range_no_paths(
 
 /// Lists non-ignored files beneath `dir` using `pkg/walk` (`walk.Walk`) respecting `.gitignore`.
 pub fn list_unignored_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
-    let opts: walk.Options = walk.Options.new([dir.clone()])
-    let w: walk.Walk = walk.Walk.new(opts)
+    let roots: Vec<str> = [dir.clone()]
+    let opts: walk.Options = walk.Options.from_strs(roots.view_of())
+    let w: walk.Walk = walk.Walk.new(move opts)
     let files: Vec<str> = []
     loop {
         if w.next() is .Some(entry) {
             if entry.kind is .File {
-                files.push(entry.rel.clone())
+                files.push(entry.rel.to_str_lossy())
             }
             continue
         }
