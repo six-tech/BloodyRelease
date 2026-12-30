@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/six-tech/BloodyRelease/actions/workflows/ci.yml/badge.svg)](https://github.com/six-tech/BloodyRelease/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-six--tech.github.io%2FBloodyRelease-141414)](https://six-tech.github.io/BloodyRelease/)
+[![BloodPkg](https://bloodpkg.org/badge/six-tech/bloodyrelease.svg)](https://bloodpkg.org/pkg/six-tech/bloodyrelease/)
 
 A Blood-native port of [release-plz v0.5.0](https://github.com/release-plz/release-plz) (`0daa0a154c7e78ad8388c53be3e95db8419664b7`) built exclusively for Blood packages (`package.blood`, `workspace.blood`, `package.lock`, and Git-tag releases). Read the [documentation](https://six-tech.github.io/BloodyRelease/) for CLI guides, GitHub Actions workflows, configuration reference, and changelog customization.
 
